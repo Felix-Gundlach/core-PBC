@@ -47,3 +47,51 @@ under `gdb`.
 `pbc: render qc op graph` and `pbc: render qco op graph` convert the `.dot` file
 of their stage to a `.png` in `outputs` with `dot` and open the image in VS
 Code. `pbc: render op graph` asks which of the two to render.
+
+## The PBC dialect
+
+`IR/` defines the `pbc` dialect for Pauli-based computation in the form that
+Litinski uses in ["A Game of Surface Codes"](https://arxiv.org/abs/1808.02892).
+A program is a sequence of Pauli product rotations and measurements on QCO
+qubits:
+
+```mlir
+%a1, %b1 = pbc.ppr XZ -pi_8 %a0, %b0 : !qco.qubit, !qco.qubit
+%a2, %b2, %m = pbc.ppm -ZZ %a1, %b1 : !qco.qubit, !qco.qubit
+```
+
+`pbc.ppr` applies `P_φ = exp(−iPφ)` with `φ = ±π/2^k` for `1 ≤ k ≤ 63`,
+including global phase. `pbc.ppm` measures the signed product and returns the
+qubits followed by an `i1` outcome. Letter `i` of the product acts on operand
+`i`. Both operations use QCO's linear qubit semantics, so one function can mix
+QCO and PBC operations, and `qco::verifyLinearity` applies unchanged. The
+TableGen descriptions in `IR/PBCDialect.td` and `IR/PBCOps.td` are the reference
+for the syntax and semantics.
+
+`pbc.ppr` implements QCO's `UnitaryOpInterface`, so the QCO DD simulator and
+`mqt::test::expectFullUnitaryEqual` compare PBC programs with QCO circuits
+exactly. Its matrix is dense, so keep such comparisons to a few qubits. The
+simulator does not support `pbc.ppm`. A rotation inside `qco.ctrl` or another
+modifier verifies, but no PBC transformation supports controlled operations. Do
+not run QCO synthesis passes such as `FuseSingleQubitUnitaryRuns` on PBC
+programs: they may replace rotations with QCO gates.
+
+`pbc::verifyNormalForm` (`Analysis/NormalForm.h`) checks that every function is
+in the form that Litinski's Clifford elimination produces: only rotations with
+`k ≥ 3`, followed by measurements of pairwise commuting products. The header
+lists the exact rules.
+
+`pbc-simple-setup` registers the dialect. The unit tests need
+`BUILD_MQT_CORE_TESTS`, which is on by default when MQT Core is the top-level
+project. Build and run them from the repository root:
+
+```bash
+cmake --build --preset release --target pbc-harness-unittests
+ctest --preset release -L pbc-harness
+```
+
+To run a subset, call the test binary directly with a GoogleTest filter:
+
+```bash
+build/release/PBC_Harness/test/pbc-harness-unittests --gtest_filter='*NormalForm*'
+```

@@ -16,6 +16,8 @@
 #include "mqt/Dialect/QTensor/IR/QTensorDialect.h"
 #include "mqt/Target/OpenQASM/TranslateOpenQASMToQC.h"
 
+#include "IR/PBCDialect.h"
+
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -102,8 +104,8 @@ int main(int argc, char** argv) {
   DialectRegistry registry;
   registry.insert<arith::ArithDialect, cbit::CBitDialect, func::FuncDialect,
                   math::MathDialect, memref::MemRefDialect,
-                  mlir::mqt::MQTDialect, qc::QCDialect, qco::QCODialect,
-                  qtensor::QTensorDialect, scf::SCFDialect>();
+                  mlir::mqt::MQTDialect, pbc::PBCDialect, qc::QCDialect,
+                  qco::QCODialect, qtensor::QTensorDialect, scf::SCFDialect>();
   MLIRContext context;
   context.appendDialectRegistry(registry);
   context.loadAllAvailableDialects();

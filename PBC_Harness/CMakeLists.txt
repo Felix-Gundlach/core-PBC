@@ -8,10 +8,21 @@
 
 # Local harness for the PBC experiments. Enable with -DMQT_BUILD_PBC_HARNESS=ON.
 
+# Sources include "IR/..." and "Analysis/..." from this directory and its build directory.
+# TableGen reads include paths only from directory properties.
+include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+
+add_subdirectory(IR)
+add_subdirectory(Analysis)
+if(BUILD_MQT_CORE_TESTS)
+  add_subdirectory(test)
+endif()
+
 add_executable(pbc-simple-setup simple_setup.cpp)
 target_link_libraries(
   pbc-simple-setup
   PRIVATE
+    PBCHarnessDialect
     MLIRQCOpenQASMTranslation
     MLIRQCToQCO
     MLIRQCDialect
