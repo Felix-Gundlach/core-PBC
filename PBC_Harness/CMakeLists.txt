@@ -45,7 +45,10 @@ target_link_libraries(
     MLIRTransforms)
 mqt_mlir_target_use_project_options(pbc-simple-setup)
 
-# The harness writes its output files to this directory, whatever its working directory is.
+# The harness reads relative --input paths from the inputs directory and writes its output files
+# to the outputs directory, whatever its working directory is.
 target_compile_definitions(
   pbc-simple-setup
-  PRIVATE PBC_HARNESS_OUTPUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/outputs")
+  PRIVATE
+    PBC_HARNESS_INPUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/inputs"
+    PBC_HARNESS_OUTPUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/outputs")

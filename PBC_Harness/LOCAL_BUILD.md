@@ -25,8 +25,9 @@ run.
 `pbc-simple-setup` translates a qasm program to the QC dialect and then runs the
 stages up to the one that `--stage` selects. `--program` selects the program:
 `bell` (default) prepares a Bell pair, and `clifford-t` is a three-qubit
-Clifford+T program for the layer stages. Each stage starts from the IR of the
-stage before it:
+Clifford+T program for the layer stages. `--input=<file>` reads an OpenQASM file
+instead; a relative path is relative to `PBC_Harness/inputs`. Give either
+`--program` or `--input`. Each stage starts from the IR of the stage before it:
 
 | `--stage`      | Passes of the stage                          | Output stem |
 | -------------- | -------------------------------------------- | ----------- |
@@ -61,6 +62,27 @@ runs the task `pbc: render op graphs`. The PBC reduced and PBC layers configs
 also pass `--program=clifford-t`. The task converts each `.dot` file in
 `outputs` to a `.png` with `dot` and then deletes the `.dot` file. If `dot`
 fails, the `.dot` file remains.
+
+The PBC stages accept only the gates X, Y, Z, H, S, T, and CNOT, and
+measurements. `synthesize_clifford_t.py` transpiles other programs to this basis
+with Qiskit (`transpile` with `basis_gates`, optimization level 2 by default).
+It reads each file in `inputs`, or every `*.qasm` file there if no file is
+given, and writes `inputs/<name>-synthesized.qasm` as OpenQASM 3. Qiskit
+approximates rotations outside the basis with the Solovay-Kitaev algorithm, so
+the output can contain many T gates. If the transpiler moves a SWAP into the
+qubit order, the output uses physical qubits such as `$0`, which the harness
+translates to `qco.static` qubits. Run the script with the Python of `.venv`:
+
+```bash
+.venv/bin/python PBC_Harness/synthesize_clifford_t.py [-O <level>] [<file>...]
+```
+
+All launch configs run the task `pbc: prepare simple-setup` before the harness.
+It builds the harness and then runs the script on all inputs. The config
+`pbc-simple-setup (input file)` asks for a file in `inputs` (default
+`example-synthesized.qasm`) and the last stage, and passes them as `--input` and
+`--stage`. The files `*-synthesized.qasm` are excluded from Git locally through
+`.git/info/exclude`.
 
 ## The PBC dialect
 

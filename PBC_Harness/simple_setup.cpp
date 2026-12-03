@@ -30,6 +30,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
 #include "mlir/Pass/Pass.h" // IWYU pragma: keep
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
@@ -43,13 +44,16 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <system_error>
+#include <utility>
 
 // Namespaces
 using namespace mlir;
@@ -118,6 +122,31 @@ constexpr auto STAGES = std::to_array<StageInfo>({
     {.name = "reduced", .dialect = "pbc"},
     {.name = "layers", .dialect = "pbc"},
 });
+
+// Returns the path of the input file. A relative path is relative to
+// PBC_HARNESS_INPUT_DIR. The build sets that macro to PBC_Harness/inputs.
+llvm::SmallString<128> inputPath(StringRef file) {
+  if (llvm::sys::path::is_absolute(file)) {
+    return llvm::SmallString<128>(file);
+  }
+  llvm::SmallString<128> path(PBC_HARNESS_INPUT_DIR);
+  llvm::sys::path::append(path, file);
+  return path;
+}
+
+// Translates the OpenQASM file to QC. Diagnostics refer to the file name.
+// Returns a null module if the file cannot be read or translated.
+OwningOpRef<ModuleOp> translateFile(StringRef file, MLIRContext* context) {
+  auto path = inputPath(file);
+  auto buffer = llvm::MemoryBuffer::getFile(path, /*IsText=*/true);
+  if (std::error_code ec = buffer.getError()) {
+    llvm::errs() << "Cannot read " << path << ": " << ec.message() << "\n";
+    return nullptr;
+  }
+  llvm::SourceMgr sourceMgr;
+  sourceMgr.AddNewSourceBuffer(std::move(*buffer), llvm::SMLoc());
+  return qc::translateOpenQASMToQC(sourceMgr, context);
+}
 
 // Returns the path of an output file in PBC_HARNESS_OUTPUT_DIR. The build sets
 // that macro to PBC_Harness/outputs.
@@ -226,6 +255,12 @@ int main(int argc, char** argv) {
                      "A Clifford+T program on three qubits, for the layer "
                      "stages")),
       llvm::cl::init(Program::Bell));
+  llvm::cl::opt<std::string> inputFile(
+      "input",
+      llvm::cl::desc("Translate this OpenQASM file instead of a built-in "
+                     "program. A relative path is relative to "
+                     "PBC_Harness/inputs"),
+      llvm::cl::value_desc("file"));
   llvm::cl::list<EmitKind> emitKinds(
       "emit",
       llvm::cl::desc("Comma-separated list of outputs (default: stdout)"),
@@ -243,6 +278,10 @@ int main(int argc, char** argv) {
       "simplify", llvm::cl::desc("Run canonicalize and CSE on the QC IR"),
       llvm::cl::init(false));
   llvm::cl::ParseCommandLineOptions(argc, argv, "PBC simple setup harness\n");
+  if (!inputFile.empty() && program.getNumOccurrences() > 0) {
+    llvm::errs() << "Give either --program or --input, not both\n";
+    return 1;
+  }
 
   const bool emitStdout =
       emitKinds.empty() || llvm::is_contained(emitKinds, EmitKind::Stdout);
@@ -281,9 +320,13 @@ int main(int argc, char** argv) {
   /*
    * Stages
    */
-  std::string qasmString =
-      program == Program::Bell ? BELL_STATE_QASM : CLIFFORD_T_QASM;
-  auto moduleOp = qc::translateOpenQASMToQC(qasmString, &context);
+  OwningOpRef<ModuleOp> moduleOp;
+  if (!inputFile.empty()) {
+    moduleOp = translateFile(inputFile, &context);
+  } else {
+    moduleOp = qc::translateOpenQASMToQC(
+        program == Program::Bell ? BELL_STATE_QASM : CLIFFORD_T_QASM, &context);
+  }
   if (!moduleOp) {
     // been told errors go to the context, so I shouldn't need to do stuff here
     return 1;
