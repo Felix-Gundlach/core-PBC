@@ -24,6 +24,8 @@ def PBCDialect : Dialect {
     The PBC dialect represents a quantum program as a sequence of Pauli product
     rotations and Pauli product measurements, in the form that Litinski uses in
     "A Game of Surface Codes" (arXiv:1808.02892, Quantum 3, 128, 2019).
+    `pbc.layer` groups pairwise commuting non-Clifford rotations into one
+    layer, which can execute at the same time.
 
     A Pauli product `P` is a tensor product of the single-qubit Pauli
     operators I, X, Y, and Z on distinct qubits, where I is the identity. The

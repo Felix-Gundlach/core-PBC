@@ -35,7 +35,7 @@ def AbsorbCliffordRotations
     | `U`                 | `P`, `P'` commute | `P`, `P'` anticommute |
     | ------------------- | ----------------- | --------------------- |
     | `P_{sπ/4}`, `k = 2` | `Q`               | `i·s·P·Q`             |
-    | `P_{sπ/2}`, `k = 1` | `Q`               | `−Q`                  |
+    | `P_{sπ/2}`, `k = 1` | `Q`               | `-Q`                  |
 
     A measurement of `Q` becomes a measurement of `U†QU` with the same
     outcome, and a rotation `Q_θ` becomes `(U†QU)_θ`. Conjugation creates no
@@ -65,7 +65,9 @@ def AbsorbCliffordRotations
     The pass requires verified IR, runs `qco::verifyLinearity` first, and
     fails if the check fails. It fails with a diagnostic and does not change
     the IR if a Pauli or Clifford rotation is not directly in the body of a
-    `func.func`, for example in a `qco.if` branch or a `qco.ctrl` body.
+    `func.func`, for example in a `qco.if` branch or a `qco.ctrl` body, or if
+    a function with such a rotation contains a `pbc.layer`. The pass does not
+    move rotations past layers; `pbc-inline-layers` removes them.
 
     A rotation stays when an operation that the pass cannot move it past
     blocks it, for example a QCO gate, a call, a region operation, a function
@@ -75,6 +77,163 @@ def AbsorbCliffordRotations
     each Pauli or Clifford rotation that remains, with a note at the first
     blocking user if there is one, and fails. In this case the IR is partially
     transformed.
+  }];
+
+  let dependentDialects = ["mlir::pbc::PBCDialect"];
+}
+
+def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
+  let summary = "Merge rotations with equal axes within layers";
+  let description = [{
+    Merges the non-Clifford rotations with equal axes in each layer of a
+    function and absorbs the Clifford rotations of the sums, until no merge
+    applies. This is the layer reduction of Litinski's "A Game of Surface
+    Codes" (arXiv:1808.02892, Sec. 1): when two π/8 rotations share a layer,
+    they combine into a π/4 rotation, which the measurements absorb, so the T
+    count drops. The number of layers never grows and can drop.
+    `pbc-group-layers` then groups the rotations into `pbc.layer` operations.
+
+    A layer is a set of pairwise commuting rotations, as
+    `pbc::computeRotationLayering` defines it: the fixed point of Litinski's
+    greedy algorithm, where the layer of a rotation is the length of the
+    longest chain of anticommuting rotations that ends at it. Two rotations
+    have the same axis if they have equal letters on equal wires, ignoring the
+    letter I. They share a layer exactly when no rotation between them
+    anticommutes with the axis (`pbc::findMergeGroups`).
+
+    The input is a function in PBC normal form (`pbc::verifyNormalForm`),
+    with or without `pbc.layer`. The pass inlines the layers, so its result
+    is flat. It then repeats these steps until no merge applies: it computes
+    the layering, merges each group of rotations with equal axes in one
+    layer, and absorbs the Clifford rotations of the merges as
+    `pbc-absorb-clifford-rotations` does. Each merge removes at least one
+    non-Clifford rotation, so the loop ends.
+
+    A merge replaces a group with the sum of its angles,
+    `n·π/2^K = Σ s_i·π/2^(k_i)`, where `K` is the largest exponent and `n`
+    is taken modulo `2^(K+1)`, because `P_{θ+2π} = P_θ`. The pass writes
+    the sum with the fewest non-Clifford rotations: for `k = K, K−1, …, 3`, an
+    odd `n` gives a rotation with exponent `k` and the sign `d = 2 − (n mod 4)`,
+    and `n` becomes `(n − d)/2`; an even `n` becomes `n/2`. The rest is
+    `m·π/4`. Reduced into {−1, 0, 1, 2} modulo 4, `m = ±1` gives a π/4
+    rotation and `m = 2` a π/2 rotation. Each subtracted 4 is a factor
+    `P_π = −I`; for an odd number of them, the pass adds `qco.gphase(π)` at
+    the start of the function. For example, π/8 + π/8 gives a π/4 rotation,
+    +π/8 − π/8 gives nothing, three π/8 rotations give −π/8 and a π/2
+    rotation, and π/8 + π/16 gives π/4 and −π/16. The first rotation of the
+    group becomes the rotations of the sum, on its qubits and with its
+    letters, and the other rotations are removed. This is exact, because every
+    rotation between them commutes with the axis.
+
+    The pass merges a group only if the sum has fewer non-Clifford rotations
+    than the group. A sum with a Clifford rotation also needs every qubit with
+    a letter other than I to reach its end through measurements and
+    non-Clifford rotations only (`pbc::reachesQubitEnd`). Otherwise, for
+    example when the function returns the qubit, the pass skips the group and
+    counts it in `num-skipped-merges`.
+
+    On success, the result is flat and in normal form. No two rotations with
+    equal axes share a layer, except in groups that the pass skips or whose
+    sum needs as many non-Clifford rotations as the group, such as
+    π/8 + π/32. The numbers of rotations and layers do not grow. A second run
+    gives the same IR. The pass keeps the measurement outcomes and their
+    probabilities. Without merges that have a Clifford rotation, it keeps the
+    unitary, including global phase.
+
+    The pass fails with a diagnostic if a function with rotations or layers is
+    not in normal form, and if the absorption of a merge is blocked, for
+    example because operations with memory effects would change their order.
+    It works on a copy of each function and changes a function only if every
+    step succeeds.
+
+    The statistics sum over all functions. They count only in builds with
+    `LLVM_ENABLE_STATS`, which requires that `NDEBUG` is undefined or that
+    `LLVM_FORCE_ENABLE_STATS` is set. `pbc::reduceLayers` in
+    `Transforms/ReduceLayers.h` returns the counts of one function in every
+    build.
+  }];
+
+  let statistics =
+      [Statistic<"numRotationsBefore", "num-rotations-before",
+                 "Number of rotations in the input">,
+       Statistic<"numRotationsAfter", "num-rotations-after",
+                 "Number of rotations in the output">,
+       Statistic<"numLayersBefore", "num-layers-before",
+                 "Number of fixed-point layers of the input">,
+       Statistic<"numLayersAfter", "num-layers-after",
+                 "Number of fixed-point layers of the output">,
+       Statistic<"numMerges", "num-merges", "Number of merged groups">,
+       Statistic<"numSkippedMerges", "num-skipped-merges",
+                 "Number of groups whose Clifford rotation cannot be absorbed">,
+  ];
+
+  let dependentDialects = ["mlir::arith::ArithDialect", "mlir::pbc::PBCDialect",
+                           "mlir::qco::QCODialect"];
+}
+
+def GroupLayers : Pass<"pbc-group-layers", "mlir::ModuleOp"> {
+  let summary = "Group the rotations into the fewest layers";
+  let description = [{
+    Partitions the non-Clifford rotations of each function into layers of
+    pairwise commuting rotations, moves the rotations into layer order, and
+    wraps each layer in a `pbc.layer`. The layers can execute one after the
+    other, and the rotations of one layer at the same time: the time-optimal
+    scheme of Litinski's "A Game of Surface Codes" (arXiv:1808.02892,
+    Sec. 5.1) executes one layer per measurement time. For a Clifford+T
+    program, the number of layers is the T depth.
+
+    The layering is the fixed point of Litinski's greedy algorithm
+    (`pbc::computeRotationLayering`, Sec. 1): the layer of a rotation is the
+    length of the longest chain of anticommuting rotations that ends at it. No
+    other layering of the same rotations has fewer layers. Litinski's naive
+    partition of the input order can have more layers; the statistics report
+    both counts. The pass does not change any rotation; `pbc-reduce-layers`
+    merges them before.
+
+    The input is a function in PBC normal form (`pbc::verifyNormalForm`),
+    with or without `pbc.layer`. The pass inlines the existing layers and
+    recomputes them, so a split of a layer is undone. It keeps the order of
+    the rotations within a layer and moves the other operations between the
+    rotations before or after all rotations (`pbc::reorderRotations`).
+
+    On success, the result is in normal form and passes `pbc::verifyLayers`.
+    Each `pbc.layer` holds one layer, in layer order, and every rotation in a
+    layer after the first anticommutes with some rotation in the layer before
+    it. The pass keeps the unitary, including global phase. A second run gives
+    the same IR. `pbc-inline-layers` afterwards gives the rotations flat in
+    layer order.
+
+    The pass fails with a diagnostic if a function with rotations or layers is
+    not in normal form or fails the condition of `pbc::checkReorderable`: no
+    rotation may depend on another rotation through an operation that is not a
+    rotation, and reordering must not exchange two operations with memory
+    effects. It works on a copy of each function and changes a function only
+    if every step succeeds.
+
+    The statistics sum over all functions and count only in builds with
+    `LLVM_ENABLE_STATS`. `pbc::summarizeLayers` returns the counts of one
+    function.
+  }];
+
+  let statistics =
+      [Statistic<"numNaiveLayers", "num-naive-layers",
+                 "Number of layers in Litinski's naive partition of the input "
+                 "order">,
+       Statistic<"numLayers", "num-layers",
+                 "Number of fixed-point layers, which become pbc.layer "
+                 "operations">,
+  ];
+
+  let dependentDialects = ["mlir::pbc::PBCDialect"];
+}
+
+def InlineLayers : Pass<"pbc-inline-layers", "mlir::ModuleOp"> {
+  let summary = "Replace each pbc.layer with its member rotations";
+  let description = [{
+    Replaces every `pbc.layer` with its members, in body order, at the
+    position of the layer. The result applies the same unitary. Passes that
+    work across layers, such as `pbc-absorb-clifford-rotations`, need this
+    flat form, and `pbc-group-layers` groups the rotations again.
   }];
 
   let dependentDialects = ["mlir::pbc::PBCDialect"];

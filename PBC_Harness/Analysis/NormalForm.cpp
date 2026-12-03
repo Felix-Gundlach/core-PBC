@@ -15,11 +15,11 @@
 #include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
 #include "mqt/Dialect/QTensor/IR/QTensorOps.h"
 
+#include "Analysis/Wires.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Value.h"
@@ -35,19 +35,12 @@
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <cstddef>
-#include <cstdint>
 #include <optional>
-#include <utility>
 
 using namespace mlir;
 using namespace mlir::pbc;
 
 namespace {
-
-/// A scalar qubit root with index -1, or a register root with a slot index.
-using Wire = std::pair<Value, int64_t>;
-
-constexpr int64_t SCALAR_WIRE = -1;
 
 /// The letter X, Y, or Z that a measurement applies to one wire.
 struct MeasuredLetter {
@@ -77,29 +70,20 @@ private:
   LogicalResult checkOp(Operation* op) {
     return TypeSwitch<Operation*, LogicalResult>(op)
         .Case([&](PPROp rotation) { return checkRotation(rotation); })
+        .Case([&](LayerOp layer) { return checkLayer(layer); })
         .Case([&](PPMOp measurement) { return checkMeasurement(measurement); })
-        .Case([&](qtensor::ExtractOp extract) { return trackExtract(extract); })
-        .Case([&](qtensor::InsertOp insert) {
-          registers_[insert.getResult()] = registerOf(insert.getDest());
-          return success();
-        })
-        .Case([&](qtensor::FromElementsOp fromElements) {
-          // Extracting slot i later continues the wire of element i.
-          elementWires_[fromElements.getResult()] = llvm::map_to_vector(
-              fromElements.getElements(), [&](Value q) { return wireOf(q); });
-          return success();
-        })
-        .Case<qco::AllocOp, qco::StaticOp, qco::SinkOp, qco::GPhaseOp,
+        .Case<qtensor::ExtractOp, qtensor::InsertOp, qtensor::FromElementsOp,
+              qco::AllocOp, qco::StaticOp, qco::SinkOp, qco::GPhaseOp,
               qtensor::AllocOp, qtensor::DeallocOp, func::ReturnOp>(
-            [](Operation*) { return success(); })
+            [&](Operation* other) { return wires_.visit(other); })
         .Default([](Operation* other) -> LogicalResult {
           if (isClassical(other)) {
             return success();
           }
           return other->emitOpError(
               "is not allowed in PBC normal form, which permits only "
-              "pbc.ppr, pbc.ppm, qco.gphase, qubit and register management, "
-              "and classical operations without regions or calls");
+              "pbc.ppr, pbc.layer, pbc.ppm, qco.gphase, qubit and register "
+              "management, and classical operations without regions or calls");
         });
   }
 
@@ -122,15 +106,24 @@ private:
              << "; Pauli and Clifford rotations must be absorbed into the "
                 "measurements";
     }
-    tieWires(rotation);
-    return success();
+    return wires_.visit(rotation);
+  }
+
+  /// The layer verifier allows only non-Clifford rotations as members, so
+  /// a layer is checked like one rotation on its qubits.
+  LogicalResult checkLayer(LayerOp layer) {
+    if (seenMeasurement_) {
+      return layer.emitOpError(
+          "must precede every Pauli product measurement in PBC normal form");
+    }
+    return wires_.visit(layer);
   }
 
   LogicalResult checkMeasurement(PPMOp measurement) {
     seenMeasurement_ = true;
     const size_t id = measurements_.size();
-    SmallVector<Wire> wires = llvm::map_to_vector(
-        measurement.getQubitsIn(), [&](Value q) { return wireOf(q); });
+    SmallVector<unsigned> wires = llvm::map_to_vector(
+        measurement.getQubitsIn(), [&](Value q) { return wires_.getWire(q); });
     auto letters = measurement.getPaulis().getAsValueRange<PauliAttr, Pauli>();
 
     // For each earlier measurement, count the shared wires on which the
@@ -171,50 +164,11 @@ private:
       }
     }
     measurements_.push_back(measurement);
-    tieWires(measurement);
-    return success();
+    return wires_.visit(measurement);
   }
 
-  LogicalResult trackExtract(qtensor::ExtractOp extract) {
-    const auto index = getConstantIntValue(extract.getIndex());
-    if (!index) {
-      return extract.emitOpError(
-          "requires a constant index in PBC normal form, because the check "
-          "cannot prove that dynamic slots are distinct");
-    }
-    Value reg = registerOf(extract.getTensor());
-    registers_[extract.getOutTensor()] = reg;
-    // The extract verifier keeps constant indices in bounds of static shapes.
-    const auto elements = elementWires_.find(reg);
-    wires_[extract.getResult()] = elements != elementWires_.end()
-                                      ? elements->second[*index]
-                                      : Wire{reg, *index};
-    return success();
-  }
-
-  void tieWires(qco::WireOpInterface op) {
-    for (auto [in, out] :
-         llvm::zip_equal(op.getInputQubits(), op.getOutputQubits())) {
-      wires_[out] = wireOf(in);
-    }
-  }
-
-  /// Returns the wire of a qubit value. Untracked values are scalar roots.
-  [[nodiscard]] Wire wireOf(Value qubit) const {
-    const auto it = wires_.find(qubit);
-    return it != wires_.end() ? it->second : Wire{qubit, SCALAR_WIRE};
-  }
-
-  /// Returns the register root of a tensor value. Untracked values are roots.
-  [[nodiscard]] Value registerOf(Value tensor) const {
-    Value root = registers_.lookup(tensor);
-    return root ? root : tensor;
-  }
-
-  DenseMap<Value, Wire> wires_;
-  DenseMap<Value, Value> registers_;
-  DenseMap<Value, SmallVector<Wire>> elementWires_;
-  DenseMap<Wire, SmallVector<MeasuredLetter>> history_;
+  WireNumbering wires_;
+  DenseMap<unsigned, SmallVector<MeasuredLetter>> history_;
   SmallVector<PPMOp> measurements_;
   bool seenMeasurement_ = false;
 };

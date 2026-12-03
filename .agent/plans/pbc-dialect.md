@@ -362,7 +362,10 @@ harness sources.
   to wires, for example a symplectic bit representation. The inverse of a
   rotation is the same rotation with the opposite sign. The pass
   `pbc-absorb-clifford-rotations` absorbs Clifford rotations in function bodies
-  ([pbc-clifford-absorption.md](pbc-clifford-absorption.md)).
+  ([pbc-clifford-absorption.md](pbc-clifford-absorption.md)), and
+  `pbc-reduce-layers` merges the remaining rotations within layers and groups
+  them into `pbc.layer` operations
+  ([pbc-rotation-layers.md](pbc-rotation-layers.md)).
 - Simulation of `pbc.ppm`, so that tests can compare measurement outcomes of
   whole programs, including after Clifford absorption (decision 3). The cheapest
   route is a test-only lowering to QCO. Clifford basis changes map each letter

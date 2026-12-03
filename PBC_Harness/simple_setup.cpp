@@ -17,6 +17,7 @@
 #include "mqt/Dialect/QTensor/IR/QTensorDialect.h"
 #include "mqt/Target/OpenQASM/TranslateOpenQASMToQC.h"
 
+#include "Analysis/Layering.h"
 #include "Conversion/QCOToPBC.h"
 #include "IR/PBCDialect.h"
 #include "Transforms/Passes.h"
@@ -67,10 +68,38 @@ cx q[0], q[1];
 c = measure q;
 )";
 
+// A Clifford+T program for the layer stages. After Clifford absorption, the
+// two T gates on q[0] are X rotations in one layer, which pbc-reduce-layers
+// merges into a π/4 rotation that the measurements absorb. The T-H-T sequences
+// on q[1] and q[2] need two layers each. They are independent, but Litinski's
+// naive partition of the program order takes three layers for them, and
+// pbc-group-layers packs them into two.
+extern const char* const CLIFFORD_T_QASM;
+const char* const CLIFFORD_T_QASM = R"(OPENQASM 3.0;
+include "stdgates.inc";
+
+qubit[3] q;
+bit[3] c;
+
+h q[0];
+t q[0];
+cx q[0], q[1];
+t q[0];
+t q[1];
+h q[1];
+t q[1];
+t q[2];
+h q[2];
+t q[2];
+
+c = measure q;
+)";
+
 namespace {
+enum class Program : uint8_t { Bell, CliffordT };
 // The stages run in this order. Each stage starts from the IR of the stage
 // before it.
-enum class Stage : uint8_t { QC, QCO, PBC, Absorbed };
+enum class Stage : uint8_t { QC, QCO, PBC, Absorbed, Reduced, Layers };
 enum class EmitKind : uint8_t { Stdout, File, Dot };
 
 struct StageInfo {
@@ -81,11 +110,14 @@ struct StageInfo {
   StringRef dialect;
 };
 
-constexpr std::array<StageInfo, 4> STAGES = {
-    {{.name = "qc", .dialect = "qc"},
-     {.name = "qco", .dialect = "qco"},
-     {.name = "pbc", .dialect = "pbc"},
-     {.name = "absorbed", .dialect = "pbc"}}};
+constexpr auto STAGES = std::to_array<StageInfo>({
+    {.name = "qc", .dialect = "qc"},
+    {.name = "qco", .dialect = "qco"},
+    {.name = "pbc", .dialect = "pbc"},
+    {.name = "absorbed", .dialect = "pbc"},
+    {.name = "reduced", .dialect = "pbc"},
+    {.name = "layers", .dialect = "pbc"},
+});
 
 // Returns the path of an output file in PBC_HARNESS_OUTPUT_DIR. The build sets
 // that macro to PBC_Harness/outputs.
@@ -147,6 +179,22 @@ bool writeOutputs(ModuleOp moduleOp, const StageInfo& stage, bool file,
 }
 } // namespace
 
+// Prints the rotation and layer counts of each function to stderr, so that
+// stdout keeps only the IR.
+static bool printLayerSummaries(ModuleOp moduleOp) {
+  bool succeededAll = true;
+  moduleOp.walk([&](func::FuncOp func) {
+    auto summary = pbc::summarizeLayers(func);
+    if (failed(summary)) {
+      succeededAll = false;
+      return;
+    }
+    llvm::errs() << "Layers of @" << func.getSymName() << ":\n";
+    summary->print(llvm::errs());
+  });
+  return succeededAll;
+}
+
 // me code :)
 int main(int argc, char** argv) {
   /*
@@ -162,8 +210,22 @@ int main(int argc, char** argv) {
                      "rotations (qco-to-pbc, normalize-global-phases)"),
           clEnumValN(Stage::Absorbed, "absorbed",
                      "Then remove the Clifford rotations "
-                     "(pbc-absorb-clifford-rotations)")),
+                     "(pbc-absorb-clifford-rotations)"),
+          clEnumValN(Stage::Reduced, "reduced",
+                     "Then merge the non-Clifford rotations within layers "
+                     "(pbc-reduce-layers)"),
+          clEnumValN(Stage::Layers, "layers",
+                     "Then group the non-Clifford rotations into layers "
+                     "(pbc-group-layers)")),
       llvm::cl::init(Stage::QC));
+  llvm::cl::opt<Program> program(
+      "program", llvm::cl::desc("The qasm program to translate"),
+      llvm::cl::values(
+          clEnumValN(Program::Bell, "bell", "A Bell pair on two qubits"),
+          clEnumValN(Program::CliffordT, "clifford-t",
+                     "A Clifford+T program on three qubits, for the layer "
+                     "stages")),
+      llvm::cl::init(Program::Bell));
   llvm::cl::list<EmitKind> emitKinds(
       "emit",
       llvm::cl::desc("Comma-separated list of outputs (default: stdout)"),
@@ -219,7 +281,8 @@ int main(int argc, char** argv) {
   /*
    * Stages
    */
-  std::string qasmString = BELL_STATE_QASM;
+  std::string qasmString =
+      program == Program::Bell ? BELL_STATE_QASM : CLIFFORD_T_QASM;
   auto moduleOp = qc::translateOpenQASMToQC(qasmString, &context);
   if (!moduleOp) {
     // been told errors go to the context, so I shouldn't need to do stuff here
@@ -247,6 +310,15 @@ int main(int argc, char** argv) {
     case Stage::Absorbed:
       pm.addPass(pbc::createAbsorbCliffordRotations());
       break;
+    case Stage::Reduced:
+      // The statistics go to stderr after the run.
+      pm.enableStatistics();
+      pm.addPass(pbc::createReduceLayers());
+      break;
+    case Stage::Layers:
+      pm.enableStatistics();
+      pm.addPass(pbc::createGroupLayers());
+      break;
     }
 
     if (simplify) {
@@ -258,6 +330,10 @@ int main(int argc, char** argv) {
     }
 
     if (failed(pm.run(*moduleOp))) {
+      return 1;
+    }
+    if ((stage == Stage::Reduced || stage == Stage::Layers) &&
+        !printLayerSummaries(*moduleOp)) {
       return 1;
     }
 

@@ -6,7 +6,7 @@
 #
 # Licensed under the MIT License
 
-add_library(PBCHarnessAnalysis STATIC NormalForm.cpp)
+add_library(PBCHarnessAnalysis STATIC Layering.cpp NormalForm.cpp PauliString.cpp Wires.cpp)
 target_link_libraries(
   PBCHarnessAnalysis
   PUBLIC PBCHarnessDialect MLIRFuncDialect MLIRQCOUtils MLIRQTensorDialect)

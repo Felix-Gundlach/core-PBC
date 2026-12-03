@@ -10,15 +10,22 @@ set(LLVM_TARGET_DEFINITIONS Passes.td)
 mlir_tablegen(Passes.h.inc -gen-pass-decls -name PBCTransforms)
 add_public_tablegen_target(PBCHarnessTransformsIncGen)
 
-add_library(PBCHarnessTransforms STATIC AbsorbCliffordRotations.cpp)
+add_library(
+  PBCHarnessTransforms
+  STATIC
+    AbsorbCliffordRotations.cpp GroupLayers.cpp InlineLayers.cpp ReduceLayers.cpp RotationMotion.cpp
+)
 add_dependencies(PBCHarnessTransforms PBCHarnessTransformsIncGen)
 target_link_libraries(
   PBCHarnessTransforms
   PUBLIC MLIRPass
   PRIVATE
+    PBCHarnessAnalysis
     PBCHarnessDialect
+    MLIRArithDialect
     MLIRDialectUtils
     MLIRFuncDialect
+    MLIRMQTUtils
     MLIRQCOUtils
     MLIRQTensorDialect
     MLIRSideEffectInterfaces

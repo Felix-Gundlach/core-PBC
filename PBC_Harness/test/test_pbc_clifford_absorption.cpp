@@ -10,7 +10,6 @@
 
 #include "mqt/Dialect/MQT/Transforms/Passes.h"
 #include "mqt/Dialect/QCO/IR/QCODialect.h"
-#include "mqt/Dialect/QCO/IR/QCOInterfaces.h"
 #include "mqt/Dialect/QCO/IR/QCOOps.h"
 #include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
 #include "mqt/Dialect/QTensor/IR/QTensorDialect.h"
@@ -20,6 +19,7 @@
 #include "Conversion/QCOToPBC.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
+#include "OutcomeSimulator.h"
 #include "Support/IRVerification.h"
 #include "Transforms/Passes.h"
 
@@ -27,8 +27,6 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Utils/StaticValueUtils.h"
-#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -45,20 +43,13 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/ADT/TypeSwitch.h"
 
 #include <array>
-#include <bit>
-#include <cmath>
-#include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <map>
-#include <numbers>
 #include <optional>
 #include <random>
 #include <string>
@@ -69,301 +60,13 @@ using pbc::Pauli;
 using pbc::PPMOp;
 using pbc::PPROp;
 using pbc::Sign;
+using pbc::test::Distribution;
+using pbc::test::expectSameDistribution;
+using pbc::test::simulateOutcomes;
 
 //===----------------------------------------------------------------------===//
 // Measurement-statistics oracle
 //===----------------------------------------------------------------------===//
-
-namespace {
-
-using Amplitude = std::complex<double>;
-
-/// Probability of each combination of the `i1` results of `@main`.
-///
-/// Bit `i` of a key is result `i`.
-using Distribution = std::map<uint64_t, double>;
-
-/// The most qubits that the oracle simulates.
-constexpr size_t MAX_QUBITS = 5;
-
-/// Branches with a smaller probability do not change the distribution.
-constexpr double NEGLIGIBLE_PROBABILITY = 1e-24;
-
-} // namespace
-
-/// Returns `i^n`.
-static Amplitude powerOfI(size_t n) {
-  switch (n % 4) {
-  case 0:
-    return {1.0, 0.0};
-  case 1:
-    return {0.0, 1.0};
-  case 2:
-    return {-1.0, 0.0};
-  default:
-    return {0.0, -1.0};
-  }
-}
-
-static double probabilityOf(ArrayRef<Amplitude> state) {
-  double sum = 0.0;
-  for (const Amplitude& amplitude : state) {
-    sum += std::norm(amplitude);
-  }
-  return sum;
-}
-
-namespace {
-
-/// Simulates the measurement outcomes of a PBC program on a state vector.
-///
-/// Each `pbc.ppm` splits a branch into one branch for each outcome, and each
-/// `qco.reset` into the branches of the Kraus operators `|0⟩⟨0|` and
-/// `|0⟩⟨1|`, which record no outcome. Qubit `q` is bit `q` of a basis state.
-/// The oracle applies a Pauli product directly as
-/// `P|x⟩ = i^{#Y}·(−1)^{|x ∧ z|}·|x ⊕ f⟩`, where `f` marks the letters X and
-/// Y and `z` the letters Y and Z. It is independent of
-/// `PPROp::getUnitaryMatrix` and of the Pauli algebra of the pass.
-///
-/// Supported operations: `qco.alloc`, `qco.sink`, `qco.reset`, `qtensor`
-/// alloc, extract, insert, and dealloc at constant indices, `arith.constant`,
-/// `qco.gphase`, `pbc.ppr`, `pbc.ppm`, and `func.return` of measurement
-/// outcomes, in a function without arguments.
-class OutcomeSimulator {
-public:
-  /// Returns the distribution of the results of @p func.
-  ///
-  /// Reports a test failure and returns std::nullopt if @p func is not
-  /// supported or has more than MAX_QUBITS qubits.
-  std::optional<Distribution> run(func::FuncOp func) {
-    Block& body = func.getBody().front();
-    if (body.getNumArguments() != 0 || failed(assignQubits(body))) {
-      return std::nullopt;
-    }
-
-    struct Branch {
-      Operation* next;
-      SmallVector<Amplitude> state;
-      DenseMap<Value, bool> outcomes;
-    };
-    Branch initial;
-    initial.next = &body.front();
-    initial.state.resize(size_t{1} << numQubits_);
-    initial.state[0] = 1.0;
-    SmallVector<Branch> pending;
-    pending.push_back(std::move(initial));
-
-    Distribution distribution;
-    while (!pending.empty()) {
-      Branch branch = pending.pop_back_val();
-      // Continues the current branch with @p state and queues @p other.
-      auto split = [&](Operation* op, SmallVector<Amplitude> state,
-                       SmallVector<Amplitude> other,
-                       std::optional<Value> outcome) {
-        if (probabilityOf(other) > NEGLIGIBLE_PROBABILITY) {
-          Branch queued{
-              .next = op->getNextNode(),
-              .state = std::move(other),
-              .outcomes = branch.outcomes,
-          };
-          if (outcome) {
-            queued.outcomes[*outcome] = true;
-          }
-          pending.push_back(std::move(queued));
-        }
-        branch.state = std::move(state);
-        if (outcome) {
-          branch.outcomes[*outcome] = false;
-        }
-      };
-
-      for (Operation* op = branch.next; op != nullptr; op = op->getNextNode()) {
-        if (auto rotation = dyn_cast<PPROp>(op)) {
-          const double angle =
-              (rotation.getSign() == Sign::Minus ? -1.0 : 1.0) *
-              std::ldexp(std::numbers::pi,
-                         -static_cast<int>(rotation.getAngleExponent()));
-          // exp(−iφP) = cos φ·I − i·sin φ·P
-          SmallVector<Amplitude> product = applyProduct(
-              branch.state, rotation.getQubitsIn(), rotation.getPaulis());
-          for (auto [amplitude, rotated] :
-               llvm::zip_equal(branch.state, product)) {
-            amplitude = std::cos(angle) * amplitude -
-                        Amplitude{0.0, std::sin(angle)} * rotated;
-          }
-        } else if (auto measurement = dyn_cast<PPMOp>(op)) {
-          // Outcome 0 projects onto the eigenvalue +1 of s·P.
-          const double sign = measurement.getSign() == Sign::Minus ? -1.0 : 1.0;
-          SmallVector<Amplitude> product = applyProduct(
-              branch.state, measurement.getQubitsIn(), measurement.getPaulis());
-          SmallVector<Amplitude> zero(branch.state.size());
-          SmallVector<Amplitude> one(branch.state.size());
-          for (size_t x = 0; x < branch.state.size(); ++x) {
-            zero[x] = (branch.state[x] + sign * product[x]) / 2.0;
-            one[x] = (branch.state[x] - sign * product[x]) / 2.0;
-          }
-          split(op, std::move(zero), std::move(one), measurement.getResult());
-        } else if (auto reset = dyn_cast<qco::ResetOp>(op)) {
-          const uint64_t bit = uint64_t{1} << qubitOf_.at(reset.getQubitIn());
-          SmallVector<Amplitude> wasZero(branch.state.size());
-          SmallVector<Amplitude> wasOne(branch.state.size());
-          for (uint64_t x = 0; x < branch.state.size(); ++x) {
-            if ((x & bit) == 0) {
-              wasZero[x] = branch.state[x];
-            } else {
-              wasOne[x & ~bit] = branch.state[x];
-            }
-          }
-          split(op, std::move(wasZero), std::move(wasOne), std::nullopt);
-        } else if (auto ret = dyn_cast<func::ReturnOp>(op)) {
-          uint64_t key = 0;
-          for (auto [i, value] : llvm::enumerate(ret.getOperands())) {
-            if (branch.outcomes.at(value)) {
-              key |= uint64_t{1} << i;
-            }
-          }
-          distribution[key] += probabilityOf(branch.state);
-        }
-        // The other supported operations do not change the state or the
-        // outcomes. A global phase does not change probabilities.
-      }
-    }
-    return distribution;
-  }
-
-private:
-  /// Maps each qubit value to its qubit index and checks the operations.
-  LogicalResult assignQubits(Block& body) {
-    auto constantIndex = [](Value index) {
-      const auto value = getConstantIntValue(index);
-      EXPECT_TRUE(value) << "the oracle needs constant register indices";
-      return static_cast<size_t>(value.value_or(0));
-    };
-    for (Operation& op : body) {
-      const bool supported =
-          TypeSwitch<Operation*, bool>(&op)
-              .Case([&](qco::AllocOp alloc) {
-                qubitOf_[alloc.getResult()] = numQubits_++;
-                return true;
-              })
-              .Case([&](qtensor::AllocOp alloc) {
-                SmallVector<size_t> slots;
-                const size_t size = constantIndex(alloc.getSize());
-                for (size_t i = 0; i < size; ++i) {
-                  slots.push_back(numQubits_++);
-                }
-                registerOf_[alloc.getResult()] = std::move(slots);
-                return true;
-              })
-              .Case([&](qtensor::ExtractOp extract) {
-                // A copy, because the insertion below can move the entries.
-                SmallVector<size_t> slots = registerOf_.at(extract.getTensor());
-                qubitOf_[extract.getResult()] =
-                    slots[constantIndex(extract.getIndex())];
-                registerOf_[extract.getOutTensor()] = std::move(slots);
-                return true;
-              })
-              .Case([&](qtensor::InsertOp insert) {
-                SmallVector<size_t> slots = registerOf_.at(insert.getDest());
-                slots[constantIndex(insert.getIndex())] =
-                    qubitOf_.at(insert.getScalar());
-                registerOf_[insert.getResult()] = std::move(slots);
-                return true;
-              })
-              .Case<PPROp, PPMOp, qco::ResetOp>([&](Operation* wireOp) {
-                auto wires = cast<qco::WireOpInterface>(wireOp);
-                for (auto [in, out] : llvm::zip_equal(
-                         wires.getInputQubits(), wires.getOutputQubits())) {
-                  qubitOf_[out] = qubitOf_.at(in);
-                }
-                return true;
-              })
-              .Case([](func::ReturnOp ret) {
-                return llvm::all_of(ret.getOperands(), [](Value value) {
-                  return isa_and_present<PPMOp>(value.getDefiningOp());
-                });
-              })
-              .Case<qco::SinkOp, qco::GPhaseOp, qtensor::DeallocOp,
-                    arith::ConstantOp>([](Operation*) { return true; })
-              .Default([](Operation*) { return false; });
-      if (!supported) {
-        ADD_FAILURE() << "the oracle does not support "
-                      << op.getName().getStringRef().str();
-        return failure();
-      }
-    }
-    if (numQubits_ > MAX_QUBITS) {
-      ADD_FAILURE() << "the oracle simulates at most " << MAX_QUBITS
-                    << " qubits";
-      return failure();
-    }
-    return success();
-  }
-
-  /// Returns `P|ψ⟩` for the product @p paulis on @p qubits.
-  [[nodiscard]] SmallVector<Amplitude> applyProduct(ArrayRef<Amplitude> state,
-                                                    ValueRange qubits,
-                                                    ArrayAttr paulis) const {
-    uint64_t flip = 0;
-    uint64_t phase = 0;
-    size_t numY = 0;
-    for (auto [qubit, pauli] : llvm::zip_equal(
-             qubits, paulis.getAsValueRange<pbc::PauliAttr, Pauli>())) {
-      const uint64_t bit = uint64_t{1} << qubitOf_.at(qubit);
-      switch (pauli) {
-      case Pauli::I:
-        break;
-      case Pauli::X:
-        flip |= bit;
-        break;
-      case Pauli::Y:
-        flip |= bit;
-        phase |= bit;
-        ++numY;
-        break;
-      case Pauli::Z:
-        phase |= bit;
-        break;
-      }
-    }
-    const Amplitude factor = powerOfI(numY);
-    SmallVector<Amplitude> result(state.size());
-    for (uint64_t x = 0; x < state.size(); ++x) {
-      const double parity = std::popcount(x & phase) % 2 == 0 ? 1.0 : -1.0;
-      result[x ^ flip] = factor * parity * state[x];
-    }
-    return result;
-  }
-
-  DenseMap<Value, size_t> qubitOf_;
-  DenseMap<Value, SmallVector<size_t>> registerOf_;
-  size_t numQubits_ = 0;
-};
-
-} // namespace
-
-static std::optional<Distribution> simulate(ModuleOp moduleOp) {
-  auto main = moduleOp.lookupSymbol<func::FuncOp>("main");
-  if (!main) {
-    ADD_FAILURE() << "the module has no @main";
-    return std::nullopt;
-  }
-  return OutcomeSimulator().run(main);
-}
-
-static void expectSameDistribution(const Distribution& expected,
-                                   const Distribution& actual) {
-  auto lookup = [](const Distribution& distribution, uint64_t key) {
-    const auto it = distribution.find(key);
-    return it == distribution.end() ? 0.0 : it->second;
-  };
-  for (const auto& [key, probability] : expected) {
-    EXPECT_NEAR(lookup(actual, key), probability, 1e-12) << "outcome " << key;
-  }
-  for (const auto& [key, probability] : actual) {
-    EXPECT_NEAR(probability, lookup(expected, key), 1e-12) << "outcome " << key;
-  }
-}
 
 //===----------------------------------------------------------------------===//
 // Fixture
@@ -429,7 +132,7 @@ protected:
   ///
   /// \returns The distribution of the result.
   static std::optional<Distribution> expectAbsorbed(ModuleOp moduleOp) {
-    auto expected = simulate(moduleOp);
+    auto expected = simulateOutcomes(moduleOp);
     const auto before = countOperations(moduleOp);
     EXPECT_TRUE(succeeded(runAbsorption(moduleOp)));
     EXPECT_TRUE(succeeded(verify(moduleOp)));
@@ -438,7 +141,7 @@ protected:
     EXPECT_EQ(after.cliffordRotations, 0U);
     EXPECT_EQ(after.nonCliffordRotations, before.nonCliffordRotations);
     EXPECT_EQ(after.measurements, before.measurements);
-    auto actual = simulate(moduleOp);
+    auto actual = simulateOutcomes(moduleOp);
     EXPECT_TRUE(expected && actual);
     if (expected && actual) {
       expectSameDistribution(*expected, *actual);
@@ -818,6 +521,20 @@ INSTANTIATE_TEST_SUITE_P(
             return %m : i1
           })mlir",
                       false},
+        // The pass does not move rotations past layers.
+        RejectionCase{"Layer", R"mlir(
+          func.func @main() -> i1 {
+            %q = qco.alloc : !qco.qubit
+            %q1 = pbc.ppr Z pi_4 %q : !qco.qubit
+            %q2 = pbc.layer (%a = %q1) {
+              %a1 = pbc.ppr X pi_8 %a : !qco.qubit
+              pbc.yield %a1 : !qco.qubit
+            } : {!qco.qubit} -> {!qco.qubit} loc("offending")
+            %q3, %m = pbc.ppm Z %q2 : !qco.qubit
+            qco.sink %q3 : !qco.qubit
+            return %m : i1
+          })mlir",
+                      true},
         // qco-to-pbc converts a classically controlled X to this branch. The
         // rotation on %c could be absorbed, but the pass fails first.
         RejectionCase{"ClassicallyControlledGate", R"mlir(

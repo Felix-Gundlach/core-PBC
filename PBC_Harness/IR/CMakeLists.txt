@@ -24,5 +24,6 @@ add_library(PBCHarnessDialect STATIC PBCDialect.cpp PBCOps.cpp)
 add_dependencies(PBCHarnessDialect PBCHarnessDialectIncGen)
 target_link_libraries(
   PBCHarnessDialect
-  PUBLIC MLIRIR MLIRSideEffectInterfaces MLIRQCODialect MLIRQCOMatrix)
+  PUBLIC MLIRIR MLIRSideEffectInterfaces MLIRQCODialect MLIRQCOMatrix
+  PRIVATE MLIRMQTUtils)
 mqt_mlir_target_use_project_options(PBCHarnessDialect)

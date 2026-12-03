@@ -24,6 +24,7 @@ add_executable(pbc-simple-setup simple_setup.cpp)
 target_link_libraries(
   pbc-simple-setup
   PRIVATE
+    PBCHarnessAnalysis
     PBCHarnessDialect
     PBCHarnessQCOToPBC
     PBCHarnessTransforms

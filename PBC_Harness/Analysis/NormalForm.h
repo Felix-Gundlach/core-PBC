@@ -22,23 +22,24 @@ namespace mlir::pbc {
 /// commuting Pauli products. Each function body must satisfy all of these
 /// rules:
 ///
-/// 1. It has one block. The block contains only `pbc.ppr`, `pbc.ppm`,
-///    `qco.gphase`, qubit allocation (`qco.alloc`, `qco.static`), `qco.sink`,
-///    `qtensor` operations, `func.return`, and classical operations without
-///    quantum operands, quantum results, or regions. Calls, QCO gates,
-///    `qco.measure`, `qco.reset`, and region operations such as `qco.ctrl`,
-///    `qco.if`, and `scf.for` are not allowed.
+/// 1. It has one block. The block contains only `pbc.ppr`, `pbc.layer`,
+///    `pbc.ppm`, `qco.gphase`, qubit allocation (`qco.alloc`, `qco.static`),
+///    `qco.sink`, `qtensor` operations, `func.return`, and classical
+///    operations without quantum operands, quantum results, or regions. Calls,
+///    QCO gates, `qco.measure`, `qco.reset`, and other region operations such
+///    as `qco.ctrl`, `qco.if`, and `scf.for` are not allowed.
 /// 2. Every `pbc.ppr` has an angle exponent `k ≥ 3`. Pauli and Clifford
-///    rotations (`k ≤ 2`) must be absorbed into the measurements.
-/// 3. No `pbc.ppr` follows a `pbc.ppm` in block order.
+///    rotations (`k ≤ 2`) must be absorbed into the measurements. The
+///    `pbc.layer` verifier allows only such rotations as members.
+/// 3. No `pbc.ppr` or `pbc.layer` follows a `pbc.ppm` in block order.
 /// 4. The measured products commute in pairs. Two products commute exactly
 ///    when the number of shared wires on which their letters differ and
 ///    neither letter is `I` is even.
 ///
-/// A wire is a scalar qubit root (an allocation, a static qubit, or a block
-/// argument), or a register root together with a constant slot index. A
-/// `qtensor.extract` at a dynamic index fails, because the check cannot prove
-/// that two slots are distinct.
+/// `pbc::WireNumbering` in `Analysis/Wires.h` defines the wires: scalar qubit
+/// roots and register slots at constant indices, continued through the
+/// operations and through `pbc.layer`. A `qtensor.extract` at a dynamic index
+/// fails, because the check cannot prove that two slots are distinct.
 ///
 /// Requires IR that passes MLIR verification. Runs `qco::verifyLinearity`
 /// first. Reports the first violation as a diagnostic on the offending

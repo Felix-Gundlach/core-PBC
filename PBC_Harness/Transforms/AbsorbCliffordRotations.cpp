@@ -8,12 +8,14 @@
  * Licensed under the MIT License
  */
 
+#include "mqt/Dialect/QCO/IR/QCOInterfaces.h"
 #include "mqt/Dialect/QCO/IR/QCOOps.h"
 #include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
 #include "mqt/Dialect/QTensor/IR/QTensorOps.h"
 
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
+#include "Transforms/CliffordAbsorption.h"
 #include "Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -21,6 +23,7 @@
 #include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
@@ -30,8 +33,10 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 
 #include <cassert>
@@ -469,6 +474,86 @@ struct AbsorbCliffordRotation final : OpRewritePattern<PPROp> {
   }
 };
 
+} // namespace
+
+LogicalResult absorbCliffordRotations(ArrayRef<PPROp> seeds) {
+  if (seeds.empty()) {
+    return success();
+  }
+  // The functions that contain seeds, in seed order.
+  SetVector<func::FuncOp> functions;
+  for (PPROp seed : seeds) {
+    functions.insert(cast<func::FuncOp>(seed->getParentOp()));
+  }
+
+  // A layer would block every rotation that reaches it, after a partial
+  // rewrite. Report every layer before any change.
+  bool hasLayer = false;
+  for (func::FuncOp func : functions) {
+    func.walk([&](LayerOp layer) {
+      layer.emitOpError(
+          "blocks Clifford absorption, which does not move rotations past "
+          "layers; inline the layers first, for example with "
+          "pbc-inline-layers");
+      hasLayer = true;
+    });
+  }
+  if (hasLayer) {
+    return failure();
+  }
+
+  // The driver's worklist is a stack, so it starts with the last seed. It
+  // handles new operations, among them each moved rotation, before the
+  // remaining seeds.
+  PPROp firstSeed = seeds.front();
+  MLIRContext* context = firstSeed.getContext();
+  RewritePatternSet patterns(context);
+  patterns.add<AbsorbCliffordRotation>(context);
+  GreedyRewriteConfig config;
+  config.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps)
+      .enableFolding(false)
+      .enableConstantCSE(false);
+  SmallVector<Operation*> ops = llvm::map_to_vector(
+      seeds, [](PPROp seed) { return seed.getOperation(); });
+  if (failed(applyOpPatternsGreedily(ops, std::move(patterns), config))) {
+    func::FuncOp first = functions.front();
+    return first.emitError("Clifford absorption did not converge");
+  }
+
+  bool remaining = false;
+  for (func::FuncOp func : functions) {
+    func.walk([&](PPROp rotation) {
+      if (!rotation.isClifford()) {
+        return;
+      }
+      remaining = true;
+      auto diagnostic = rotation.emitOpError(
+          "could not be absorbed: an operation that the rotation cannot move "
+          "past, or that cannot be reordered, uses one of its qubits");
+      if (Operation* blocker = findFirstBlockingUser(rotation)) {
+        diagnostic.attachNote(blocker->getLoc())
+            << "this user neither ends the qubit nor is a Pauli product "
+               "measurement or non-Clifford rotation in the same block";
+      }
+    });
+  }
+  return failure(remaining);
+}
+
+bool reachesQubitEnd(Value qubit) {
+  Block* block = qubit.getParentBlock();
+  while (qubit.hasOneUse()) {
+    Operation* user = *qubit.user_begin();
+    if (!canMovePast(user, block)) {
+      return endsQubit(qubit, block);
+    }
+    qubit = cast<qco::WireOpInterface>(user).getOutputForInput(qubit);
+  }
+  return false;
+}
+
+namespace {
+
 struct AbsorbCliffordRotations final
     : impl::AbsorbCliffordRotationsBase<AbsorbCliffordRotations> {
   using AbsorbCliffordRotationsBase::AbsorbCliffordRotationsBase;
@@ -482,7 +567,7 @@ protected:
     }
 
     // Report every unsupported rotation before any change.
-    SmallVector<Operation*> rotations;
+    SmallVector<PPROp> rotations;
     bool supported = true;
     moduleOp.walk([&](PPROp rotation) {
       if (!rotation.isClifford()) {
@@ -505,39 +590,7 @@ protected:
       markAllAnalysesPreserved();
       return;
     }
-
-    // The driver's worklist is a stack, so it starts with the last rotation.
-    // It handles new operations, among them each moved rotation, before the
-    // remaining seeds.
-    RewritePatternSet patterns(&getContext());
-    patterns.add<AbsorbCliffordRotation>(&getContext());
-    GreedyRewriteConfig config;
-    config.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps)
-        .enableFolding(false)
-        .enableConstantCSE(false);
-    if (failed(
-            applyOpPatternsGreedily(rotations, std::move(patterns), config))) {
-      moduleOp.emitError("Clifford absorption did not converge");
-      signalPassFailure();
-      return;
-    }
-
-    bool remaining = false;
-    moduleOp.walk([&](PPROp rotation) {
-      if (!rotation.isClifford()) {
-        return;
-      }
-      remaining = true;
-      auto diagnostic = rotation.emitOpError(
-          "could not be absorbed: an operation that the rotation cannot move "
-          "past, or that cannot be reordered, uses one of its qubits");
-      if (Operation* blocker = findFirstBlockingUser(rotation)) {
-        diagnostic.attachNote(blocker->getLoc())
-            << "this user neither ends the qubit nor is a Pauli product "
-               "measurement or non-Clifford rotation in the same block";
-      }
-    });
-    if (remaining) {
+    if (failed(absorbCliffordRotations(rotations))) {
       signalPassFailure();
     }
   }

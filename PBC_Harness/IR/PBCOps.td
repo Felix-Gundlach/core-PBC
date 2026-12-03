@@ -17,6 +17,7 @@ include "mqt/Dialect/QCO/IR/QCOTypes.td"
 include "mlir/IR/CommonAttrConstraints.td"
 include "mlir/IR/OpAsmInterface.td"
 include "mlir/IR/OpBase.td"
+include "mlir/Interfaces/ControlFlowInterfaces.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 //===----------------------------------------------------------------------===//
@@ -138,6 +139,8 @@ def PPROp
     [[nodiscard]] bool isPauli() { return getAngleExponent() == 1; }
     /// Returns true if the rotation is a Clifford operator (`k ≤ 2`).
     [[nodiscard]] bool isClifford() { return getAngleExponent() <= 2; }
+    /// Returns the Pauli weight: the number of letters other than I.
+    [[nodiscard]] size_t getPauliWeight();
     /// Returns the matrix `cos φ · I - i·sin φ · P`.
     ///
     /// Operand 0 labels the most significant basis bit, as in QCO.
@@ -189,6 +192,138 @@ def PPMOp
       "ArrayRef<Pauli>":$paulis, "Sign":$sign)>];
 
   let hasVerifier = 1;
+}
+
+// The record in QCOOps.td cannot be included, because that file also defines
+// every QCO operation.
+def PBC_QubitScope : NativeOpTrait<"QubitScope"> {
+  let cppNamespace = "::mlir::qco";
+}
+
+def LayerOp
+    : PBCOp<"layer", [UnitaryOpInterface, PBC_QubitScope,
+                      SingleBlockImplicitTerminator<"YieldOp">,
+                      RecursiveMemoryEffects, RecursivelySpeculatable]> {
+  let summary = "Apply a layer of pairwise commuting non-Clifford rotations";
+  let description = [{
+    Applies the product of its member rotations, which must commute in pairs.
+    This is a layer in the sense of Litinski's "A Game of Surface Codes"
+    (arXiv:1808.02892, Sec. 1): the rotations of a layer can execute at the
+    same time. For a Clifford+T program, the members are π/8 rotations and the
+    layer is a T layer. Each member consumes one magic state.
+
+    The body has one block and contains only `pbc.ppr` with an angle exponent
+    `k ≥ 3`, followed by `pbc.yield`. Clifford rotations, measurements, and
+    classical operations are not allowed. Every order of commuting members
+    gives the same operator, so transformations may reorder, merge, or split
+    the members. An empty body is the identity.
+
+    Operands and results are qubits. Block argument `i` and result `i`
+    continue operand `i`, and operand `i` of `pbc.yield` must continue block
+    argument `i` through the members. The body cannot capture a qubit from
+    above.
+
+    The verifier checks only this structure, in time linear in the size of the
+    body. It does not check that the members commute; `pbc::verifyLayers` in
+    `Analysis/Layering.h` does that.
+
+    The unitary matrix has `4^n` entries for `n` operands. Use it only for
+    layers on few qubits.
+
+    Example:
+    ```mlir
+    %a1, %b1, %c1 = pbc.layer (%a = %a0, %b = %b0, %c = %c0) {
+      %a2, %b2 = pbc.ppr ZZ pi_8 %a, %b : !qco.qubit, !qco.qubit
+      %c2 = pbc.ppr X -pi_8 %c : !qco.qubit
+      pbc.yield %a2, %b2, %c2 : !qco.qubit, !qco.qubit, !qco.qubit
+    } : {!qco.qubit, !qco.qubit, !qco.qubit} -> {!qco.qubit, !qco.qubit, !qco.qubit}
+    ```
+  }];
+
+  let arguments = (ins Arg<Variadic<QubitType>, "the qubits">:$qubits_in);
+  let results = (outs Variadic<QubitType>:$qubits_out);
+  let regions = (region SizedRegion<1>:$region);
+  let assemblyFormat = [{
+    custom<TargetAliasing>($region, $qubits_in) attr-dict
+    ( `:` `{` type($qubits_in)^ `}` `->` `{` type($qubits_out) `}` )?
+  }];
+
+  let extraClassDeclaration = [{
+    size_t getNumQubits() { return getNumTargets(); }
+    size_t getNumTargets() { return getQubitsIn().size(); }
+    static size_t getNumControls() { return 0; }
+    Value getInputQubit(size_t i) { return getQubitsIn()[i]; }
+    OperandRange getInputQubits() { return getQubitsIn(); }
+    Value getOutputQubit(size_t i) { return getQubitsOut()[i]; }
+    ResultRange getOutputQubits() { return getQubitsOut(); }
+    Value getInputTarget(size_t i) { return getQubitsIn()[i]; }
+    OperandRange getInputTargets() { return getQubitsIn(); }
+    Value getOutputTarget(size_t i) { return getQubitsOut()[i]; }
+    ResultRange getOutputTargets() { return getQubitsOut(); }
+    Value getInputForOutput(Value output);
+    Value getOutputForInput(Value input);
+    static Value getInputControl(size_t /*i*/) {
+      llvm::reportFatalUsageError("LayerOp cannot be controlled");
+    }
+    static OperandRange getInputControls() { return {nullptr, 0}; }
+    static Value getOutputControl(size_t /*i*/) {
+      llvm::reportFatalUsageError("LayerOp cannot be controlled");
+    }
+    static ResultRange getOutputControls() { return {nullptr, 0}; }
+    static size_t getNumParams() { return 0; }
+    static Value getParameter(size_t /*i*/) {
+      llvm::reportFatalUsageError("LayerOp has no parameters");
+    }
+    static OperandRange getParameters() { return {nullptr, 0}; }
+    [[nodiscard]] static StringRef getBaseSymbol() { return "layer"; }
+    [[nodiscard]] static bool hasCompileTimeKnownUnitaryMatrix() {
+      return true;
+    }
+
+    /// Returns the member rotations in body order.
+    [[nodiscard]] iterator_range<Block::op_iterator<PPROp>> getMembers();
+    /// Returns the number of member rotations.
+    [[nodiscard]] size_t getNumMembers();
+    /// Returns the number of members with the angle exponent @p exponent.
+    ///
+    /// For `k = 3`, this is the number of π/8 rotations, the T count of the
+    /// layer.
+    [[nodiscard]] size_t getNumMembersWithExponent(uint64_t exponent);
+    /// Returns the operand index of each qubit value in the body.
+    ///
+    /// The values are the block arguments and the member results. Requires a
+    /// verified layer.
+    [[nodiscard]] DenseMap<Value, size_t> getQubitIndices();
+    /// Returns the operand indices on which some member has a letter other
+    /// than I, in ascending order.
+    [[nodiscard]] SmallVector<size_t> getSupport();
+    /// Returns the product of the member matrices on all operands.
+    ///
+    /// Operand 0 labels the most significant basis bit, as in QCO.
+    [[nodiscard]] ::mlir::qco::DynamicMatrix getUnitaryMatrix();
+  }];
+
+  let builders = [OpBuilder<(ins "ValueRange":$qubits)>];
+
+  let hasRegionVerifier = 1;
+}
+
+def YieldOp
+    : PBCOp<"yield", [Pure, ReturnLike, Terminator, HasParent<"LayerOp">]> {
+  let summary = "Terminate a pbc.layer body";
+  let description = [{
+    Returns the qubits of a `pbc.layer` body. Operand `i` continues block
+    argument `i` of the layer and becomes result `i` of the layer.
+
+    Example:
+    ```mlir
+    pbc.yield %a2, %b2 : !qco.qubit, !qco.qubit
+    ```
+  }];
+
+  let arguments = (ins Variadic<QubitType>:$qubits);
+  let assemblyFormat = "attr-dict ($qubits^ `:` type($qubits))?";
+  let builders = [OpBuilder<(ins), [{}]>];
 }
 
 #endif // PBC_HARNESS_IR_PBCOPS_TD
