@@ -140,6 +140,7 @@ TEST_F(PBCTest, DialectLoadsQCO) {
 
 TEST_F(PBCTest, EnumAttributesRoundTrip) {
   for (StringRef text : {
+           "#pbc.pauli<I>",
            "#pbc.pauli<X>",
            "#pbc.pauli<Y>",
            "#pbc.pauli<Z>",
@@ -163,7 +164,7 @@ TEST_F(PBCTest, EnumAttributesRoundTrip) {
 }
 
 TEST_F(PBCTest, UnknownEnumKeywordFails) {
-  for (StringRef text : {"#pbc.pauli<I>", "#pbc.sign<positive>"}) {
+  for (StringRef text : {"#pbc.pauli<W>", "#pbc.sign<positive>"}) {
     SCOPED_TRACE(text.str());
     std::string diagnostics;
     ScopedDiagnosticHandler handler(&context, [&](Diagnostic& diagnostic) {
@@ -231,6 +232,8 @@ INSTANTIATE_TEST_SUITE_P(
         RotationCase{"T", "XZ", "pi_8", Sign::Plus, 3},
         RotationCase{"NegativeT", "XZ", "-pi_8", Sign::Minus, 3},
         RotationCase{"Level10", "XYZ", "-pi_1024", Sign::Minus, 10},
+        RotationCase{"IdentityLetters", "IXI", "pi_8", Sign::Plus, 3},
+        RotationCase{"AllIdentity", "I", "-pi_2", Sign::Minus, 1},
         RotationCase{"Level63", "Z", "pi_9223372036854775808", Sign::Plus, 63}),
     [](const testing::TestParamInfo<RotationCase>& info) {
       return std::string(info.param.name);
@@ -266,7 +269,7 @@ INSTANTIATE_TEST_SUITE_P(
             %r = pbc.ppr Q pi_8 %q : !qco.qubit
             return %r : !qco.qubit
           })mlir",
-                    "expected a Pauli product of the letters X, Y, and Z"},
+                    "expected a Pauli product of the letters I, X, Y, and Z"},
         InvalidCase{"TooManyLetters", R"mlir(
           func.func @main(%q: !qco.qubit) -> !qco.qubit {
             %r = pbc.ppr XZ pi_8 %q : !qco.qubit
@@ -502,6 +505,35 @@ INSTANTIATE_TEST_SUITE_P(
             %a1, %b1 = qco.rzx(%theta) %a, %b : !qco.qubit, !qco.qubit
             return %a1, %b1 : !qco.qubit, !qco.qubit
           })mlir"},
+                    // I leaves %b unchanged and keeps the other letters on
+                    // their operands.
+                    UnitaryCase{"IdentityLetter", 3, R"mlir(
+          func.func @main(%a: !qco.qubit, %b: !qco.qubit, %c: !qco.qubit)
+              -> (!qco.qubit, !qco.qubit, !qco.qubit) {
+            %r:3 = pbc.ppr ZIX pi_4 %a, %b, %c
+                : !qco.qubit, !qco.qubit, !qco.qubit
+            return %r#0, %r#1, %r#2 : !qco.qubit, !qco.qubit, !qco.qubit
+          })mlir",
+                                R"mlir(
+          func.func @main(%a: !qco.qubit, %b: !qco.qubit, %c: !qco.qubit)
+              -> (!qco.qubit, !qco.qubit, !qco.qubit) {
+            %theta = arith.constant 1.5707963267948966 : f64
+            %a1, %c1 = qco.rzx(%theta) %a, %c : !qco.qubit, !qco.qubit
+            return %a1, %b, %c1 : !qco.qubit, !qco.qubit, !qco.qubit
+          })mlir"},
+                    UnitaryCase{"AllIdentity", 2, R"mlir(
+          func.func @main(%a: !qco.qubit, %b: !qco.qubit)
+              -> (!qco.qubit, !qco.qubit) {
+            %a1, %b1 = pbc.ppr II -pi_8 %a, %b : !qco.qubit, !qco.qubit
+            return %a1, %b1 : !qco.qubit, !qco.qubit
+          })mlir",
+                                R"mlir(
+          func.func @main(%a: !qco.qubit, %b: !qco.qubit)
+              -> (!qco.qubit, !qco.qubit) {
+            %phase = arith.constant 0.39269908169872414 : f64
+            qco.gphase(%phase)
+            return %a, %b : !qco.qubit, !qco.qubit
+          })mlir"},
                     UnitaryCase{"YAndSign", 3, R"mlir(
           func.func @main(%a: !qco.qubit, %b: !qco.qubit, %c: !qco.qubit)
               -> (!qco.qubit, !qco.qubit, !qco.qubit) {
@@ -640,7 +672,9 @@ INSTANTIATE_TEST_SUITE_P(
     PBC, PPMRoundTripTest,
     testing::Values(MeasurementCase{"Plus", "ZZ", Sign::Plus},
                     MeasurementCase{"Minus", "-ZZ", Sign::Minus},
-                    MeasurementCase{"ThreeQubits", "-XYZ", Sign::Minus}),
+                    MeasurementCase{"ThreeQubits", "-XYZ", Sign::Minus},
+                    MeasurementCase{"IdentityLetter", "XIZ", Sign::Plus},
+                    MeasurementCase{"AllIdentity", "-II", Sign::Minus}),
     [](const testing::TestParamInfo<MeasurementCase>& info) {
       return std::string(info.param.name);
     });

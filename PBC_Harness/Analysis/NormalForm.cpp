@@ -49,7 +49,7 @@ using Wire = std::pair<Value, int64_t>;
 
 constexpr int64_t SCALAR_WIRE = -1;
 
-/// The letter that a measurement applies to one wire.
+/// The letter X, Y, or Z that a measurement applies to one wire.
 struct MeasuredLetter {
   size_t measurement;
   Pauli pauli;
@@ -134,9 +134,14 @@ private:
     auto letters = measurement.getPaulis().getAsValueRange<PauliAttr, Pauli>();
 
     // For each earlier measurement, count the shared wires on which the
-    // letters differ. An odd count means that the products anticommute.
+    // letters differ and neither letter is I. An odd count means that the
+    // products anticommute. I commutes with every letter, so the history
+    // does not record it.
     DenseMap<size_t, size_t> differingWires;
     for (auto [wire, pauli] : llvm::zip_equal(wires, letters)) {
+      if (pauli == Pauli::I) {
+        continue;
+      }
       for (const auto& earlier : history_[wire]) {
         if (earlier.pauli != pauli) {
           ++differingWires[earlier.measurement];
@@ -161,7 +166,9 @@ private:
     }
 
     for (auto [wire, pauli] : llvm::zip_equal(wires, letters)) {
-      history_[wire].push_back({.measurement = id, .pauli = pauli});
+      if (pauli != Pauli::I) {
+        history_[wire].push_back({.measurement = id, .pauli = pauli});
+      }
     }
     measurements_.push_back(measurement);
     tieWires(measurement);

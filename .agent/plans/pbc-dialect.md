@@ -42,10 +42,11 @@ simulation of `pbc.ppm`, a `QCOProgramBuilder` API, and pages in `docs/`.
 ## Background
 
 Litinski defines a Pauli product rotation as `P_φ = exp(−iPφ)` (arXiv
-1808.02892v3, Sec. 1, p. 5). `P` is a tensor product of Pauli operators X, Y,
-and Z. On one qubit, `P_φ` is the standard rotation `R_P(2φ)`. The dialect
-supports the angles `φ = ±π/2^k` for an integer `k ≥ 1`. The rotation
-`P_{π/2^k}` lies in level `k` of the Clifford hierarchy:
+1808.02892v3, Sec. 1, p. 5). `P` is a tensor product of the single-qubit Pauli
+operators I, X, Y, and Z, where I is the identity (Litinski writes `1`). On one
+qubit, `P_φ` is the standard rotation `R_P(2φ)`. The dialect supports the angles
+`φ = ±π/2^k` for an integer `k ≥ 1`. The rotation `P_{π/2^k}` lies in level `k`
+of the Clifford hierarchy:
 
 | `k` | Angle | Kind         | Single-qubit example                   |
 | --- | ----- | ------------ | -------------------------------------- |
@@ -63,7 +64,8 @@ Signs are necessary. T† is `Z_{−π/8}` up to global phase, and Litinski's
 commutation rule turns a product `P'` that anticommutes with a π/4 rotation
 about `P` into `±iPP'`, a product with sign +1 or −1. Because `(−P)_φ = P_{−φ}`,
 a negative angle and a negative product describe the same rotation. A Pauli
-product measurement `M_P` measures the eigenvalue +1 or −1 of `P`.
+product measurement `M_P` measures the eigenvalue +1 or −1 of `P`. If `P` is the
+identity on every qubit, the outcome is fixed.
 
 ## Decisions
 
@@ -124,17 +126,28 @@ product measurement `M_P` measures the eigenvalue +1 or −1 of `P`.
    Without the interface, QCO DD simulation rejects PBC operations, and every
    test needs a separate lowering and a comparison up to global phase.
 
-4. **Two TableGen enums.** `#pbc.pauli` has the cases `X`, `Y`, and `Z`;
-   `#pbc.sign` has `plus` (0) and `minus` (1). Both are `I32EnumAttr`s wrapped
-   in `EnumAttr`s, as CBit does for `#cbit.init`, and both operations share
-   them.
+4. **Two TableGen enums.** `#pbc.pauli` has the cases `I` (0), `X` (1), `Y` (2),
+   and `Z` (3), in the order of the Pauli matrices σ₀ to σ₃; `#pbc.sign` has
+   `plus` (0) and `minus` (1). Both are `I32EnumAttr`s wrapped in `EnumAttr`s,
+   as CBit does for `#cbit.init`, and both operations share them. No code
+   depends on the case values, and textual IR prints the letters.
 
-   `Pauli` has no identity case. A qubit on which the product acts as the
-   identity is not an operand, which prevents false wire dependencies between
-   commuting rotations. Pauli algebra in later transformations can still produce
-   identities, for example in `iPP'`, and must then remove those qubits from the
-   operand list. The enum is generated from TableGen rather than reusing the C++
-   enum `mqt::PauliAxis`, so that IR carries typed enum attributes.
+   `Pauli` includes the identity because measurements need it. A measurement
+   keeps its qubits and its outcome when its product acts as the identity on
+   some or all of them. A measurement of `±I` has a fixed outcome (0 for `plus`,
+   1 for `minus`), but later operations can still use that outcome. Without `I`,
+   such a measurement would have no letters and could not be written. Pauli
+   algebra in later transformations, for example `iPP'`, produces identities and
+   can keep them instead of changing the operand list.
+
+   A qubit with the letter `I` stays an operand, so the operation stays ordered
+   with the other operations on that qubit. For rotations, this order is a false
+   wire dependency between operations that commute, and removing the qubit gives
+   the same operator. Producers that do not need the order omit such qubits:
+   `qco-to-pbc` writes Litinski's `(1⊗X)` as a single-qubit `X` rotation. Code
+   that tests commutation must treat `I` as commuting with every letter
+   (decision 11). The enum is generated from TableGen rather than reusing the
+   C++ enum `mqt::PauliAxis`, so that IR carries typed enum attributes.
 
    `Sign` is an enum rather than a `UnitAttr`, so that both operations share one
    typed attribute, generic IR states its meaning (`#pbc.sign<minus>`), and
@@ -228,7 +241,8 @@ product measurement `M_P` measures the eigenvalue +1 or −1 of `P`.
        have been absorbed;
     3. no `pbc.ppr` after a `pbc.ppm`;
     4. measured products that commute in pairs. Two products commute exactly
-       when the number of shared wires on which their letters differ is even.
+       when the number of shared wires on which their letters differ and neither
+       letter is `I` is even.
 
     A wire is a scalar root, or a register with a constant slot index.
     `qco::collectWireOrigins` cannot provide this: it maps the remaining tensor
@@ -254,14 +268,14 @@ change quickly, so check them again before relying on details.
 | [FTQC](https://github.com/QSCSoftwareEcosystem/FTQC) (arXiv 2611.13301), `aec92fa`                                                     | none; Clifford+T gates on code-typed logical qubits             | two-patch XX/ZZ lattice surgery only                                                              |
 | [inconspiquous](https://github.com/xdslproject/inconspiquous) (xDSL), `ab7fb4f`                                                        | none; gates are attributes on a generic `qssa.gate`             | float multiple of π                                                                               |
 
-The dialect follows QLX in its `Pauli` enum without identity and in putting
-qubits before the measurement bit, QLX and Catalyst in separate signs on
-rotations and measurements, and `qlx-verify-pbc` in the normal-form check. It
-differs in three ways: typed attributes on dedicated operations instead of
-strings or parameter dictionaries, an exact angle exponent, and products without
-a qubit limit. Every project that implements Pauli algebra uses symplectic bits
-(QLX masks, FTQC `PauliUtils.h`, inconspiquous `PauliProp`); here, the passes
-that need them compute them.
+The dialect follows Quake in allowing I in a product, QLX in putting qubits
+before the measurement bit, QLX and Catalyst in separate signs on rotations and
+measurements, and `qlx-verify-pbc` in the normal-form check. It differs in three
+ways: typed attributes on dedicated operations instead of strings or parameter
+dictionaries, an exact angle exponent, and products without a qubit limit. Every
+project that implements Pauli algebra uses symplectic bits (QLX masks, FTQC
+`PauliUtils.h`, inconspiquous `PauliProp`); here, the passes that need them
+compute them.
 
 Conventions differ between the projects, so convert angles before comparing
 them. Quake's `exp_pauli(θ, P)` is Litinski's `P_{−θ}`, and QLX's `R_P(θ)` is
@@ -282,14 +296,18 @@ ctest --preset release -L pbc-harness
 ```
 
 The tests cover custom and generic round trips for both operations, both signs,
-and `k` = 1, 2, 3, 10, and 63; diagnostics for an empty product, an unknown
-letter, mismatched letters and operands, invalid angles, and out-of-range
-exponents; the C++ builders; linearity through registers and positional wire
-correspondence of `pbc.ppm`; the QCO cleanup pipeline on a mixed program; and
-the normal-form rules, including both wire-identity cases of decision 11. Nine
-exact unitary oracles compare rotations with independent QCO circuits, including
-Litinski's CNOT identity, which needs `gphase(π/4)`, and a `ZX` rotation against
-`qco.rzx`, which fails if operand order is reversed.
+products with `I` letters and products of only `I`, and `k` = 1, 2, 3, 10, and
+63; diagnostics for an empty product, an unknown letter, mismatched letters and
+operands, invalid angles, and out-of-range exponents; the C++ builders;
+linearity through registers and positional wire correspondence of `pbc.ppm`; the
+QCO cleanup pipeline on a mixed program; and the normal-form rules, including
+both wire-identity cases of decision 11 and `I` letters in both directions: `ZI`
+and `ZX` commute, but `XI` and `ZX` anticommute although their letters differ on
+both wires. Eleven exact unitary oracles compare rotations with independent QCO
+circuits, including Litinski's CNOT identity, which needs `gphase(π/4)`; a `ZX`
+rotation against `qco.rzx`, which fails if operand order is reversed; a `ZIX`
+rotation against `qco.rzx` on the outer qubits; and an `II` rotation against
+`qco.gphase`.
 
 Repository lint needs care for files under `PBC_Harness/`:
 
@@ -309,13 +327,19 @@ Repository lint needs care for files under `PBC_Harness/`:
   `PBC_Harness/` otherwise inherits the root configuration, whose
   `misc-const-correctness` conflicts with the rule against `const` MLIR handles.
 
-Latest local result: both targets build without warnings, and all 50 tests pass.
-Mutating the matrix (reversed operand order, or no factor `i` for Y) fails the
-expected unitary oracles. The pre-commit hooks pass on all harness files, the
-four source gates pass by hand, and clang-tidy 23 with the MLIR configuration
-reports no findings in the six harness sources and their headers.
-`uvx nox -s cpp-lint` was not run, because its compile database has no harness
-sources.
+Latest local result: both targets build without warnings, and all 75 harness
+tests pass. Mutating the matrix (reversed operand order, no factor `i` for Y, or
+`I` treated as X or Z) fails the expected unitary oracles. Counting `I` letters
+in the commutation check fails the identity cases of the normal-form tests. A
+temporary test, not kept, compared `PPROp::getUnitaryMatrix` with
+`cos φ·I − i·sin φ·P`, with `P` built from Kronecker products, for every product
+of one to three letters from I, X, Y, and Z, both signs, and `k` from 1 to 4.
+The pre-commit hooks pass on the changed files. The `typos` hook can rewrite a
+Pauli string in IR text that resembles a misspelled word, so check its changes
+to test sources. The four source gates pass by hand, and clang-tidy 23 with the
+MLIR configuration reports no findings in the changed harness sources and their
+headers. `uvx nox -s cpp-lint` was not run, because its compile database has no
+harness sources.
 
 ## Limitations and follow-ups
 
@@ -330,7 +354,8 @@ sources.
   with `k + 1` and the sign of the rotation with `k`, because
   `π/2^k − π/2^(k+1) = π/2^(k+1)`. Other pairs stay separate. The sign of a
   `k = 1` rotation may be normalized to `plus` with `qco.gphase(π)` (decision
-  7).
+  7). A rotation can drop its qubits with the letter `I`, and a rotation whose
+  letters are all `I` becomes `qco.gphase(−φ)` (decision 4).
 - Litinski's transformations: move Clifford rotations (`k ≤ 2`) past rotations
   of any `k` and absorb them into measurements, producing the form that
   `pbc::verifyNormalForm` accepts. These need Pauli algebra on products aligned

@@ -96,6 +96,20 @@ INSTANTIATE_TEST_SUITE_P(
             qco.sink %b4 : !qco.qubit
             return
           })mlir"},
+        // ZI and ZX differ only where one letter is I, so they commute. -I
+        // commutes with every product and always gives outcome 1.
+        NormalFormCase{"IdentityLettersCommute", R"mlir(
+          func.func @main() -> i1 {
+            %a = qco.alloc : !qco.qubit
+            %b = qco.alloc : !qco.qubit
+            %a1, %b1 = pbc.ppr ZI pi_8 %a, %b : !qco.qubit, !qco.qubit
+            %a2, %b2, %m0 = pbc.ppm ZI %a1, %b1 : !qco.qubit, !qco.qubit
+            %a3, %b3, %m1 = pbc.ppm ZX %a2, %b2 : !qco.qubit, !qco.qubit
+            %a4, %m2 = pbc.ppm -I %a3 : !qco.qubit
+            qco.sink %a4 : !qco.qubit
+            qco.sink %b3 : !qco.qubit
+            return %m2 : i1
+          })mlir"},
         NormalFormCase{"MeasurementsOnDistinctRegisterSlots", R"mlir(
           func.func @main() {
             %c0 = arith.constant 0 : index
@@ -164,6 +178,16 @@ INSTANTIATE_TEST_SUITE_P(
               -> (!qco.qubit, !qco.qubit) {
             %a1, %b1, %m0 = pbc.ppm XZ %a, %b : !qco.qubit, !qco.qubit
             %a2, %b2, %m1 = pbc.ppm ZZ %a1, %b1 : !qco.qubit, !qco.qubit
+                loc("offending")
+            return %a2, %b2 : !qco.qubit, !qco.qubit
+          })mlir"},
+        // XI and ZX have different letters on both wires, but I commutes with
+        // X, so the products anticommute.
+        NormalFormCase{"AnticommutingMeasurementsWithIdentityLetter", R"mlir(
+          func.func @main(%a: !qco.qubit, %b: !qco.qubit)
+              -> (!qco.qubit, !qco.qubit) {
+            %a1, %b1, %m0 = pbc.ppm XI %a, %b : !qco.qubit, !qco.qubit
+            %a2, %b2, %m1 = pbc.ppm ZX %a1, %b1 : !qco.qubit, !qco.qubit
                 loc("offending")
             return %a2, %b2 : !qco.qubit, !qco.qubit
           })mlir"},

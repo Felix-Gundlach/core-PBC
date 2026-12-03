@@ -57,7 +57,7 @@ static void printSign(OpAsmPrinter& printer, Operation* /*op*/, SignAttr sign) {
   }
 }
 
-// A bare identifier such as `XZY`. Letter `i` acts on operand `i`.
+// A bare identifier such as `XIZ`. Letter `i` acts on operand `i`.
 static ParseResult parsePauliProduct(OpAsmParser& parser, ArrayAttr& paulis) {
   const auto loc = parser.getCurrentLocation();
   StringRef letters;
@@ -71,7 +71,7 @@ static ParseResult parsePauliProduct(OpAsmParser& parser, ArrayAttr& paulis) {
     const auto pauli = symbolizePauli(letters.substr(i, 1));
     if (!pauli) {
       return parser.emitError(loc)
-             << "expected a Pauli product of the letters X, Y, and Z, but "
+             << "expected a Pauli product of the letters I, X, Y, and Z, but "
                 "found '"
              << letters << "'";
     }
@@ -173,7 +173,8 @@ double PPROp::getAngle() {
 
 qco::DynamicMatrix PPROp::getUnitaryMatrix() {
   // P|x⟩ = phase(x)·|x ⊕ flipMask⟩: X and Y flip their bit, Y and Z multiply
-  // by −1 when their bit is set, and each Y contributes a factor i.
+  // by −1 when their bit is set, and each Y contributes a factor i. I does
+  // not change its bit.
   const size_t numQubits = getQubitsIn().size();
   uint64_t flipMask = 0;
   uint64_t signMask = 0;
@@ -183,6 +184,8 @@ qco::DynamicMatrix PPROp::getUnitaryMatrix() {
     // Operand 0 is the most significant basis bit.
     const uint64_t bit = uint64_t{1} << (numQubits - 1 - i);
     switch (pauli) {
+    case Pauli::I:
+      break;
     case Pauli::X:
       flipMask |= bit;
       break;

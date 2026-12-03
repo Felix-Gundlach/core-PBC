@@ -65,10 +65,12 @@ qubits:
 `pbc.ppr` applies `P_φ = exp(−iPφ)` with `φ = ±π/2^k` for `1 ≤ k ≤ 63`,
 including global phase. `pbc.ppm` measures the signed product and returns the
 qubits followed by an `i1` outcome. Letter `i` of the product acts on operand
-`i`. Both operations use QCO's linear qubit semantics, so one function can mix
-QCO and PBC operations, and `qco::verifyLinearity` applies unchanged. The
-TableGen descriptions in `IR/PBCDialect.td` and `IR/PBCOps.td` are the reference
-for the syntax and semantics.
+`i`. The letters are `I`, `X`, `Y`, and `Z`. With `I`, an operation keeps a
+qubit on which it acts as the identity; for example, `pbc.ppm -I` measures `−I`,
+whose outcome is always 1. Both operations use QCO's linear qubit semantics, so
+one function can mix QCO and PBC operations, and `qco::verifyLinearity` applies
+unchanged. The TableGen descriptions in `IR/PBCDialect.td` and `IR/PBCOps.td`
+are the reference for the syntax and semantics.
 
 `pbc.ppr` implements QCO's `UnitaryOpInterface`, so the QCO DD simulator and
 `mqt::test::expectFullUnitaryEqual` compare PBC programs with QCO circuits

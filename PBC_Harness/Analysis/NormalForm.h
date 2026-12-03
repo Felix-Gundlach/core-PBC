@@ -32,7 +32,8 @@ namespace mlir::pbc {
 ///    rotations (`k ≤ 2`) must be absorbed into the measurements.
 /// 3. No `pbc.ppr` follows a `pbc.ppm` in block order.
 /// 4. The measured products commute in pairs. Two products commute exactly
-///    when the number of shared wires on which their letters differ is even.
+///    when the number of shared wires on which their letters differ and
+///    neither letter is `I` is even.
 ///
 /// A wire is a scalar qubit root (an allocation, a static qubit, or a block
 /// argument), or a register root together with a constant slot index. A
