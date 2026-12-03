@@ -19,6 +19,7 @@
 
 #include "Conversion/QCOToPBC.h"
 #include "IR/PBCDialect.h"
+#include "Transforms/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -34,13 +35,17 @@
 #include "mlir/Transforms/Passes.h"
 #include "mlir/Transforms/ViewOpGraph.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <system_error>
@@ -63,51 +68,141 @@ c = measure q;
 )";
 
 namespace {
-enum class EmitMode : uint8_t { Stdout, File, Dot };
-} // namespace
+// The stages run in this order. Each stage starts from the IR of the stage
+// before it.
+enum class Stage : uint8_t { QC, QCO, PBC, Absorbed };
+enum class EmitKind : uint8_t { Stdout, File, Dot };
 
-// Output files, relative to PBC_HARNESS_OUTPUT_DIR. The build sets that macro
-// to PBC_Harness/outputs. Each stage uses its own files, so the stages can be
-// compared.
-static constexpr const char* QC_MLIR_OUTPUT_FILE = "qc-output.qc.mlir";
-static constexpr const char* QC_DOT_OUTPUT_FILE = "qc-output.dot";
-static constexpr const char* QCO_MLIR_OUTPUT_FILE = "qco-output.qco.mlir";
-static constexpr const char* QCO_DOT_OUTPUT_FILE = "qco-output.dot";
-static constexpr const char* PBC_MLIR_OUTPUT_FILE = "pbc-output.pbc.mlir";
-static constexpr const char* PBC_DOT_OUTPUT_FILE = "pbc-output.dot";
+struct StageInfo {
+  // Stem of the output files: <name>-output.<dialect>.mlir, <name>-output.dot
+  // and <name>-output.png.
+  StringRef name;
+  // Dialect of the operations that the stage produces, for the file extension.
+  StringRef dialect;
+};
+
+constexpr std::array<StageInfo, 4> STAGES = {
+    {{.name = "qc", .dialect = "qc"},
+     {.name = "qco", .dialect = "qco"},
+     {.name = "pbc", .dialect = "pbc"},
+     {.name = "absorbed", .dialect = "pbc"}}};
+
+// Returns the path of an output file in PBC_HARNESS_OUTPUT_DIR. The build sets
+// that macro to PBC_Harness/outputs.
+llvm::SmallString<128> outputPath(const StageInfo& stage, StringRef suffix) {
+  llvm::SmallString<128> path(PBC_HARNESS_OUTPUT_DIR);
+  llvm::sys::path::append(path, stage.name + "-output" + suffix);
+  return path;
+}
+
+llvm::SmallString<16> mlirSuffix(const StageInfo& stage) {
+  return llvm::SmallString<16>({".", stage.dialect, ".mlir"});
+}
+
+// Removes the IR, graph and image of the stage. Files that do not exist are
+// ignored.
+bool removeOutputs(const StageInfo& stage) {
+  for (const auto& path :
+       {outputPath(stage, mlirSuffix(stage)), outputPath(stage, ".dot"),
+        outputPath(stage, ".png")}) {
+    if (std::error_code ec =
+            llvm::sys::fs::remove(path, /*IgnoreNonExisting=*/true)) {
+      llvm::errs() << "Cannot remove " << path << ": " << ec.message() << "\n";
+      return false;
+    }
+  }
+  return true;
+}
+
+// Writes the IR and the view-op-graph Graphviz graph of the stage, as
+// requested.
+bool writeOutputs(ModuleOp moduleOp, const StageInfo& stage, bool file,
+                  bool dot) {
+  if (file) {
+    auto path = outputPath(stage, mlirSuffix(stage));
+    std::error_code ec;
+    llvm::raw_fd_ostream os(path, ec);
+    if (ec) {
+      llvm::errs() << "Cannot open " << path << ": " << ec.message() << "\n";
+      return false;
+    }
+    moduleOp->print(os);
+  }
+  if (dot) {
+    auto path = outputPath(stage, ".dot");
+    std::error_code ec;
+    llvm::raw_fd_ostream os(path, ec);
+    if (ec) {
+      llvm::errs() << "Cannot open " << path << ": " << ec.message() << "\n";
+      return false;
+    }
+    // The pass does not change the IR. It only prints the graph to the stream.
+    auto pm = PassManager::on<ModuleOp>(moduleOp.getContext());
+    pm.addPass(createViewOpGraphPass(os));
+    if (failed(pm.run(moduleOp.getOperation()))) {
+      return false;
+    }
+  }
+  return true;
+}
+} // namespace
 
 // me code :)
 int main(int argc, char** argv) {
   /*
    * Command Line Options
    */
-  llvm::cl::opt<EmitMode> emitMode(
-      "emit", llvm::cl::desc("Where to write the IR"),
+  llvm::cl::opt<Stage> lastStage(
+      "stage", llvm::cl::desc("The last stage to run"),
       llvm::cl::values(
-          clEnumValN(EmitMode::Stdout, "stdout", "Print the IR to stdout"),
-          clEnumValN(EmitMode::File, "file",
-                     "Write the IR to PBC_Harness/outputs/qc-output.qc.mlir "
-                     "(qco-output.qco.mlir with --lower-to-qco, "
-                     "pbc-output.pbc.mlir with --lower-to-pbc)"),
-          clEnumValN(EmitMode::Dot, "dot",
-                     "Write the view-op-graph Graphviz output to "
-                     "PBC_Harness/outputs/qc-output.dot "
-                     "(qco-output.dot with --lower-to-qco, pbc-output.dot "
-                     "with --lower-to-pbc)")),
-      llvm::cl::init(EmitMode::Stdout));
+          clEnumValN(Stage::QC, "qc", "Translate the qasm program to QC"),
+          clEnumValN(Stage::QCO, "qco", "Then convert QC to QCO (qc-to-qco)"),
+          clEnumValN(Stage::PBC, "pbc",
+                     "Then convert the Clifford+T gates to Pauli product "
+                     "rotations (qco-to-pbc, normalize-global-phases)"),
+          clEnumValN(Stage::Absorbed, "absorbed",
+                     "Then remove the Clifford rotations "
+                     "(pbc-absorb-clifford-rotations)")),
+      llvm::cl::init(Stage::QC));
+  llvm::cl::list<EmitKind> emitKinds(
+      "emit",
+      llvm::cl::desc("Comma-separated list of outputs (default: stdout)"),
+      llvm::cl::CommaSeparated,
+      llvm::cl::values(
+          clEnumValN(EmitKind::Stdout, "stdout",
+                     "Print the IR of the last stage to stdout"),
+          clEnumValN(EmitKind::File, "file",
+                     "Write the IR of each stage that ran to "
+                     "PBC_Harness/outputs/<stage>-output.<dialect>.mlir"),
+          clEnumValN(EmitKind::Dot, "dot",
+                     "Write the view-op-graph Graphviz graph of each stage "
+                     "that ran to PBC_Harness/outputs/<stage>-output.dot")));
   llvm::cl::opt<bool> simplify(
       "simplify", llvm::cl::desc("Run canonicalize and CSE on the QC IR"),
       llvm::cl::init(false));
-  llvm::cl::opt<bool> lowerQCO(
-      "lower-to-qco",
-      llvm::cl::desc("Convert the QC IR to QCO before emitting it"),
-      llvm::cl::init(false));
-  llvm::cl::opt<bool> lowerPBC(
-      "lower-to-pbc",
-      llvm::cl::desc("Convert the QC IR to QCO, then the Clifford+T gates to "
-                     "Pauli product rotations, before emitting it"),
-      llvm::cl::init(false));
   llvm::cl::ParseCommandLineOptions(argc, argv, "PBC simple setup harness\n");
+
+  const bool emitStdout =
+      emitKinds.empty() || llvm::is_contained(emitKinds, EmitKind::Stdout);
+  const bool emitFile = llvm::is_contained(emitKinds, EmitKind::File);
+  const bool emitDot = llvm::is_contained(emitKinds, EmitKind::Dot);
+
+  /*
+   * Output preparation
+   */
+  // Remove the files of all stages first, so that the directory contains only
+  // the outputs of this run, even if a stage fails.
+  if (std::error_code ec =
+          llvm::sys::fs::create_directories(PBC_HARNESS_OUTPUT_DIR)) {
+    llvm::errs() << "Cannot create " << PBC_HARNESS_OUTPUT_DIR << ": "
+                 << ec.message() << "\n";
+    return 1;
+  }
+  for (const auto& stage : STAGES) {
+    if (!removeOutputs(stage)) {
+      return 1;
+    }
+  }
 
   /*
    * Preparing Dialects
@@ -122,7 +217,7 @@ int main(int argc, char** argv) {
   context.loadAllAvailableDialects();
 
   /*
-   * QC(O)-MLIR preparation
+   * Stages
    */
   std::string qasmString = BELL_STATE_QASM;
   auto moduleOp = qc::translateOpenQASMToQC(qasmString, &context);
@@ -131,32 +226,42 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  if (simplify) {
+  for (size_t i = 0; i < STAGES.size(); ++i) {
+    const auto stage = static_cast<Stage>(i);
+    if (stage > lastStage) {
+      break;
+    }
+
     PassManager pm(&context);
-    // Canonicalizer moves constants to function start and merges equal
-    // constants.
-    pm.addPass(createCanonicalizerPass());
-    // CSE  merges equal operations without side effects.
-    pm.addPass(createCSEPass());
+    switch (stage) {
+    case Stage::QC:
+      break;
+    case Stage::QCO:
+      pm.addPass(createQCToQCO());
+      break;
+    case Stage::PBC:
+      pm.addPass(pbc::createQCOToPBC());
+      // qco-to-pbc adds one global phase for each gate. This merges them.
+      pm.addPass(mlir::mqt::createNormalizeGlobalPhases());
+      break;
+    case Stage::Absorbed:
+      pm.addPass(pbc::createAbsorbCliffordRotations());
+      break;
+    }
+
+    if (simplify) {
+      // Canonicalizer moves constants to function start and merges equal
+      // constants.
+      pm.addPass(createCanonicalizerPass());
+      // CSE merges equal operations without side effects.
+      pm.addPass(createCSEPass());
+    }
+
     if (failed(pm.run(*moduleOp))) {
       return 1;
     }
-  }
 
-  if (lowerQCO || lowerPBC) {
-    PassManager pm(&context);
-    pm.addPass(createQCToQCO());
-    if (failed(pm.run(*moduleOp))) {
-      return 1;
-    }
-  }
-
-  if (lowerPBC) {
-    PassManager pm(&context);
-    pm.addPass(pbc::createQCOToPBC());
-    // qco-to-pbc adds one global phase for each gate. This merges them.
-    pm.addPass(mlir::mqt::createNormalizeGlobalPhases());
-    if (failed(pm.run(*moduleOp))) {
+    if (!writeOutputs(*moduleOp, STAGES[i], emitFile, emitDot)) {
       return 1;
     }
   }
@@ -164,47 +269,8 @@ int main(int argc, char** argv) {
   /*
    * Output MLIR
    */
-  if (emitMode == EmitMode::Stdout) {
+  if (emitStdout) {
     moduleOp->print(llvm::outs());
-    return 0;
   }
-
-  llvm::SmallString<128> outputFile(PBC_HARNESS_OUTPUT_DIR);
-  std::error_code ec = llvm::sys::fs::create_directories(outputFile);
-  if (ec) {
-    llvm::errs() << "Cannot create " << outputFile << ": " << ec.message()
-                 << "\n";
-    return 1;
-  }
-  const bool file = emitMode == EmitMode::File;
-  if (lowerPBC) {
-    llvm::sys::path::append(outputFile,
-                            file ? PBC_MLIR_OUTPUT_FILE : PBC_DOT_OUTPUT_FILE);
-  } else if (lowerQCO) {
-    llvm::sys::path::append(outputFile,
-                            file ? QCO_MLIR_OUTPUT_FILE : QCO_DOT_OUTPUT_FILE);
-  } else {
-    llvm::sys::path::append(outputFile,
-                            file ? QC_MLIR_OUTPUT_FILE : QC_DOT_OUTPUT_FILE);
-  }
-  llvm::raw_fd_ostream os(outputFile, ec);
-  if (ec) {
-    llvm::errs() << "Cannot open " << outputFile << ": " << ec.message()
-                 << "\n";
-    return 1;
-  }
-
-  if (emitMode == EmitMode::File) {
-    moduleOp->print(os);
-    return 0;
-  }
-
-  // The pass does not change the IR. It only prints the graph to the stream.
-  auto pm = PassManager::on<ModuleOp>(&context);
-  pm.addPass(createViewOpGraphPass(os));
-  if (failed(pm.run(moduleOp->getOperation()))) {
-    return 1;
-  }
-
   return 0;
 }

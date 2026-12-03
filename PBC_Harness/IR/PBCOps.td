@@ -70,7 +70,7 @@ def PPROp
                                        "qubits_in", "qubits_out", "$_self">]> {
   let summary = "Apply a Pauli product rotation";
   let description = [{
-    Applies the rotation `P_φ = exp(−iPφ) = cos φ · I − i·sin φ · P` with the
+    Applies the rotation `P_φ = exp(-iPφ) = cos φ · I - i·sin φ · P` with the
     angle `φ = s·π/2^k`, as Litinski defines it in "A Game of Surface Codes"
     (arXiv:1808.02892, Sec. 1). Letter `i` of the Pauli product `P` acts on
     operand `i`, and result `i` continues operand `i`. The product needs at
@@ -78,13 +78,13 @@ def PPROp
 
     The custom syntax prints the product as a string of the letters I, X, Y,
     and Z, and the angle as `pi_N` with the denominator `N = 2^k`. A minus sign
-    before the angle sets the sign `s = −1`. Because `(−P)_φ = P_{−φ}`, the
+    before the angle sets the sign `s = -1`. Because `(-P)_φ = P_{-φ}`, the
     sign can also be read as the sign of the product.
 
     The rotation is exact, including global phase. For example, the T gate is
     `e^{iπ/8}·Z_{π/8}`, and S is `e^{iπ/4}·Z_{π/4}`. For `k = 1`, the two
-    signs differ only by a global phase, because `P_{−π/2} = −P_{π/2}`. A
-    rotation whose letters are all `I` is the global phase `e^{−iφ}`.
+    signs differ only by a global phase, because `P_{-π/2} = -P_{π/2}`. A
+    rotation whose letters are all `I` is the global phase `e^{-iφ}`.
 
     The unitary matrix has `4^n` entries for `n` operands. Use it only for
     rotations on few qubits.
@@ -138,7 +138,7 @@ def PPROp
     [[nodiscard]] bool isPauli() { return getAngleExponent() == 1; }
     /// Returns true if the rotation is a Clifford operator (`k ≤ 2`).
     [[nodiscard]] bool isClifford() { return getAngleExponent() <= 2; }
-    /// Returns the matrix `cos φ · I − i·sin φ · P`.
+    /// Returns the matrix `cos φ · I - i·sin φ · P`.
     ///
     /// Operand 0 labels the most significant basis bit, as in QCO.
     [[nodiscard]] ::mlir::qco::DynamicMatrix getUnitaryMatrix();
@@ -158,15 +158,15 @@ def PPMOp
                                   "qubits_in", "qubits_out", "$_self">]> {
   let summary = "Measure a Pauli product";
   let description = [{
-    Measures the eigenvalue +1 or −1 of the signed Pauli product `s·P`.
+    Measures the eigenvalue +1 or -1 of the signed Pauli product `s·P`.
     Letter `i` of `P` acts on operand `i`, and result `i` continues operand
     `i`. The product needs at least one letter and has one letter for each
     operand. The last result is the outcome: 0 means eigenvalue +1, and 1
-    means eigenvalue −1. If every letter is `I`, the outcome is fixed: 0 for
-    `s = +1` and 1 for `s = −1`.
+    means eigenvalue -1. If every letter is `I`, the outcome is fixed: 0 for
+    `s = +1` and 1 for `s = -1`.
 
     The custom syntax prints the product as a string of the letters I, X, Y,
-    and Z. A minus sign before the product sets `s = −1`.
+    and Z. A minus sign before the product sets `s = -1`.
 
     Example:
     ```mlir

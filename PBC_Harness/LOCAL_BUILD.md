@@ -22,33 +22,38 @@ Build with `CMAKE_BUILD_PARALLEL_LEVEL=5` (4 if other heavy programs are open).
 To build the harness with `-DMQT_BUILD_PBC_HARNESS=ON`, `pbc: configure` task is
 run.
 
-`pbc-simple-setup` translates a qasm program to the QC dialect. `--emit` selects
-what it writes:
+`pbc-simple-setup` translates a qasm program to the QC dialect and then runs the
+stages up to the one that `--stage` selects. Each stage starts from the IR of
+the stage before it:
 
-| Argument                  | Output                                                         |
-| ------------------------- | -------------------------------------------------------------- |
-| `--emit=stdout` (default) | IR on stdout                                                   |
-| `--emit=file`             | IR in `outputs/<stage>-output.<stage>.mlir`                    |
-| `--emit=dot`              | `view-op-graph` Graphviz graph in `outputs/<stage>-output.dot` |
+| `--stage`      | Passes of the stage                          | Output stem |
+| -------------- | -------------------------------------------- | ----------- |
+| `qc` (default) | canonicalize and CSE, only with `--simplify` | `qc`        |
+| `qco`          | `qc-to-qco`                                  | `qco`       |
+| `pbc`          | `qco-to-pbc`, `normalize-global-phases`      | `pbc`       |
+| `absorbed`     | `pbc-absorb-clifford-rotations`              | `absorbed`  |
 
-`<stage>` is the last stage that ran: `qc`, `qco` with `--lower-to-qco`, or
-`pbc` with `--lower-to-pbc`. Files always go to `PBC_Harness/outputs`. It is
-excluded from Git locally through `.git/info/exclude`.
+`--emit` takes a comma-separated list of outputs:
 
-Three flags change the IR before it is written:
+| Value              | Output                                                                               |
+| ------------------ | ------------------------------------------------------------------------------------ |
+| `stdout` (default) | IR of the last stage on stdout                                                       |
+| `file`             | IR of each stage that ran in `outputs/<stem>-output.<dialect>.mlir`                  |
+| `dot`              | `view-op-graph` Graphviz graph of each stage that ran in `outputs/<stem>-output.dot` |
 
-| Argument         | Effect                                                                           |
-| ---------------- | -------------------------------------------------------------------------------- |
-| `--simplify`     | Runs canonicalize and CSE on the QC IR                                           |
-| `--lower-to-qco` | Runs `qc-to-qco` after `--simplify`                                              |
-| `--lower-to-pbc` | Runs `qc-to-qco`, `qco-to-pbc`, and `normalize-global-phases` after `--simplify` |
+`<dialect>` is `qc`, `qco`, or `pbc`; the `absorbed` stage writes
+`absorbed-output.pbc.mlir`. Before the first stage, the harness deletes the
+`.mlir`, `.dot`, and `.png` files of all stages, so `outputs` contains only the
+files of the current run. If a stage fails, the files of the stages before it
+remain. Files always go to `PBC_Harness/outputs`. It is excluded from Git
+locally through `.git/info/exclude`.
 
-All launch configs in `.vscode/launch.json` build the harness first, then run it
-under `gdb`.
-
-`pbc: render qc op graph` and `pbc: render qco op graph` convert the `.dot` file
-of their stage to a `.png` in `outputs` with `dot` and open the image in VS
-Code. `pbc: render op graph` asks which of the two to render.
+`.vscode/launch.json` has one launch config for each stage: QC, QCO, PBC, and
+PBC absorbed. Each one builds the harness, runs it under `gdb` with
+`--simplify --stage=<stage> --emit=stdout,file,dot`, and then runs the task
+`pbc: render op graphs`. That task converts each `.dot` file in `outputs` to a
+`.png` with `dot` and then deletes the `.dot` file. If `dot` fails, the `.dot`
+file remains.
 
 ## The PBC dialect
 
@@ -95,15 +100,33 @@ gate on its own, so its output still contains Pauli and Clifford rotations and
 is not in normal form. The pass description in `Conversion/QCOToPBC.td` is the
 reference.
 
-For the Bell-state program, `--lower-to-pbc` turns `h` into `Z pi_4`, `X pi_4`,
+For the Bell-state program, `--stage=pbc` turns `h` into `Z pi_4`, `X pi_4`,
 `Z pi_4` and `cx` into `ZX pi_4`, `X -pi_4`, `Z -pi_4`, and leaves one
 `qco.gphase` with the angle π/4. `normalize-global-phases` does not remove the
 angle constants of the phases it merges, so unused `arith.constant` operations
 remain.
 
-`pbc-simple-setup` registers the dialect. The unit tests need
-`BUILD_MQT_CORE_TESTS`, which is on by default when MQT Core is the top-level
-project. Build and run them from the repository root:
+The pass `pbc-absorb-clifford-rotations` (`Transforms/`,
+`pbc::createAbsorbCliffordRotations()`) performs Litinski's Clifford
+elimination. It moves each Pauli and Clifford rotation (`k ≤ 2`) past the later
+measurements and non-Clifford rotations on its qubits, changing their products
+with Litinski's commutation rules, and removes the rotation where all its qubits
+end at `qco.sink`, `qco.reset`, or a register that is deallocated without
+extracting that slot again. The result keeps the measurement outcomes and their
+probabilities, but not the final state, so `expectFullUnitaryEqual` cannot check
+it; its tests compare outcome distributions with a small state-vector simulator
+instead. A Clifford+T program from `--stage=pbc` whose measurements all follow
+its last T gate ends in normal form. For the Bell-state program, only
+`pbc.ppm X` on `q[0]` and `pbc.ppm ZX` on `q[1]`, `q[0]` remain. The pass does
+not merge rotations or move measurements. It fails before any change if a Pauli
+or Clifford rotation is inside a region, such as a `qco.if` branch, and it fails
+after a partial rewrite if an operation that it cannot move past, such as a QCO
+gate or a function result, blocks a rotation. The pass description in
+`Transforms/Passes.td` is the reference.
+
+`pbc-simple-setup` registers the dialect and runs the pass in its `absorbed`
+stage. The unit tests need `BUILD_MQT_CORE_TESTS`, which is on by default when
+MQT Core is the top-level project. Build and run them from the repository root:
 
 ```bash
 cmake --build --preset release --target pbc-harness-unittests

@@ -360,7 +360,9 @@ harness sources.
   of any `k` and absorb them into measurements, producing the form that
   `pbc::verifyNormalForm` accepts. These need Pauli algebra on products aligned
   to wires, for example a symplectic bit representation. The inverse of a
-  rotation is the same rotation with the opposite sign.
+  rotation is the same rotation with the opposite sign. The pass
+  `pbc-absorb-clifford-rotations` absorbs Clifford rotations in function bodies
+  ([pbc-clifford-absorption.md](pbc-clifford-absorption.md)).
 - Simulation of `pbc.ppm`, so that tests can compare measurement outcomes of
   whole programs, including after Clifford absorption (decision 3). The cheapest
   route is a test-only lowering to QCO. Clifford basis changes map each letter

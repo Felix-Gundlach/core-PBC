@@ -1,0 +1,548 @@
+/*
+ * Copyright (c) 2023 - 2026 Chair for Design Automation, TUM
+ * Copyright (c) 2025 - 2026 Munich Quantum Software Company GmbH
+ * All rights reserved.
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Licensed under the MIT License
+ */
+
+#include "mqt/Dialect/QCO/IR/QCOOps.h"
+#include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
+#include "mqt/Dialect/QTensor/IR/QTensorOps.h"
+
+#include "IR/PBCDialect.h"
+#include "IR/PBCOps.h"
+#include "Transforms/Passes.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/Block.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Operation.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/Value.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/ErrorHandling.h"
+
+#include <cassert>
+#include <cstddef>
+#include <optional>
+#include <type_traits>
+#include <utility>
+
+namespace mlir::pbc {
+
+#define GEN_PASS_DEF_ABSORBCLIFFORDROTATIONS
+#include "Transforms/Passes.h.inc"
+
+//===----------------------------------------------------------------------===//
+// Pauli algebra
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+/// The product of two letters: a letter times the factor `i^phase`.
+struct LetterProduct {
+  Pauli letter;
+  unsigned phase;
+};
+
+} // namespace
+
+/// Returns the letter after @p letter in the cyclic order X, Y, Z.
+static Pauli nextInCycle(Pauli letter) {
+  switch (letter) {
+  case Pauli::X:
+    return Pauli::Y;
+  case Pauli::Y:
+    return Pauli::Z;
+  case Pauli::Z:
+    return Pauli::X;
+  case Pauli::I:
+    llvm_unreachable("I has no successor");
+  }
+}
+
+/// Returns the product `a·b` of two single-qubit Pauli operators.
+static LetterProduct multiply(Pauli a, Pauli b) {
+  if (a == Pauli::I) {
+    return {.letter = b, .phase = 0};
+  }
+  if (b == Pauli::I) {
+    return {.letter = a, .phase = 0};
+  }
+  if (a == b) {
+    return {.letter = Pauli::I, .phase = 0};
+  }
+  // XY = iZ, YZ = iX, and ZX = iY. The reverse order gives −i.
+  if (nextInCycle(a) == b) {
+    return {.letter = nextInCycle(b), .phase = 1};
+  }
+  return {.letter = nextInCycle(a), .phase = 3};
+}
+
+/// Returns true if two single-qubit Pauli operators anticommute.
+static bool anticommute(Pauli a, Pauli b) {
+  return a != Pauli::I && b != Pauli::I && a != b;
+}
+
+/// Returns the product of two signs.
+static Sign multiply(Sign a, Sign b) {
+  return a == b ? Sign::Plus : Sign::Minus;
+}
+
+static SmallVector<Pauli> lettersOf(ArrayAttr paulis) {
+  return llvm::to_vector(paulis.getAsValueRange<PauliAttr, Pauli>());
+}
+
+//===----------------------------------------------------------------------===//
+// IR queries
+//===----------------------------------------------------------------------===//
+
+/// Returns true if a Clifford rotation in @p block can move past @p op.
+///
+/// These are the Pauli product measurements and non-Clifford rotations in
+/// @p block.
+static bool canMovePast(Operation* op, Block* block) {
+  if (op->getBlock() != block) {
+    return false;
+  }
+  if (isa<PPMOp>(op)) {
+    return true;
+  }
+  auto rotation = dyn_cast<PPROp>(op);
+  return rotation && !rotation.isClifford();
+}
+
+/// Returns true if the program discards the state of @p qubit at its user.
+///
+/// The user must be in @p block and be `qco.sink`, `qco.reset`, or a
+/// `qtensor.insert` at a constant index whose register reaches
+/// `qtensor.dealloc` in @p block through inserts and extracts at other
+/// constant indices only.
+static bool endsQubit(Value qubit, Block* block) {
+  Operation* user = *qubit.user_begin();
+  if (user->getBlock() != block) {
+    return false;
+  }
+  if (isa<qco::SinkOp, qco::ResetOp>(user)) {
+    return true;
+  }
+  auto insert = dyn_cast<qtensor::InsertOp>(user);
+  if (!insert) {
+    return false;
+  }
+  const auto slot = getConstantIntValue(insert.getIndex());
+  if (!slot) {
+    return false;
+  }
+  // Returns true if the register operation @p op accesses another constant
+  // slot.
+  auto accessesOtherSlot = [&](Value index) {
+    const auto other = getConstantIntValue(index);
+    return other && *other != *slot;
+  };
+  // The register chain is linear and acyclic, so the loop ends.
+  Value reg = insert.getResult();
+  while (true) {
+    Operation* next = *reg.user_begin();
+    if (next->getBlock() != block) {
+      return false;
+    }
+    if (isa<qtensor::DeallocOp>(next)) {
+      return true;
+    }
+    if (auto nextInsert = dyn_cast<qtensor::InsertOp>(next);
+        nextInsert && accessesOtherSlot(nextInsert.getIndex())) {
+      reg = nextInsert.getResult();
+      continue;
+    }
+    if (auto extract = dyn_cast<qtensor::ExtractOp>(next);
+        extract && accessesOtherSlot(extract.getIndex())) {
+      reg = extract.getOutTensor();
+      continue;
+    }
+    return false;
+  }
+}
+
+/// Returns the next operation of @p rotation.
+///
+/// This is the first operation in block order that uses a result of
+/// @p rotation and that the rotation can move past, or null if there is none.
+static Operation* findNextOperation(PPROp rotation) {
+  Block* block = rotation->getBlock();
+  Operation* first = nullptr;
+  for (Value result : rotation.getQubitsOut()) {
+    Operation* user = *result.user_begin();
+    if (canMovePast(user, block) &&
+        (first == nullptr || user->isBeforeInBlock(first))) {
+      first = user;
+    }
+  }
+  return first;
+}
+
+/// Returns the first user of a result of @p rotation that blocks it.
+///
+/// A user blocks the rotation if it neither ends its qubit nor is an
+/// operation that the rotation can move past.
+///
+/// \returns The user, or null if every user ends its qubit or can be passed.
+static Operation* findFirstBlockingUser(PPROp rotation) {
+  Block* block = rotation->getBlock();
+  Operation* first = nullptr;
+  Operation* firstAncestor = nullptr;
+  for (Value result : rotation.getQubitsOut()) {
+    Operation* user = *result.user_begin();
+    if (endsQubit(result, block) || canMovePast(user, block)) {
+      continue;
+    }
+    // Users in nested regions are ordered by their ancestor in the block.
+    // Users outside the block come last.
+    Operation* ancestor = block->findAncestorOpInBlock(*user);
+    if (first == nullptr ||
+        (ancestor != nullptr && (firstAncestor == nullptr ||
+                                 ancestor->isBeforeInBlock(firstAncestor)))) {
+      first = user;
+      firstAncestor = ancestor;
+    }
+  }
+  return first;
+}
+
+/// Collects the operations that must move with @p rotation past @p next.
+///
+/// These are the operations strictly between @p rotation and @p next in
+/// block order that use results of @p rotation, directly or through other
+/// such operations, including uses in nested regions.
+///
+/// \param members Receives the operations, for membership tests.
+/// \returns The operations in block order.
+static SmallVector<Operation*>
+collectDependents(PPROp rotation, Operation* next,
+                  SmallPtrSetImpl<Operation*>& members) {
+  Block* block = rotation->getBlock();
+  SmallVector<Operation*> dependents;
+  SmallVector<Operation*> worklist{rotation};
+  while (!worklist.empty()) {
+    Operation* op = worklist.pop_back_val();
+    for (Operation* user : op->getUsers()) {
+      Operation* ancestor = block->findAncestorOpInBlock(*user);
+      if (ancestor != nullptr && ancestor != next &&
+          ancestor->isBeforeInBlock(next) && members.insert(ancestor).second) {
+        dependents.push_back(ancestor);
+        worklist.push_back(ancestor);
+      }
+    }
+  }
+  llvm::sort(dependents,
+             [](Operation* a, Operation* b) { return a->isBeforeInBlock(b); });
+  return dependents;
+}
+
+/// Checks that @p rotation and @p dependents can move past @p next.
+///
+/// Fails if @p next uses a result of a dependent, if a dependent is a
+/// Pauli product measurement or a non-Clifford rotation, or if a dependent
+/// with memory effects would move past an operation with memory effects that
+/// stays.
+static LogicalResult checkMovable(PPROp rotation, Operation* next,
+                                  ArrayRef<Operation*> dependents,
+                                  const SmallPtrSetImpl<Operation*>& members) {
+  for (Value operand : next->getOperands()) {
+    Operation* producer = operand.getDefiningOp();
+    if (producer != nullptr && members.contains(producer)) {
+      return failure();
+    }
+  }
+  if (llvm::any_of(dependents, [&](Operation* op) {
+        return canMovePast(op, rotation->getBlock());
+      })) {
+    return failure();
+  }
+  bool effectsMove = false;
+  for (Operation* op = rotation->getNextNode(); op != next;
+       op = op->getNextNode()) {
+    if (isMemoryEffectFree(op)) {
+      continue;
+    }
+    if (members.contains(op)) {
+      effectsMove = true;
+    } else if (effectsMove) {
+      return failure();
+    }
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// Rewrites
+//===----------------------------------------------------------------------===//
+
+/// Replaces @p rotation with a rotation on its qubits whose letter is not `I`.
+///
+/// Removes @p rotation if all its letters are `I`. That rotation is a global
+/// phase.
+///
+/// \returns True if @p rotation had a letter `I` and was replaced.
+static bool dropIdentityQubits(PPROp rotation, PatternRewriter& rewriter) {
+  SmallVector<Pauli> letters = lettersOf(rotation.getPaulis());
+  if (llvm::none_of(letters, [](Pauli p) { return p == Pauli::I; })) {
+    return false;
+  }
+  SmallVector<Value> qubits;
+  SmallVector<Pauli> kept;
+  for (auto [qubit, letter] :
+       llvm::zip_equal(rotation.getQubitsIn(), letters)) {
+    if (letter != Pauli::I) {
+      qubits.push_back(qubit);
+      kept.push_back(letter);
+    }
+  }
+  if (kept.empty()) {
+    rewriter.replaceOp(rotation, rotation.getQubitsIn());
+    return true;
+  }
+  rewriter.setInsertionPoint(rotation);
+  auto reduced = PPROp::create(rewriter, rotation.getLoc(), qubits, kept,
+                               rotation.getSign(), rotation.getAngleExponent());
+  SmallVector<Value> replacements;
+  size_t position = 0;
+  for (auto [qubit, letter] :
+       llvm::zip_equal(rotation.getQubitsIn(), letters)) {
+    replacements.push_back(
+        letter == Pauli::I ? qubit : reduced.getQubitsOut()[position++]);
+  }
+  rewriter.replaceOp(rotation, replacements);
+  return true;
+}
+
+/// Moves @p rotation past @p next, which becomes an operation on `U†QU`.
+///
+/// Creates the changed operation at the position of @p next and a copy of
+/// @p rotation directly after it, then moves @p dependents after the copy.
+/// @p rotation has no letter `I`.
+template <typename OpTy>
+static void moveRotationPast(PPROp rotation, OpTy next,
+                             ArrayRef<Operation*> dependents,
+                             PatternRewriter& rewriter) {
+  SmallVector<Pauli> rotationLetters = lettersOf(rotation.getPaulis());
+  const size_t numRotationQubits = rotationLetters.size();
+
+  // The operands and letters of the changed operation, and for each qubit of
+  // `next` the rotation qubit that it continues, if any.
+  SmallVector<Value> qubits;
+  SmallVector<Pauli> letters = lettersOf(next.getPaulis());
+  SmallVector<std::optional<size_t>> rotationQubitOf;
+  // The operand of the changed operation for each rotation qubit, if any.
+  SmallVector<std::optional<size_t>> positionOf(numRotationQubits);
+  bool anticommutes = false;
+  for (auto [position, qubit] : llvm::enumerate(next.getQubitsIn())) {
+    auto result = dyn_cast<OpResult>(qubit);
+    if (!result || result.getOwner() != rotation) {
+      qubits.push_back(qubit);
+      rotationQubitOf.push_back(std::nullopt);
+      continue;
+    }
+    const size_t i = result.getResultNumber();
+    qubits.push_back(rotation.getQubitsIn()[i]);
+    rotationQubitOf.push_back(i);
+    positionOf[i] = position;
+    anticommutes ^= anticommute(rotationLetters[i], letters[position]);
+  }
+
+  Sign sign = next.getSign();
+  if (anticommutes && rotation.isPauli()) {
+    // U†QU = −Q.
+    sign = multiply(sign, Sign::Minus);
+  } else if (anticommutes) {
+    // U†QU = i·s·P·Q. The leading i and the letter products give ±1, because
+    // P and Q anticommute.
+    unsigned phase = 1;
+    for (auto [position, i] : llvm::enumerate(rotationQubitOf)) {
+      if (i) {
+        const auto product = multiply(rotationLetters[*i], letters[position]);
+        letters[position] = product.letter;
+        phase += product.phase;
+      }
+    }
+    // The other rotation qubits have the letters of P.
+    for (size_t i = 0; i < numRotationQubits; ++i) {
+      if (!positionOf[i]) {
+        positionOf[i] = qubits.size();
+        qubits.push_back(rotation.getQubitsIn()[i]);
+        letters.push_back(rotationLetters[i]);
+      }
+    }
+    assert(phase % 2 == 0 && "anticommuting products have a real factor");
+    sign = multiply(multiply(sign, rotation.getSign()),
+                    phase % 4 == 0 ? Sign::Plus : Sign::Minus);
+  }
+
+  rewriter.setInsertionPoint(next);
+  OpTy changed;
+  if constexpr (std::is_same_v<OpTy, PPROp>) {
+    changed = PPROp::create(rewriter, next.getLoc(), qubits, letters, sign,
+                            next.getAngleExponent());
+  } else {
+    changed = PPMOp::create(rewriter, next.getLoc(), qubits, letters, sign);
+  }
+  SmallVector<Value> rotationQubits;
+  for (size_t i = 0; i < numRotationQubits; ++i) {
+    rotationQubits.push_back(positionOf[i]
+                                 ? changed.getQubitsOut()[*positionOf[i]]
+                                 : rotation.getQubitsIn()[i]);
+  }
+  auto moved = PPROp::create(rewriter, rotation.getLoc(), rotationQubits,
+                             rotationLetters, rotation.getSign(),
+                             rotation.getAngleExponent());
+  Operation* last = moved;
+  for (Operation* dependent : dependents) {
+    rewriter.moveOpAfter(dependent, last);
+    last = dependent;
+  }
+
+  SmallVector<Value> nextReplacements;
+  for (auto [position, i] : llvm::enumerate(rotationQubitOf)) {
+    nextReplacements.push_back(i ? moved.getQubitsOut()[*i]
+                                 : changed.getQubitsOut()[position]);
+  }
+  if constexpr (std::is_same_v<OpTy, PPMOp>) {
+    nextReplacements.push_back(changed.getResult());
+  }
+  rewriter.replaceOp(next, nextReplacements);
+  // Replacing instead of updating the rotation in place makes the driver
+  // retry the operations that define its operands.
+  rewriter.replaceOp(rotation, moved.getQubitsOut());
+}
+
+namespace {
+
+/// Moves a Clifford rotation one operation later or removes it.
+struct AbsorbCliffordRotation final : OpRewritePattern<PPROp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(PPROp rotation,
+                                PatternRewriter& rewriter) const override {
+    if (!rotation.isClifford() || !isa<func::FuncOp>(rotation->getParentOp())) {
+      return rewriter.notifyMatchFailure(
+          rotation, "not a Clifford rotation in a function body");
+    }
+    if (dropIdentityQubits(rotation, rewriter)) {
+      return success();
+    }
+    Block* block = rotation->getBlock();
+    if (llvm::all_of(rotation.getQubitsOut(),
+                     [&](Value qubit) { return endsQubit(qubit, block); })) {
+      rewriter.replaceOp(rotation, rotation.getQubitsIn());
+      return success();
+    }
+    Operation* next = findNextOperation(rotation);
+    if (next == nullptr) {
+      return rewriter.notifyMatchFailure(rotation, "no operation to move past");
+    }
+    SmallPtrSet<Operation*, 8> members;
+    SmallVector<Operation*> dependents =
+        collectDependents(rotation, next, members);
+    if (failed(checkMovable(rotation, next, dependents, members))) {
+      return rewriter.notifyMatchFailure(
+          rotation, "the operations between the rotation and the next "
+                    "operation cannot be reordered");
+    }
+    if (auto measurement = dyn_cast<PPMOp>(next)) {
+      moveRotationPast(rotation, measurement, dependents, rewriter);
+    } else {
+      moveRotationPast(rotation, cast<PPROp>(next), dependents, rewriter);
+    }
+    return success();
+  }
+};
+
+struct AbsorbCliffordRotations final
+    : impl::AbsorbCliffordRotationsBase<AbsorbCliffordRotations> {
+  using AbsorbCliffordRotationsBase::AbsorbCliffordRotationsBase;
+
+protected:
+  void runOnOperation() override {
+    auto moduleOp = getOperation();
+    if (failed(qco::verifyLinearity(moduleOp))) {
+      signalPassFailure();
+      return;
+    }
+
+    // Report every unsupported rotation before any change.
+    SmallVector<Operation*> rotations;
+    bool supported = true;
+    moduleOp.walk([&](PPROp rotation) {
+      if (!rotation.isClifford()) {
+        return;
+      }
+      if (!isa<func::FuncOp>(rotation->getParentOp())) {
+        rotation.emitOpError(
+            "cannot be absorbed: the pass supports Pauli and Clifford "
+            "rotations only directly in the body of a func.func");
+        supported = false;
+        return;
+      }
+      rotations.push_back(rotation);
+    });
+    if (!supported) {
+      signalPassFailure();
+      return;
+    }
+    if (rotations.empty()) {
+      markAllAnalysesPreserved();
+      return;
+    }
+
+    // The driver's worklist is a stack, so it starts with the last rotation.
+    // It handles new operations, among them each moved rotation, before the
+    // remaining seeds.
+    RewritePatternSet patterns(&getContext());
+    patterns.add<AbsorbCliffordRotation>(&getContext());
+    GreedyRewriteConfig config;
+    config.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps)
+        .enableFolding(false)
+        .enableConstantCSE(false);
+    if (failed(
+            applyOpPatternsGreedily(rotations, std::move(patterns), config))) {
+      moduleOp.emitError("Clifford absorption did not converge");
+      signalPassFailure();
+      return;
+    }
+
+    bool remaining = false;
+    moduleOp.walk([&](PPROp rotation) {
+      if (!rotation.isClifford()) {
+        return;
+      }
+      remaining = true;
+      auto diagnostic = rotation.emitOpError(
+          "could not be absorbed: an operation that the rotation cannot move "
+          "past, or that cannot be reordered, uses one of its qubits");
+      if (Operation* blocker = findFirstBlockingUser(rotation)) {
+        diagnostic.attachNote(blocker->getLoc())
+            << "this user neither ends the qubit nor is a Pauli product "
+               "measurement or non-Clifford rotation in the same block";
+      }
+    });
+    if (remaining) {
+      signalPassFailure();
+    }
+  }
+};
+
+} // namespace
+
+} // namespace mlir::pbc
