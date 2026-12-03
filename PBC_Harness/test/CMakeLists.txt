@@ -7,17 +7,20 @@
 # Licensed under the MIT License
 
 set(pbc_test_target pbc-harness-unittests)
-add_executable(${pbc_test_target} test_pbc_ir.cpp test_pbc_normal_form.cpp)
+add_executable(${pbc_test_target} test_pbc_ir.cpp test_pbc_normal_form.cpp test_qco_to_pbc.cpp)
 target_link_libraries(
   ${pbc_test_target}
   PRIVATE
     PBCHarnessAnalysis
     PBCHarnessDialect
+    PBCHarnessQCOToPBC
     GTest::gtest_main
     MLIRArithDialect
     MLIRExactUnitaryTest
     MLIRFuncDialect
+    MLIRMQTTransforms
     MLIRParser
+    MLIRPass
     MLIRQCOUtils
     MLIRQTensorDialect
     MLIRSCFDialect

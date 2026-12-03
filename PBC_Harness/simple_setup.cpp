@@ -11,11 +11,13 @@
 #include "mqt/Conversion/QCToQCO/QCToQCO.h"
 #include "mqt/Dialect/CBit/IR/CBitDialect.h"
 #include "mqt/Dialect/MQT/IR/MQTDialect.h"
+#include "mqt/Dialect/MQT/Transforms/Passes.h"
 #include "mqt/Dialect/QC/IR/QCDialect.h"
 #include "mqt/Dialect/QCO/IR/QCODialect.h"
 #include "mqt/Dialect/QTensor/IR/QTensorDialect.h"
 #include "mqt/Target/OpenQASM/TranslateOpenQASMToQC.h"
 
+#include "Conversion/QCOToPBC.h"
 #include "IR/PBCDialect.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -65,12 +67,14 @@ enum class EmitMode : uint8_t { Stdout, File, Dot };
 } // namespace
 
 // Output files, relative to PBC_HARNESS_OUTPUT_DIR. The build sets that macro
-// to PBC_Harness/outputs. QC and QCO output use different files, so the two
-// stages can be compared.
+// to PBC_Harness/outputs. Each stage uses its own files, so the stages can be
+// compared.
 static constexpr const char* QC_MLIR_OUTPUT_FILE = "qc-output.qc.mlir";
 static constexpr const char* QC_DOT_OUTPUT_FILE = "qc-output.dot";
 static constexpr const char* QCO_MLIR_OUTPUT_FILE = "qco-output.qco.mlir";
 static constexpr const char* QCO_DOT_OUTPUT_FILE = "qco-output.dot";
+static constexpr const char* PBC_MLIR_OUTPUT_FILE = "pbc-output.pbc.mlir";
+static constexpr const char* PBC_DOT_OUTPUT_FILE = "pbc-output.dot";
 
 // me code :)
 int main(int argc, char** argv) {
@@ -83,11 +87,13 @@ int main(int argc, char** argv) {
           clEnumValN(EmitMode::Stdout, "stdout", "Print the IR to stdout"),
           clEnumValN(EmitMode::File, "file",
                      "Write the IR to PBC_Harness/outputs/qc-output.qc.mlir "
-                     "(qco-output.qco.mlir with --lower-to-qco)"),
+                     "(qco-output.qco.mlir with --lower-to-qco, "
+                     "pbc-output.pbc.mlir with --lower-to-pbc)"),
           clEnumValN(EmitMode::Dot, "dot",
                      "Write the view-op-graph Graphviz output to "
                      "PBC_Harness/outputs/qc-output.dot "
-                     "(qco-output.dot with --lower-to-qco)")),
+                     "(qco-output.dot with --lower-to-qco, pbc-output.dot "
+                     "with --lower-to-pbc)")),
       llvm::cl::init(EmitMode::Stdout));
   llvm::cl::opt<bool> simplify(
       "simplify", llvm::cl::desc("Run canonicalize and CSE on the QC IR"),
@@ -95,6 +101,11 @@ int main(int argc, char** argv) {
   llvm::cl::opt<bool> lowerQCO(
       "lower-to-qco",
       llvm::cl::desc("Convert the QC IR to QCO before emitting it"),
+      llvm::cl::init(false));
+  llvm::cl::opt<bool> lowerPBC(
+      "lower-to-pbc",
+      llvm::cl::desc("Convert the QC IR to QCO, then the Clifford+T gates to "
+                     "Pauli product rotations, before emitting it"),
       llvm::cl::init(false));
   llvm::cl::ParseCommandLineOptions(argc, argv, "PBC simple setup harness\n");
 
@@ -132,7 +143,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (lowerQCO) {
+  if (lowerQCO || lowerPBC) {
     PassManager pm(&context);
     pm.addPass(createQCToQCO());
     if (failed(pm.run(*moduleOp))) {
@@ -140,9 +151,15 @@ int main(int argc, char** argv) {
     }
   }
 
-  /*
-   * Time to implement a PBC conversion pass
-   */
+  if (lowerPBC) {
+    PassManager pm(&context);
+    pm.addPass(pbc::createQCOToPBC());
+    // qco-to-pbc adds one global phase for each gate. This merges them.
+    pm.addPass(mlir::mqt::createNormalizeGlobalPhases());
+    if (failed(pm.run(*moduleOp))) {
+      return 1;
+    }
+  }
 
   /*
    * Output MLIR
@@ -159,12 +176,16 @@ int main(int argc, char** argv) {
                  << "\n";
     return 1;
   }
-  if (emitMode == EmitMode::File) {
-    llvm::sys::path::append(outputFile, lowerQCO ? QCO_MLIR_OUTPUT_FILE
-                                                 : QC_MLIR_OUTPUT_FILE);
+  const bool file = emitMode == EmitMode::File;
+  if (lowerPBC) {
+    llvm::sys::path::append(outputFile,
+                            file ? PBC_MLIR_OUTPUT_FILE : PBC_DOT_OUTPUT_FILE);
+  } else if (lowerQCO) {
+    llvm::sys::path::append(outputFile,
+                            file ? QCO_MLIR_OUTPUT_FILE : QCO_DOT_OUTPUT_FILE);
   } else {
-    llvm::sys::path::append(outputFile, lowerQCO ? QCO_DOT_OUTPUT_FILE
-                                                 : QC_DOT_OUTPUT_FILE);
+    llvm::sys::path::append(outputFile,
+                            file ? QC_MLIR_OUTPUT_FILE : QC_DOT_OUTPUT_FILE);
   }
   llvm::raw_fd_ostream os(outputFile, ec);
   if (ec) {

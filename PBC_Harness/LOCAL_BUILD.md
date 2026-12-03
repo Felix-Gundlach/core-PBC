@@ -25,21 +25,23 @@ run.
 `pbc-simple-setup` translates a qasm program to the QC dialect. `--emit` selects
 what it writes:
 
-| Argument                  | Output                                                    |
-| ------------------------- | --------------------------------------------------------- |
-| `--emit=stdout` (default) | IR on stdout                                              |
-| `--emit=file`             | IR in `outputs/qc-output.qc.mlir`                         |
-| `--emit=dot`              | `view-op-graph` Graphviz graph in `outputs/qc-output.dot` |
+| Argument                  | Output                                                         |
+| ------------------------- | -------------------------------------------------------------- |
+| `--emit=stdout` (default) | IR on stdout                                                   |
+| `--emit=file`             | IR in `outputs/<stage>-output.<stage>.mlir`                    |
+| `--emit=dot`              | `view-op-graph` Graphviz graph in `outputs/<stage>-output.dot` |
 
-Files always go to `PBC_Harness/outputs`. It is excluded from Git locally
-through `.git/info/exclude`.
+`<stage>` is the last stage that ran: `qc`, `qco` with `--lower-to-qco`, or
+`pbc` with `--lower-to-pbc`. Files always go to `PBC_Harness/outputs`. It is
+excluded from Git locally through `.git/info/exclude`.
 
-Two flags change the IR before it is written:
+Three flags change the IR before it is written:
 
-| Argument         | Effect                                                         |
-| ---------------- | -------------------------------------------------------------- |
-| `--simplify`     | Runs canonicalize and CSE on the QC IR                         |
-| `--lower-to-qco` | Runs `qc-to-qco` after `--simplify`                            |
+| Argument         | Effect                                                                           |
+| ---------------- | -------------------------------------------------------------------------------- |
+| `--simplify`     | Runs canonicalize and CSE on the QC IR                                           |
+| `--lower-to-qco` | Runs `qc-to-qco` after `--simplify`                                              |
+| `--lower-to-pbc` | Runs `qc-to-qco`, `qco-to-pbc`, and `normalize-global-phases` after `--simplify` |
 
 All launch configs in `.vscode/launch.json` build the harness first, then run it
 under `gdb`.
@@ -80,6 +82,22 @@ programs: they may replace rotations with QCO gates.
 in the form that Litinski's Clifford elimination produces: only rotations with
 `k ≥ 3`, followed by measurements of pairwise commuting products. The header
 lists the exact rules.
+
+The pass `qco-to-pbc` (`Conversion/`, `pbc::createQCOToPBC()`) converts
+Clifford+T circuits from QCO. It replaces each X, Y, Z, H, S, T, and CNOT gate
+with the rotations from Litinski's Fig. 5 and one `qco.gphase` that makes the
+rewrite exact, replaces `qco.measure` with `pbc.ppm Z`, and removes
+`qco.barrier`. Any other QCO gate, such as `qco.sdg` or a Toffoli, makes the
+pass fail with a diagnostic before it changes the IR. The pass rewrites each
+gate on its own, so its output still contains Pauli and Clifford rotations and
+is not in normal form. The pass description in `Conversion/QCOToPBC.td` is the
+reference.
+
+For the Bell-state program, `--lower-to-pbc` turns `h` into `Z pi_4`, `X pi_4`,
+`Z pi_4` and `cx` into `ZX pi_4`, `X -pi_4`, `Z -pi_4`, and leaves one
+`qco.gphase` with the angle π/4. `normalize-global-phases` does not remove the
+angle constants of the phases it merges, so unused `arith.constant` operations
+remain.
 
 `pbc-simple-setup` registers the dialect. The unit tests need
 `BUILD_MQT_CORE_TESTS`, which is on by default when MQT Core is the top-level

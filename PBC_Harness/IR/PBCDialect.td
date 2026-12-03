@@ -75,9 +75,9 @@ def PBC_PauliAttr : EnumAttr<PBCDialect, PBC_Pauli, "pauli"> {
 }
 
 def PBC_SignAttr : EnumAttr<PBCDialect, PBC_Sign, "sign"> {
-  let summary = "Sign +1 or −1 of a Pauli product";
+  let summary = "Sign +1 or -1 of a Pauli product";
   let description = [{
-    The case value `v` encodes the factor `(−1)^v`, so the product of two signs
+    The case value `v` encodes the factor `(-1)^v`, so the product of two signs
     is the exclusive or of their values.
 
     Example: `#pbc.sign<minus>`
