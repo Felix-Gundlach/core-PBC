@@ -7,7 +7,7 @@ include "stdgates.inc";
 qubit[2] q;
 bit[2] c;
 
-t q[1];
+t q[0];
 h q[0];
 cx q[0], q[1];
 

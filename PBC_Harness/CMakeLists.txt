@@ -21,7 +21,8 @@ if(BUILD_MQT_CORE_TESTS)
   add_subdirectory(test)
 endif()
 
-add_executable(pbc-simple-setup simple_setup.cpp)
+add_executable(
+  pbc-simple-setup simple_setup.cpp Runtime/qasm_provider.cpp Runtime/write_outputs.cpp)
 target_link_libraries(
   pbc-simple-setup
   PRIVATE

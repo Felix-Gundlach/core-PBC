@@ -25,9 +25,12 @@ run.
 `pbc-simple-setup` translates a qasm program to the QC dialect and then runs the
 stages up to the one that `--stage` selects. `--program` selects the program:
 `bell` (default) prepares a Bell pair, and `clifford-t` is a three-qubit
-Clifford+T program for the layer stages. `--input=<file>` reads an OpenQASM file
-instead; a relative path is relative to `PBC_Harness/inputs`. Give either
-`--program` or `--input`. Each stage starts from the IR of the stage before it:
+Clifford+T program for the layer stages. `--program=file` reads the OpenQASM
+file that `--input=<file>` names; a relative path is relative to
+`PBC_Harness/inputs`. `--input` without `--program` also reads the file. With
+`bell` or `clifford-t`, the harness ignores `--input` and prints a note to
+stderr, so a launch config can always pass it. Each stage starts from the IR of
+the stage before it:
 
 | `--stage`      | Passes of the stage                          | Output stem |
 | -------------- | -------------------------------------------- | ----------- |
@@ -60,13 +63,22 @@ fails, the files of the stages before it remain. Files always go to
 `PBC_Harness/outputs`. It is excluded from Git locally through
 `.git/info/exclude`.
 
-`.vscode/launch.json` has one launch config for each stage: QC, QCO, PBC, PBC
-absorbed, PBC reduced, and PBC layers. Each one builds the harness, runs it
-under `gdb` with `--simplify --stage=<stage> --emit=stdout,file,dot`, and then
-runs the task `pbc: render op graphs`. The PBC reduced and PBC layers configs
-also pass `--program=clifford-t`. The task converts each `.dot` file in
-`outputs` to a `.png` with `dot` and then deletes the `.dot` file. If `dot`
-fails, the `.dot` file remains.
+`.vscode/launch.json` has two launch configs. Both build the harness, run it
+under `gdb` with `--simplify --emit=stdout,file,dot`, and then run the task
+`pbc: render op graphs`:
+
+- `pbc-simple-setup (all stages)` runs all stages on the Bell program
+  (`--program=bell --stage=layers`), so `outputs` then contains the `.mlir` file
+  and the `.png` graph of each of the six stages.
+- `pbc-simple-setup (pick program)` asks for the program (Bell pair, Clifford+T,
+  or an OpenQASM file), then for a file in `inputs` (default
+  `example-synthesized.qasm`), and then for the last stage. It passes them as
+  `--program`, `--input`, and `--stage`. VS Code cannot skip a prompt, so the
+  file prompt also appears for the built-in programs, and the harness then
+  ignores the file.
+
+The task converts each `.dot` file in `outputs` to a `.png` with `dot` and then
+deletes the `.dot` file. If `dot` fails, the `.dot` file remains.
 
 The PBC stages accept only the gates X, Y, Z, H, S, T, and CNOT, and
 measurements. `synthesize_clifford_t.py` transpiles other programs to this basis
@@ -83,11 +95,8 @@ translates to `qco.static` qubits. Run the script with the Python of `.venv`:
 ```
 
 All launch configs run the task `pbc: prepare simple-setup` before the harness.
-It builds the harness and then runs the script on all inputs. The config
-`pbc-simple-setup (input file)` asks for a file in `inputs` (default
-`example-synthesized.qasm`) and the last stage, and passes them as `--input` and
-`--stage`. The files `*-synthesized.qasm` are excluded from Git locally through
-`.git/info/exclude`.
+It builds the harness and then runs the script on all inputs. The files
+`*-synthesized.qasm` are excluded from Git locally through `.git/info/exclude`.
 
 ## The PBC dialect
 
