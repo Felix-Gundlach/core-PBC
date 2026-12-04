@@ -25,19 +25,22 @@ using Distribution = std::map<uint64_t, double>;
 
 /// Returns the distribution of the results of `@main` in @p moduleOp.
 ///
-/// The oracle simulates a state vector. Each `pbc.ppm` splits a branch into
-/// one branch for each outcome, and each `qco.reset` into the branches of the
-/// Kraus operators `|0⟩⟨0|` and `|0⟩⟨1|`, which record no outcome. It applies
-/// a Pauli product directly as `P|x⟩ = i^{#Y}·(−1)^{|x ∧ z|}·|x ⊕ f⟩`, where
-/// `f` marks the letters X and Y and `z` the letters Y and Z. It is
-/// independent of the unitary matrices of the dialect and of the Pauli
-/// algebra of the passes.
+/// The oracle simulates a state vector. Each `pbc.ppm` and `qco.measure`
+/// splits a branch into one branch for each outcome, and each `qco.reset` into
+/// the branches of the Kraus operators `|0⟩⟨0|` and `|0⟩⟨1|`, which record no
+/// outcome. It applies a Pauli product directly as
+/// `P|x⟩ = i^{#Y}·(−1)^{|x ∧ z|}·|x ⊕ f⟩`, where `f` marks the letters X and Y
+/// and `z` the letters Y and Z. It is independent of the unitary matrices of
+/// the PBC dialect and of the Pauli algebra of the passes. QCO gates apply
+/// their QCO 2×2 matrices, which do not depend on the PBC dialect either.
 ///
 /// Supported operations: `qco.alloc`, `qco.sink`, `qco.reset`, `qtensor`
 /// alloc, extract, insert, and dealloc at constant indices, `arith.constant`,
-/// `qco.gphase`, `pbc.ppr`, `pbc.layer`, `pbc.ppm`, and `func.return` of
-/// measurement outcomes, in a function without arguments with at most five
-/// qubits.
+/// `qco.gphase`, `pbc.ppr`, `pbc.layer`, `pbc.ppm`, `qco.measure`, QCO gates on
+/// one qubit with a known matrix, such as `qco.h` or `qco.rz` with a constant
+/// angle, `qco.ctrl` with one control and one such gate in its body, and
+/// `func.return` of measurement outcomes and `i1` constants, in a function
+/// without arguments with at most five qubits.
 ///
 /// \returns The distribution, or std::nullopt after a test failure if
 ///          `@main` is missing or not supported.

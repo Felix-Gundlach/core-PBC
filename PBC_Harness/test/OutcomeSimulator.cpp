@@ -12,6 +12,7 @@
 
 #include "mqt/Dialect/QCO/IR/QCOInterfaces.h"
 #include "mqt/Dialect/QCO/IR/QCOOps.h"
+#include "mqt/Dialect/QCO/Utils/Matrix.h"
 #include "mqt/Dialect/QTensor/IR/QTensorOps.h"
 
 #include "IR/PBCDialect.h"
@@ -36,6 +37,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -165,6 +167,26 @@ public:
             }
           }
           split(op, std::move(wasZero), std::move(wasOne), std::nullopt);
+        } else if (auto measure = dyn_cast<qco::MeasureOp>(op)) {
+          // Outcome 0 projects onto |0⟩.
+          const uint64_t bit = uint64_t{1} << qubitOf_.at(measure.getQubitIn());
+          SmallVector<Amplitude> zero(branch.state.size());
+          SmallVector<Amplitude> one(branch.state.size());
+          for (uint64_t x = 0; x < branch.state.size(); ++x) {
+            ((x & bit) == 0 ? zero : one)[x] = branch.state[x];
+          }
+          split(op, std::move(zero), std::move(one), measure.getResult());
+        } else if (auto ctrl = dyn_cast<qco::CtrlOp>(op)) {
+          applyGate(branch.state, ctrl.getBodyUnitary(0),
+                    ctrl.getInputTarget(0), ctrl.getInputControl(0));
+        } else if (auto gate = dyn_cast<qco::UnitaryOpInterface>(op);
+                   gate && !isa<qco::GPhaseOp>(op)) {
+          applyGate(branch.state, gate, gate.getInputQubit(0), Value());
+        } else if (auto constant = dyn_cast<arith::ConstantOp>(op);
+                   constant && constant.getType().isInteger(1)) {
+          // A constant outcome, as from a lowered measurement of ±I.
+          branch.outcomes[constant.getResult()] =
+              cast<IntegerAttr>(constant.getValue()).getValue().isOne();
         } else if (auto ret = dyn_cast<func::ReturnOp>(op)) {
           uint64_t key = 0;
           for (auto [i, value] : llvm::enumerate(ret.getOperands())) {
@@ -232,17 +254,41 @@ private:
                 tieQubits(layer);
                 return true;
               })
-              .Case<PPROp, PPMOp, qco::ResetOp>([&](Operation* wireOp) {
-                tieQubits(cast<qco::WireOpInterface>(wireOp));
-                return true;
-              })
+              .Case<PPROp, PPMOp, qco::ResetOp, qco::MeasureOp>(
+                  [&](Operation* wireOp) {
+                    tieQubits(cast<qco::WireOpInterface>(wireOp));
+                    return true;
+                  })
               .Case([](func::ReturnOp ret) {
                 return llvm::all_of(ret.getOperands(), [](Value value) {
-                  return isa_and_present<PPMOp>(value.getDefiningOp());
+                  return isa_and_present<PPMOp, qco::MeasureOp,
+                                         arith::ConstantOp>(
+                      value.getDefiningOp());
                 });
               })
               .Case<qco::SinkOp, qco::GPhaseOp, qtensor::DeallocOp,
                     arith::ConstantOp>([](Operation*) { return true; })
+              .Case([&](qco::CtrlOp ctrl) {
+                // Only one control on a single-qubit gate with a matrix.
+                if (ctrl.getNumControls() != 1 || ctrl.getNumTargets() != 1 ||
+                    ctrl.getNumBodyUnitaries() != 1 ||
+                    !ctrl.getBodyUnitary(0)
+                         .getUnitaryMatrix<qco::Matrix2x2>()) {
+                  return false;
+                }
+                tieGateQubits(
+                    cast<qco::UnitaryOpInterface>(ctrl.getOperation()));
+                return true;
+              })
+              .Case([&](qco::UnitaryOpInterface gate) {
+                // Single-qubit gates whose matrix is known.
+                if (gate.getNumQubits() != 1 ||
+                    !gate.getUnitaryMatrix<qco::Matrix2x2>()) {
+                  return false;
+                }
+                tieGateQubits(gate);
+                return true;
+              })
               .Default([](Operation*) { return false; });
       if (!supported) {
         ADD_FAILURE() << "the oracle does not support "
@@ -263,6 +309,34 @@ private:
     for (auto [in, out] :
          llvm::zip_equal(wires.getInputQubits(), wires.getOutputQubits())) {
       qubitOf_[out] = qubitOf_.at(in);
+    }
+  }
+
+  /// Maps the results of the unitary operation @p gate to the qubits of its
+  /// operands.
+  void tieGateQubits(qco::UnitaryOpInterface gate) {
+    for (size_t i = 0; i < gate.getNumQubits(); ++i) {
+      qubitOf_[gate.getOutputQubit(i)] = qubitOf_.at(gate.getInputQubit(i));
+    }
+  }
+
+  /// Applies the 2×2 matrix of @p gate to @p target in @p state, controlled
+  /// by @p control if it is not null.
+  void applyGate(SmallVector<Amplitude>& state, qco::UnitaryOpInterface gate,
+                 Value target, Value control) const {
+    const auto matrix = gate.getUnitaryMatrix<qco::Matrix2x2>();
+    assert(matrix && "assignQubits() accepts only gates with a matrix");
+    const uint64_t bit = uint64_t{1} << qubitOf_.at(target);
+    const uint64_t controlMask =
+        control ? uint64_t{1} << qubitOf_.at(control) : 0;
+    for (uint64_t x = 0; x < state.size(); ++x) {
+      if ((x & bit) != 0 || (x & controlMask) != controlMask) {
+        continue;
+      }
+      const Amplitude zero = state[x];
+      const Amplitude one = state[x | bit];
+      state[x] = (*matrix)(0, 0) * zero + (*matrix)(0, 1) * one;
+      state[x | bit] = (*matrix)(1, 0) * zero + (*matrix)(1, 1) * one;
     }
   }
 

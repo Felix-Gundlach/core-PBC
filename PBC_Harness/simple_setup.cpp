@@ -8,6 +8,7 @@
  * Licensed under the MIT License
  */
 
+#include "mqt/Conversion/QCOToQC/QCOToQC.h"
 #include "mqt/Conversion/QCToQCO/QCToQCO.h"
 #include "mqt/Dialect/CBit/IR/CBitDialect.h"
 #include "mqt/Dialect/MQT/IR/MQTDialect.h"
@@ -16,9 +17,12 @@
 #include "mqt/Dialect/QCO/IR/QCODialect.h"
 #include "mqt/Dialect/QTensor/IR/QTensorDialect.h"
 #include "mqt/Target/OpenQASM/TranslateOpenQASMToQC.h"
+#include "mqt/Target/OpenQASM/TranslateQCToOpenQASM.h"
 
 #include "Analysis/Layering.h"
+#include "Conversion/PBCToQCO.h"
 #include "Conversion/QCOToPBC.h"
+#include "Export/CircuitJSON.h"
 #include "IR/PBCDialect.h"
 #include "Transforms/Passes.h"
 
@@ -104,11 +108,11 @@ enum class Program : uint8_t { Bell, CliffordT };
 // The stages run in this order. Each stage starts from the IR of the stage
 // before it.
 enum class Stage : uint8_t { QC, QCO, PBC, Absorbed, Reduced, Layers };
-enum class EmitKind : uint8_t { Stdout, File, Dot };
+enum class EmitKind : uint8_t { Stdout, File, Dot, Json, Qasm };
 
 struct StageInfo {
-  // Stem of the output files: <name>-output.<dialect>.mlir, <name>-output.dot
-  // and <name>-output.png.
+  // Stem of the output files: <name>-output.<dialect>.mlir, <name>-output.dot,
+  // <name>-output.png, <name>-output.pbc.json, and <name>-output.qasm.
   StringRef name;
   // Dialect of the operations that the stage produces, for the file extension.
   StringRef dialect;
@@ -160,12 +164,20 @@ llvm::SmallString<16> mlirSuffix(const StageInfo& stage) {
   return llvm::SmallString<16>({".", stage.dialect, ".mlir"});
 }
 
-// Removes the IR, graph and image of the stage. Files that do not exist are
-// ignored.
+// Returns true if the stage produces a PBC program, which the circuit export
+// supports.
+bool isPBCStage(const StageInfo& stage) { return stage.dialect == "pbc"; }
+
+// Removes the IR, graph, image, circuit, and OpenQASM file of the stage. Files
+// that do not exist are ignored.
 bool removeOutputs(const StageInfo& stage) {
-  for (const auto& path :
-       {outputPath(stage, mlirSuffix(stage)), outputPath(stage, ".dot"),
-        outputPath(stage, ".png")}) {
+  for (const auto& path : {
+           outputPath(stage, mlirSuffix(stage)),
+           outputPath(stage, ".dot"),
+           outputPath(stage, ".png"),
+           outputPath(stage, ".pbc.json"),
+           outputPath(stage, ".qasm"),
+       }) {
     if (std::error_code ec =
             llvm::sys::fs::remove(path, /*IgnoreNonExisting=*/true)) {
       llvm::errs() << "Cannot remove " << path << ": " << ec.message() << "\n";
@@ -175,10 +187,71 @@ bool removeOutputs(const StageInfo& stage) {
   return true;
 }
 
-// Writes the IR and the view-op-graph Graphviz graph of the stage, as
-// requested.
-bool writeOutputs(ModuleOp moduleOp, const StageInfo& stage, bool file,
-                  bool dot) {
+// Writes the circuit of a PBC stage as JSON for PBC_Harness/pbc_to_qiskit.py.
+// The export writes nothing if it fails, so no file is created then.
+bool writeCircuitJSON(ModuleOp moduleOp, const StageInfo& stage) {
+  std::string text;
+  llvm::raw_string_ostream buffer(text);
+  if (failed(pbc::exportCircuitJSON(moduleOp, stage.name, buffer))) {
+    llvm::errs() << "Cannot export the circuit of the stage " << stage.name
+                 << "\n";
+    return false;
+  }
+  auto path = outputPath(stage, ".pbc.json");
+  std::error_code ec;
+  llvm::raw_fd_ostream os(path, ec);
+  if (ec) {
+    llvm::errs() << "Cannot open " << path << ": " << ec.message() << "\n";
+    return false;
+  }
+  os << text;
+  return true;
+}
+
+// Writes the program of the stage as an OpenQASM 3 gate circuit, so that tools
+// that share no code with the harness, such as Qiskit, can check it. The
+// translation consumes its module, and the later stages need the IR of this
+// stage, so the export works on a copy. A PBC stage is lowered to QCO first
+// (pbc-inline-layers, pbc-to-qco, normalize-global-phases), and every stage
+// after qc is converted to QC (qco-to-qc). The global phase is a top-level
+// gphase statement.
+bool writeQasm(ModuleOp moduleOp, const StageInfo& stage, Stage stageKind) {
+  OwningOpRef<ModuleOp> copy(moduleOp.clone());
+  auto pm = PassManager::on<ModuleOp>(moduleOp.getContext());
+  if (isPBCStage(stage)) {
+    pm.addPass(pbc::createInlineLayers());
+    pm.addPass(pbc::createPBCToQCO());
+    pm.addPass(mlir::mqt::createNormalizeGlobalPhases());
+  }
+  if (stageKind != Stage::QC) {
+    pm.addPass(createQCOToQC());
+  }
+  if (failed(pm.run(*copy))) {
+    llvm::errs() << "Cannot lower the stage " << stage.name << " to QC\n";
+    return false;
+  }
+  std::string text;
+  llvm::raw_string_ostream buffer(text);
+  if (failed(qc::translateQCToOpenQASM3(std::move(copy), buffer))) {
+    llvm::errs() << "Cannot translate the stage " << stage.name
+                 << " to OpenQASM 3\n";
+    return false;
+  }
+  auto path = outputPath(stage, ".qasm");
+  std::error_code ec;
+  llvm::raw_fd_ostream os(path, ec);
+  if (ec) {
+    llvm::errs() << "Cannot open " << path << ": " << ec.message() << "\n";
+    return false;
+  }
+  os << text;
+  return true;
+}
+
+// Writes the IR, the view-op-graph Graphviz graph, for a PBC stage the circuit
+// JSON, and the OpenQASM 3 circuit of the stage, as requested.
+bool writeOutputs(ModuleOp moduleOp, const StageInfo& stage, Stage stageKind,
+                  bool file, bool dot, bool json, bool qasm) {
   if (file) {
     auto path = outputPath(stage, mlirSuffix(stage));
     std::error_code ec;
@@ -203,6 +276,12 @@ bool writeOutputs(ModuleOp moduleOp, const StageInfo& stage, bool file,
     if (failed(pm.run(moduleOp.getOperation()))) {
       return false;
     }
+  }
+  if (json && isPBCStage(stage) && !writeCircuitJSON(moduleOp, stage)) {
+    return false;
+  }
+  if (qasm) {
+    return writeQasm(moduleOp, stage, stageKind);
   }
   return true;
 }
@@ -273,7 +352,14 @@ int main(int argc, char** argv) {
                      "PBC_Harness/outputs/<stage>-output.<dialect>.mlir"),
           clEnumValN(EmitKind::Dot, "dot",
                      "Write the view-op-graph Graphviz graph of each stage "
-                     "that ran to PBC_Harness/outputs/<stage>-output.dot")));
+                     "that ran to PBC_Harness/outputs/<stage>-output.dot"),
+          clEnumValN(EmitKind::Json, "json",
+                     "Write the circuit of each PBC stage that ran to "
+                     "PBC_Harness/outputs/<stage>-output.pbc.json, for "
+                     "PBC_Harness/pbc_to_qiskit.py"),
+          clEnumValN(EmitKind::Qasm, "qasm",
+                     "Write each stage that ran as an OpenQASM 3 gate circuit "
+                     "to PBC_Harness/outputs/<stage>-output.qasm")));
   llvm::cl::opt<bool> simplify(
       "simplify", llvm::cl::desc("Run canonicalize and CSE on the QC IR"),
       llvm::cl::init(false));
@@ -287,6 +373,8 @@ int main(int argc, char** argv) {
       emitKinds.empty() || llvm::is_contained(emitKinds, EmitKind::Stdout);
   const bool emitFile = llvm::is_contained(emitKinds, EmitKind::File);
   const bool emitDot = llvm::is_contained(emitKinds, EmitKind::Dot);
+  const bool emitJson = llvm::is_contained(emitKinds, EmitKind::Json);
+  const bool emitQasm = llvm::is_contained(emitKinds, EmitKind::Qasm);
 
   /*
    * Output preparation
@@ -355,11 +443,11 @@ int main(int argc, char** argv) {
       break;
     case Stage::Reduced:
       // The statistics go to stderr after the run.
-      pm.enableStatistics();
+      // pm.enableStatistics();
       pm.addPass(pbc::createReduceLayers());
       break;
     case Stage::Layers:
-      pm.enableStatistics();
+      // pm.enableStatistics();
       pm.addPass(pbc::createGroupLayers());
       break;
     }
@@ -380,7 +468,8 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    if (!writeOutputs(*moduleOp, STAGES[i], emitFile, emitDot)) {
+    if (!writeOutputs(*moduleOp, STAGES[i], stage, emitFile, emitDot, emitJson,
+                      emitQasm)) {
       return 1;
     }
   }

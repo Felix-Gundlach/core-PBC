@@ -17,3 +17,15 @@ target_link_libraries(
   PUBLIC MLIRPass
   PRIVATE PBCHarnessDialect MLIRArithDialect MLIRQCODialect MLIRTransformUtils)
 mqt_mlir_target_use_project_options(PBCHarnessQCOToPBC)
+
+set(LLVM_TARGET_DEFINITIONS PBCToQCO.td)
+mlir_tablegen(PBCToQCO.h.inc -gen-pass-decls -name PBCToQCO)
+add_public_tablegen_target(PBCHarnessPBCToQCOIncGen)
+
+add_library(PBCHarnessPBCToQCO STATIC PBCToQCO.cpp)
+add_dependencies(PBCHarnessPBCToQCO PBCHarnessPBCToQCOIncGen)
+target_link_libraries(
+  PBCHarnessPBCToQCO
+  PUBLIC MLIRPass
+  PRIVATE PBCHarnessDialect MLIRArithDialect MLIRQCODialect MLIRTransformUtils)
+mqt_mlir_target_use_project_options(PBCHarnessPBCToQCO)

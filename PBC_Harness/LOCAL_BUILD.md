@@ -45,15 +45,20 @@ instead; a relative path is relative to `PBC_Harness/inputs`. Give either
 | `stdout` (default) | IR of the last stage on stdout                                                       |
 | `file`             | IR of each stage that ran in `outputs/<stem>-output.<dialect>.mlir`                  |
 | `dot`              | `view-op-graph` Graphviz graph of each stage that ran in `outputs/<stem>-output.dot` |
+| `json`             | Circuit of each PBC stage that ran in `outputs/<stem>-output.pbc.json`               |
+| `qasm`             | Each stage that ran as an OpenQASM 3 gate circuit in `outputs/<stem>-output.qasm`    |
 
 `<dialect>` is `qc`, `qco`, or `pbc`; the `absorbed`, `reduced`, and `layers`
 stages write `<stem>-output.pbc.mlir`. The `reduced` and `layers` stages also
 print the statistics of their pass and the counts of `pbc::summarizeLayers` for
-each function to stderr, so stdout keeps only the IR. Before the first stage,
-the harness deletes the `.mlir`, `.dot`, and `.png` files of all stages, so
-`outputs` contains only the files of the current run. If a stage fails, the
-files of the stages before it remain. Files always go to `PBC_Harness/outputs`.
-It is excluded from Git locally through `.git/info/exclude`.
+each function to stderr, so stdout keeps only the IR. `json` writes nothing for
+the `qc` and `qco` stages; see [Qiskit circuits](#qiskit-circuits) and
+[OpenQASM circuits](#openqasm-circuits). Before the first stage, the harness
+deletes the `.mlir`, `.dot`, `.png`, `.pbc.json`, and `.qasm` files of all
+stages, so `outputs` contains only the files of the current run. If a stage
+fails, the files of the stages before it remain. Files always go to
+`PBC_Harness/outputs`. It is excluded from Git locally through
+`.git/info/exclude`.
 
 `.vscode/launch.json` has one launch config for each stage: QC, QCO, PBC, PBC
 absorbed, PBC reduced, and PBC layers. Each one builds the harness, runs it
@@ -169,8 +174,8 @@ anticommuting rotations that ends at it, so no layering of the same rotations
 has fewer layers. `pbc::findMergeGroups` finds the rotations with equal axes in
 one layer, and `pbc::summarizeLayers` returns the rotation count for each angle
 exponent and the layer counts. The analysis numbers the wires with
-`pbc::WireNumbering` (`Analysis/Wires.h`), which `pbc::verifyNormalForm` also
-uses.
+`pbc::WireNumbering` (`Analysis/Wires.h`), which `pbc::verifyNormalForm` and the
+circuit export also use.
 
 `pbc.layer` groups the rotations of one layer for consumers such as schedulers
 and resource estimates:
@@ -220,6 +225,99 @@ naive partition of their order has three layers, and the `layers` stage groups
 them into two `pbc.layer` operations. The Bell program has no T gate, so its
 `reduced` and `layers` stages contain no rotation.
 
+## Qiskit circuits
+
+`--emit=json` and `pbc_to_qiskit.py` make each PBC stage available as a Qiskit
+circuit that still consists of Pauli product rotations and measurements, so
+Qiskit can draw, simulate, and compare the PBC program itself. Qiskit 2.6 has
+instructions for both operations: `PauliProductRotationGate` and
+`PauliProductMeasurement`.
+
+The harness writes the entry function of each PBC stage to
+`outputs/<stem>-output.pbc.json` with `pbc::exportCircuitJSON`
+(`Export/CircuitJSON.h`). The file lists the registers, the global phase, and
+the rotations, layers, and measurements in program order, with each qubit as a
+register slot such as `["q", 1]`. The header of the function defines the format
+and the supported input. The export changes nothing in the IR. If the function
+contains another operation, for example a QCO gate or a `qco.static` qubit from
+an input with physical qubits, the export writes nothing, and the harness
+reports the stage and exits with status 1.
+
+`pbc_to_qiskit.py` reads such a file. Run it with the Python of `.venv`:
+
+```bash
+.venv/bin/python PBC_Harness/pbc_to_qiskit.py PBC_Harness/outputs/layers-output.pbc.json \
+  [--layers=inline] [--qpy <file>]
+```
+
+It prints the circuit and a summary: the number of rotations for each angle
+exponent `k` (for `k = 3`, the T count), the number of measurements, and the
+number of layers. `--qpy` also saves the circuit as QPY. In Python,
+`load_circuit(<file>)` returns the circuit, with the stage in
+`circuit.metadata`. Each layer is between barriers on all qubits, which
+`Operator` ignores; `layers="inline"` adds the members without barriers.
+
+The PBC rotation `P_φ = exp(−iPφ)` is `PauliProductRotationGate(P, 2φ)`. Qiskit
+Pauli labels are little-endian, so the script reverses the product: `ZX` on
+`q[1], q[0]` is the label `XZ` on the qubits `[q[1], q[0]]`, and the drawing
+shows `R_XZ` with `q[1]` as argument 0. Qiskit reduces the global phase modulo
+2π, so a small negative rounding residue such as `-4.4e-16` shows as `2π`.
+
+For the `clifford-t` program, the circuit of the `pbc` stage without its
+measurements has the same `Operator`, including global phase, as the input
+program without its measurements, and the summary of the `layers` stage reports
+four π/8 rotations in two layers.
+
+## OpenQASM circuits
+
+`--emit=qasm` writes each stage as an ordinary gate circuit in OpenQASM 3, so
+that tools that share no code with the harness can check it. Unlike the JSON
+circuits, the file contains no Pauli product rotations, only standard gates and
+measurements.
+
+The pass `pbc-to-qco` (`Conversion/PBCToQCO.h`, `pbc::createPBCToQCO()`) is the
+reverse direction of `qco-to-pbc`. It replaces each `pbc.ppr` and `pbc.ppm` with
+QCO gates: a Clifford `V` that maps the product to `Z` on its last non-`I` qubit
+(`h` for `X`, `sdg` and `h` for `Y`, then CNOTs onto that qubit), the rotation
+or `qco.measure` there, and `V†`. A rotation with `k = 1`, `2`, or `3` becomes
+`z`, `s` or `sdg`, or `t` or `tdg` with a `qco.gphase`, so the lowering of a
+Clifford+T program is a Clifford+T circuit with one T gate for each π/8
+rotation; `k ≥ 4` becomes `rz`. The output keeps the unitary, including global
+phase, and each measurement keeps its outcome distribution and post-measurement
+state. The pass does not lower `pbc.layer` and fails with a diagnostic before
+any change; run `pbc-inline-layers` first. The pass description in
+`Conversion/PBCToQCO.td` is the reference.
+
+The harness exports a copy of each stage, because the translation consumes its
+module. For a PBC stage, the copy runs `pbc-inline-layers`, `pbc-to-qco`, and
+`normalize-global-phases`; every stage after `qc` then runs `qco-to-qc`, and
+`qc::translateQCToOpenQASM3` writes `outputs/<stem>-output.qasm`. If a step
+fails, the harness reports the stage and exits with status 1. The lowered
+circuits are not optimized: in the `absorbed`, `reduced`, and `layers` stages, a
+measurement of `X` becomes `h`, `measure`, `h`, for example.
+
+Qiskit 2.6.2 cannot load the files unchanged with `qasm3.loads_experimental`,
+and the alternative importer `qasm3.loads` needs `qiskit_qasm3_import`, which
+`.venv` does not install. Two statements are valid OpenQASM 3 but rejected:
+
+- The header `OPENQASM 3;`: the importer expects `OPENQASM 3.0;`
+  (`QASM3ImporterError: 'errors during parsing'`, "expected FLOAT_NUMBER").
+- The global phase as a top-level `gphase(θ);` statement (`QASM3ImporterError:`
+  `'this statement is not yet handled during OpenQASM 3 import: GPhaseCall(...)'`).
+
+Reproducer:
+`qasm3.loads_experimental('OPENQASM 3; include "stdgates.inc"; qubit[1] q; gphase(0.5);')`
+fails, and succeeds after both changes. Before loading, replace the header and
+remove the `gphase` statements, and add their angles to
+`QuantumCircuit.global_phase`. Remove these steps when `loads_experimental`
+accepts both statements.
+
+For the `clifford-t` program, the circuits of all stages load this way. The
+`pbc` stage without its measurements has the `Operator` of the `qc` stage,
+including global phase. The `absorbed`, `reduced`, and `layers` stages measure
+in the middle of the circuit and change the unitary by design, but have the
+outcome distribution of the `qc` stage. Their T counts are 6, 4, and 4.
+
 ## Tests
 
 `pbc-simple-setup` registers the dialect and runs the passes in its `absorbed`,
@@ -236,4 +334,10 @@ To run a subset, call the test binary directly with a GoogleTest filter:
 
 ```bash
 build/release/PBC_Harness/test/pbc-harness-unittests --gtest_filter='*Layer*'
+```
+
+The tests of `pbc_to_qiskit.py` use pytest:
+
+```bash
+.venv/bin/python -m pytest PBC_Harness/test/test_pbc_to_qiskit.py
 ```

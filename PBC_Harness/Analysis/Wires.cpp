@@ -25,6 +25,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <cstdint>
+#include <optional>
 
 using namespace mlir;
 using namespace mlir::pbc;
@@ -82,11 +83,12 @@ LogicalResult WireNumbering::visit(Operation* op) {
 }
 
 unsigned WireNumbering::getWire(Value qubit) {
-  auto [it, inserted] = wires_.try_emplace(qubit, numWires_);
-  if (inserted) {
-    ++numWires_;
+  if (auto it = wires_.find(qubit); it != wires_.end()) {
+    return it->second;
   }
-  return it->second;
+  const unsigned wire = addWire({.root = qubit, .slot = std::nullopt});
+  wires_[qubit] = wire;
+  return wire;
 }
 
 Value WireNumbering::getRegister(Value tensor) const {
@@ -95,11 +97,17 @@ Value WireNumbering::getRegister(Value tensor) const {
 }
 
 unsigned WireNumbering::getSlotWire(Value reg, int64_t index) {
-  auto [it, inserted] = slots_.try_emplace({reg, index}, numWires_);
-  if (inserted) {
-    ++numWires_;
+  if (auto it = slots_.find({reg, index}); it != slots_.end()) {
+    return it->second;
   }
-  return it->second;
+  const unsigned wire = addWire({.root = reg, .slot = index});
+  slots_[{reg, index}] = wire;
+  return wire;
+}
+
+unsigned WireNumbering::addWire(WireOrigin origin) {
+  origins_.push_back(origin);
+  return static_cast<unsigned>(origins_.size() - 1);
 }
 
 void WireNumbering::tie(Value input, Value output) {

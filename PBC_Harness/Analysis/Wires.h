@@ -16,11 +16,22 @@
 #include "mlir/Support/LogicalResult.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 namespace mlir::pbc {
+
+/// The value at which a wire starts.
+struct WireOrigin {
+  /// A register root, which is a tensor value, or a scalar root, which is a
+  /// qubit value.
+  Value root;
+  /// The slot index in a register root. Empty for a scalar root.
+  std::optional<int64_t> slot;
+};
 
 /// Numbers the qubit wires of one function body.
 ///
@@ -55,7 +66,18 @@ public:
   [[nodiscard]] unsigned getWire(Value qubit);
 
   /// Returns the number of wires numbered so far.
-  [[nodiscard]] unsigned getNumWires() const { return numWires_; }
+  [[nodiscard]] unsigned getNumWires() const {
+    return static_cast<unsigned>(origins_.size());
+  }
+
+  /// Returns the root at which wire @p wire starts.
+  ///
+  /// A qubit that the program inserts into a slot and extracts again keeps its
+  /// wire, so the origin is the place where the qubit first appeared, not the
+  /// slot that holds it now. Requires `wire < getNumWires()`.
+  [[nodiscard]] const WireOrigin& getOrigin(unsigned wire) const {
+    return origins_[wire];
+  }
 
 private:
   /// Returns the register root of a tensor value. Unknown values are roots.
@@ -64,13 +86,17 @@ private:
   /// Returns the wire of slot @p index of the register root @p reg.
   [[nodiscard]] unsigned getSlotWire(Value reg, int64_t index);
 
+  /// Adds a wire that starts at @p origin and returns its number.
+  unsigned addWire(WireOrigin origin);
+
   void tie(Value input, Value output);
 
   DenseMap<Value, unsigned> wires_;
   DenseMap<Value, Value> registers_;
   /// The wire that each slot of a register root holds now.
   DenseMap<std::pair<Value, int64_t>, unsigned> slots_;
-  unsigned numWires_ = 0;
+  /// The origin of each wire, indexed by wire number.
+  SmallVector<WireOrigin> origins_;
 };
 
 } // namespace mlir::pbc

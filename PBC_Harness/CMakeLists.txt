@@ -15,6 +15,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 add_subdirectory(IR)
 add_subdirectory(Analysis)
 add_subdirectory(Conversion)
+add_subdirectory(Export)
 add_subdirectory(Transforms)
 if(BUILD_MQT_CORE_TESTS)
   add_subdirectory(test)
@@ -26,10 +27,13 @@ target_link_libraries(
   PRIVATE
     PBCHarnessAnalysis
     PBCHarnessDialect
+    PBCHarnessExport
+    PBCHarnessPBCToQCO
     PBCHarnessQCOToPBC
     PBCHarnessTransforms
     MLIRMQTTransforms
     MLIRQCOpenQASMTranslation
+    MLIRQCOToQC
     MLIRQCToQCO
     MLIRQCDialect
     MLIRQCODialect
