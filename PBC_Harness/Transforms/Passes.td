@@ -112,15 +112,15 @@ def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
     A merge replaces a group with the sum of its angles,
     `n·π/2^K = Σ s_i·π/2^(k_i)`, where `K` is the largest exponent and `n`
     is taken modulo `2^(K+1)`, because `P_{θ+2π} = P_θ`. The pass writes
-    the sum with the fewest non-Clifford rotations: for `k = K, K−1, …, 3`, an
-    odd `n` gives a rotation with exponent `k` and the sign `d = 2 − (n mod 4)`,
-    and `n` becomes `(n − d)/2`; an even `n` becomes `n/2`. The rest is
-    `m·π/4`. Reduced into {−1, 0, 1, 2} modulo 4, `m = ±1` gives a π/4
+    the sum with the fewest non-Clifford rotations: for `k = K, K-1, …, 3`, an
+    odd `n` gives a rotation with exponent `k` and the sign `d = 2 - (n mod 4)`,
+    and `n` becomes `(n - d)/2`; an even `n` becomes `n/2`. The rest is
+    `m·π/4`. Reduced into {-1, 0, 1, 2} modulo 4, `m = ±1` gives a π/4
     rotation and `m = 2` a π/2 rotation. Each subtracted 4 is a factor
-    `P_π = −I`; for an odd number of them, the pass adds `qco.gphase(π)` at
+    `P_π = -I`; for an odd number of them, the pass adds `qco.gphase(π)` at
     the start of the function. For example, π/8 + π/8 gives a π/4 rotation,
-    +π/8 − π/8 gives nothing, three π/8 rotations give −π/8 and a π/2
-    rotation, and π/8 + π/16 gives π/4 and −π/16. The first rotation of the
+    +π/8 - π/8 gives nothing, three π/8 rotations give -π/8 and a π/2
+    rotation, and π/8 + π/16 gives π/4 and -π/16. The first rotation of the
     group becomes the rotations of the sum, on its qubits and with its
     letters, and the other rotations are removed. This is exact, because every
     rotation between them commutes with the axis.

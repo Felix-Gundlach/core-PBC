@@ -389,7 +389,10 @@ finds the global phases equal. QCEC runs in its own environment
 (`Verification/qcec_circuit_comparison.py`, `uv run --script`), because the
 released `mqt.qcec` needs the released `mqt-core`, which conflicts with the
 development build in `.venv`. Thus the check needs `uv` on `PATH`, and its first
-run downloads the packages.
+run downloads the packages. If QCEC cannot run, because `uv` is missing or
+cannot install the packages, the verdict says `QCEC: not run` with the reason,
+and the Qiskit check decides alone. If QCEC runs and fails, the pair fails with
+the QCEC error.
 
 The pattern of failing pairs shows where a defect is, and the script prints it:
 

@@ -24,9 +24,10 @@ file (PEP 723):
     uv run PBC_Harness/Verification/qcec_circuit_comparison.py a.qpy b.qasm
 
 The command prints a JSON object such as
-``{"equivalence": "equivalent", "equivalent": true}``. The exit status is 0
-if the circuits are equivalent (up to global phase), 1 if they are not, and 2
-if the check failed. Input files can be QPY (``.qpy``, first circuit of the
+``{"equivalence": "equivalent", "equivalent": true}``, or
+``{"error": "<message>"}`` if the check failed. The exit status is 0 if the
+circuits are equivalent (up to global phase), 1 if they are not, and 2 if the
+check failed. Input files can be QPY (``.qpy``, first circuit of the
 file) or OpenQASM 2 or 3 (``.qasm``).
 
 From the ``.venv`` environment, call :func:`compare_circuits`. It needs only
@@ -54,6 +55,10 @@ if TYPE_CHECKING:
 EQUIVALENT_CRITERIA = frozenset({"equivalent", "equivalent_up_to_global_phase"})
 
 
+class QCECUnavailableError(RuntimeError):
+    """QCEC cannot run, because ``uv`` is missing or cannot install the packages."""
+
+
 def compare_circuits(qc1: QuantumCircuit, qc2: QuantumCircuit, *, timeout: float | None = None) -> str:
     """Check two circuits for equivalence with QCEC in a separate process.
 
@@ -71,13 +76,14 @@ def compare_circuits(qc1: QuantumCircuit, qc2: QuantumCircuit, *, timeout: float
         ``"probably_equivalent"``. Compare it with :data:`EQUIVALENT_CRITERIA`.
 
     Raises:
-        FileNotFoundError: If ``uv`` is not on ``PATH``.
-        RuntimeError: If the check fails.
+        QCECUnavailableError: If ``uv`` is not on ``PATH`` or cannot make the
+            environment of this script, for example offline.
+        RuntimeError: If QCEC or reading the circuits fails.
     """
     uv = shutil.which("uv")
     if uv is None:
         msg = "uv is not on PATH; it is necessary to run QCEC in its own environment"
-        raise FileNotFoundError(msg)
+        raise QCECUnavailableError(msg)
     with tempfile.TemporaryDirectory() as directory:
         paths = [Path(directory) / "circuit1.qpy", Path(directory) / "circuit2.qpy"]
         for circuit, path in zip((qc1, qc2), paths, strict=True):
@@ -90,10 +96,17 @@ def compare_circuits(qc1: QuantumCircuit, qc2: QuantumCircuit, *, timeout: float
             timeout=timeout,
             check=False,
         )
-    if result.returncode not in {0, 1}:
-        msg = f"QCEC check failed with exit status {result.returncode}:\n{result.stderr}"
+    # The script prints a JSON object whenever it runs. No JSON means that uv
+    # could not make its environment.
+    try:
+        output = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        msg = f"uv cannot run the QCEC script (exit status {result.returncode}):\n{result.stderr.strip()}"
+        raise QCECUnavailableError(msg) from None
+    if "equivalence" not in output:
+        msg = f"QCEC check failed: {output.get('error', result.stderr.strip())}"
         raise RuntimeError(msg)
-    return str(json.loads(result.stdout)["equivalence"])
+    return str(output["equivalence"])
 
 
 def load_circuit(path: Path) -> QuantumCircuit:
@@ -152,5 +165,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as error:  # ruff: ignore[blind-except] -- report every failure with exit status 2
+        sys.stdout.write(json.dumps({"error": f"{type(error).__name__}: {error}"}) + "\n")
         sys.stderr.write(f"error: {error}\n")
         sys.exit(2)

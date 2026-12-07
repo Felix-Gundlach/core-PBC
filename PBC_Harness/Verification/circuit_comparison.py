@@ -15,7 +15,8 @@ same registers, measure the same qubits into the same classical bits at the
 end, and apply the same unitary before these measurements, up to global phase.
 Two independent checks compare the unitaries: MQT QCEC, which runs in its own
 environment (see ``qcec_circuit_comparison.py``), and Qiskit's ``Operator``.
-Both must accept.
+Both must accept. If QCEC cannot run, for example because ``uv`` is missing or
+cannot install QCEC, the verdict reports this and Qiskit decides alone.
 
 A circuit that measures a qubit before a later operation on it has no unitary
 part, so the comparison does not apply to it. The ``absorbed``, ``reduced``,
@@ -30,7 +31,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PBC_Harness.Verification.qcec_circuit_comparison import EQUIVALENT_CRITERIA
+from PBC_Harness.Verification.qcec_circuit_comparison import EQUIVALENT_CRITERIA, QCECUnavailableError
 from PBC_Harness.Verification.qcec_circuit_comparison import compare_circuits as qcec_compare_circuits
 from qiskit.quantum_info import Operator
 
@@ -108,11 +109,13 @@ def compare_circuits(qc1: QuantumCircuit, qc2: QuantumCircuit) -> tuple[bool, st
     The function compares the registers and the final measurements first,
     because the unitary comparison removes the measurements. Then QCEC and
     Qiskit's ``Operator`` compare the unitary parts. Both must find them equal
-    up to global phase. Qiskit also reports if the global phases are equal.
+    up to global phase. Qiskit also reports if the global phases are equal. If
+    QCEC is not available (``QCECUnavailableError``), the message gives the
+    reason, and the result is the Qiskit verdict alone.
 
     A mid-circuit measurement in either circuit raises the ``ValueError`` of
-    :func:`split_final_measurements`. If the QCEC check cannot run,
-    ``qcec_circuit_comparison.compare_circuits`` raises its exception.
+    :func:`split_final_measurements`. If the QCEC check runs and fails,
+    ``qcec_circuit_comparison.compare_circuits`` raises its ``RuntimeError``.
 
     Args:
         qc1: The first circuit.
@@ -131,7 +134,15 @@ def compare_circuits(qc1: QuantumCircuit, qc2: QuantumCircuit) -> tuple[bool, st
             f"the final measurements (qubit, bit) differ: {sorted(measurements1)} and {sorted(measurements2)}"
         )
 
-    qcec_result = qcec_compare_circuits(unitary1, unitary2)
+    # Only a missing QCEC lets Qiskit decide alone. A failing QCEC check raises.
+    try:
+        qcec_result = qcec_compare_circuits(unitary1, unitary2)
+        qcec_accepts = qcec_result in EQUIVALENT_CRITERIA
+    except QCECUnavailableError as error:
+        # The verdict is one line of the report.
+        reason = " ".join(str(error).split())
+        qcec_result = f"not run: {reason}"
+        qcec_accepts = True
     operator1, operator2 = Operator(unitary1), Operator(unitary2)
     if operator1 == operator2:
         qiskit_result = "equal, including global phase"
@@ -139,5 +150,5 @@ def compare_circuits(qc1: QuantumCircuit, qc2: QuantumCircuit) -> tuple[bool, st
         qiskit_result = "equal up to global phase"
     else:
         qiskit_result = "not equal"
-    equivalent = qcec_result in EQUIVALENT_CRITERIA and operator1.equiv(operator2)
+    equivalent = qcec_accepts and operator1.equiv(operator2)
     return equivalent, f"QCEC: {qcec_result}; Qiskit Operator: {qiskit_result}"

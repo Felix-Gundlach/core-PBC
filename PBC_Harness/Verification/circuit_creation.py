@@ -145,8 +145,9 @@ def verify(path: Path, harness: ModuleType, save_dir: Path | None = None) -> boo
     for first, second in PAIRS:
         try:
             equivalent, message = compare_circuits(circuits[first], circuits[second])
-        except ValueError as error:
-            equivalent, message = False, str(error)
+        # ValueError: a mid-circuit measurement. RuntimeError: QCEC ran and failed.
+        except (ValueError, RuntimeError) as error:
+            equivalent, message = False, " ".join(str(error).split())
         sys.stdout.write(f"  {first}/{second}: {'pass' if equivalent else 'FAIL'} ({message})\n")
         if not equivalent:
             failed.add((first, second))

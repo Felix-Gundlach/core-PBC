@@ -79,11 +79,15 @@ is the user guide.
    measurement maps (otherwise stripping the measurements would hide a wrong
    `cbit.store` index), and finally QCEC and Qiskit's `Operator` must both
    accept the unitary parts up to global phase. It runs both checks and reports
-   both verdicts; Qiskit also reports whether the global phases are equal,
-   because QCEC reported `equivalent_up_to_global_phase` for operators that
-   Qiskit found exactly equal. QCEC 3.12 cannot replace the stripping: its
-   measurement deferral refuses every PPM other than single-qubit `+Z`, because
-   Qiskit's PPM definition acts on the qubit after the `measure`.
+   both verdicts. Only if QCEC is unavailable (`QCECUnavailableError`: `uv`
+   missing or unable to make the script environment) does the verdict say
+   `QCEC: not run` and Qiskit decide alone; a QCEC check that runs and fails
+   fails the pair. The script prints a JSON object whenever it runs, so missing
+   JSON output tells the two apart. Qiskit also reports whether the global
+   phases are equal, because QCEC reported `equivalent_up_to_global_phase` for
+   operators that Qiskit found exactly equal. QCEC 3.12 cannot replace the
+   stripping: its measurement deferral refuses every PPM other than single-qubit
+   `+Z`, because Qiskit's PPM definition acts on the qubit after the `measure`.
 
 7. **Script structure.** Run with `python -m` from the repository root, so
    `PBC_Harness` imports as an implicit namespace package; the new files carry
