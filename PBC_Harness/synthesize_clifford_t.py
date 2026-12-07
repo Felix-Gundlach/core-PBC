@@ -98,7 +98,7 @@ def main() -> int:
         "--optimization-level",
         type=int,
         choices=range(4),
-        default=2,
+        default=0,
         help="Qiskit preset optimization level (default: %(default)s)",
     )
     parser.add_argument("--seed", type=int, default=0, help="transpiler seed (default: %(default)s)")
