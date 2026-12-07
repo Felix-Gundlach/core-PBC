@@ -1,0 +1,143 @@
+# Copyright (c) 2023 - 2026 Chair for Design Automation, TUM
+# Copyright (c) 2025 - 2026 Munich Quantum Software Company GmbH
+# All rights reserved.
+#
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License
+
+# ruff: file-ignore[implicit-namespace-package] -- the harness scripts are no package; run them with python -m
+
+"""Compare two measured circuits by their unitary part and final measurements.
+
+Two circuits that end with measurements are equivalent here if they have the
+same registers, measure the same qubits into the same classical bits at the
+end, and apply the same unitary before these measurements, up to global phase.
+Two independent checks compare the unitaries: MQT QCEC, which runs in its own
+environment (see ``qcec_circuit_comparison.py``), and Qiskit's ``Operator``.
+Both must accept.
+
+A circuit that measures a qubit before a later operation on it has no unitary
+part, so the comparison does not apply to it. The ``absorbed``, ``reduced``,
+and ``layers`` stages of the harness are such circuits: they keep the outcome
+distribution of the program, not its unitary.
+
+Run the importing script with ``python -m`` from the repository root, so that
+``PBC_Harness`` is importable.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from PBC_Harness.Verification.qcec_circuit_comparison import EQUIVALENT_CRITERIA
+from PBC_Harness.Verification.qcec_circuit_comparison import compare_circuits as qcec_compare_circuits
+from qiskit.quantum_info import Operator
+
+if TYPE_CHECKING:
+    from qiskit import QuantumCircuit
+
+# The name of Qiskit's PauliProductMeasurement instruction.
+PAULI_PRODUCT_MEASUREMENT = "pauli_product_measurement"
+
+
+def split_final_measurements(circuit: QuantumCircuit) -> tuple[QuantumCircuit, frozenset[tuple[int, int]]]:
+    """Split a circuit into its unitary part and its final measurements.
+
+    The function first decomposes each ``PauliProductMeasurement``. A
+    measurement of ``+Z`` on one qubit becomes a plain ``measure``; every other
+    product changes the basis back after the ``measure``, so that ``measure`` is
+    not final. A ``measure`` is final if no later operation other than a
+    barrier acts on its qubit or its classical bit.
+
+    Args:
+        circuit: The circuit.
+
+    Returns:
+        The circuit without its final measurements, with the registers and the
+        global phase of ``circuit``, and the final measurements as pairs of
+        qubit index and classical bit index.
+
+    Raises:
+        ValueError: If a ``measure`` is not final (a mid-circuit measurement).
+    """
+    decomposed = circuit.decompose(gates_to_decompose=[PAULI_PRODUCT_MEASUREMENT])
+    # Scan backwards: a measure is final if no operation after it used its bits.
+    used_qubits: set[int] = set()
+    used_clbits: set[int] = set()
+    measurements: set[tuple[int, int]] = set()
+    kept = []
+    for instruction in reversed(decomposed.data):
+        qubits = [decomposed.find_bit(qubit).index for qubit in instruction.qubits]
+        clbits = [decomposed.find_bit(clbit).index for clbit in instruction.clbits]
+        name = instruction.operation.name
+        if name == "measure":
+            if qubits[0] in used_qubits or clbits[0] in used_clbits:
+                msg = (
+                    f"mid-circuit measurement of qubit {qubits[0]} into bit {clbits[0]}: "
+                    "the circuit does not keep the unitary of the program"
+                )
+                raise ValueError(msg)
+            measurements.add((qubits[0], clbits[0]))
+        else:
+            kept.append(instruction)
+        if name != "barrier":
+            used_qubits.update(qubits)
+            used_clbits.update(clbits)
+    unitary = decomposed.copy_empty_like()
+    for instruction in reversed(kept):
+        unitary.append(instruction)
+    return unitary, frozenset(measurements)
+
+
+def _register_layout(circuit: QuantumCircuit) -> str:
+    """Return the registers of a circuit as text, such as ``q[2], c[2]``.
+
+    Args:
+        circuit: The circuit.
+
+    Returns:
+        The quantum registers and then the classical registers, each in order.
+    """
+    return ", ".join(f"{register.name}[{register.size}]" for register in [*circuit.qregs, *circuit.cregs])
+
+
+def compare_circuits(qc1: QuantumCircuit, qc2: QuantumCircuit) -> tuple[bool, str]:
+    """Check two circuits for equal registers, final measurements, and unitary.
+
+    The function compares the registers and the final measurements first,
+    because the unitary comparison removes the measurements. Then QCEC and
+    Qiskit's ``Operator`` compare the unitary parts. Both must find them equal
+    up to global phase. Qiskit also reports if the global phases are equal.
+
+    A mid-circuit measurement in either circuit raises the ``ValueError`` of
+    :func:`split_final_measurements`. If the QCEC check cannot run,
+    ``qcec_circuit_comparison.compare_circuits`` raises its exception.
+
+    Args:
+        qc1: The first circuit.
+        qc2: The second circuit.
+
+    Returns:
+        True if the circuits are equivalent, and a message with the verdicts.
+    """
+    unitary1, measurements1 = split_final_measurements(qc1)
+    unitary2, measurements2 = split_final_measurements(qc2)
+    layout1, layout2 = _register_layout(qc1), _register_layout(qc2)
+    if layout1 != layout2:
+        return False, f"the registers differ: {layout1} and {layout2}"
+    if measurements1 != measurements2:
+        return False, (
+            f"the final measurements (qubit, bit) differ: {sorted(measurements1)} and {sorted(measurements2)}"
+        )
+
+    qcec_result = qcec_compare_circuits(unitary1, unitary2)
+    operator1, operator2 = Operator(unitary1), Operator(unitary2)
+    if operator1 == operator2:
+        qiskit_result = "equal, including global phase"
+    elif operator1.equiv(operator2):
+        qiskit_result = "equal up to global phase"
+    else:
+        qiskit_result = "not equal"
+    equivalent = qcec_result in EQUIVALENT_CRITERIA and operator1.equiv(operator2)
+    return equivalent, f"QCEC: {qcec_result}; Qiskit Operator: {qiskit_result}"

@@ -8,40 +8,22 @@
  * Licensed under the MIT License
  */
 
-#include "mqt/Conversion/QCToQCO/QCToQCO.h"
-#include "mqt/Dialect/CBit/IR/CBitDialect.h"
-#include "mqt/Dialect/MQT/IR/MQTDialect.h"
-#include "mqt/Dialect/MQT/Transforms/Passes.h"
-#include "mqt/Dialect/QC/IR/QCDialect.h"
-#include "mqt/Dialect/QCO/IR/QCODialect.h"
-#include "mqt/Dialect/QTensor/IR/QTensorDialect.h"
-
-#include "Conversion/QCOToPBC.h"
-#include "IR/PBCDialect.h"
+#include "Runtime/pipeline.h"
 #include "Runtime/qasm_provider.h"
 #include "Runtime/stages.h"
 #include "Runtime/write_outputs.h"
-#include "Transforms/Passes.h"
 
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Math/IR/Math.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
-#include "mlir/Pass/Pass.h" // IWYU pragma: keep
-#include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
-#include "mlir/Transforms/Passes.h"
+#include "mlir/Support/LogicalResult.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -154,10 +136,7 @@ int main(int argc, char** argv) {
    * Preparing Dialects
    */
   DialectRegistry registry;
-  registry.insert<arith::ArithDialect, cbit::CBitDialect, func::FuncDialect,
-                  math::MathDialect, memref::MemRefDialect,
-                  mlir::mqt::MQTDialect, pbc::PBCDialect, qc::QCDialect,
-                  qco::QCODialect, qtensor::QTensorDialect, scf::SCFDialect>();
+  pbc::harness::registerHarnessDialects(registry);
   MLIRContext context;
   context.appendDialectRegistry(registry);
   context.loadAllAvailableDialects();
@@ -176,57 +155,16 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  for (size_t i = 0; i < pbc::harness::STAGES.size(); ++i) {
-    const auto stage = static_cast<Stage>(i);
-    if (stage > lastStage) {
-      break;
-    }
-
-    PassManager pm(&context);
-    switch (stage) {
-    case Stage::QC:
-      break;
-    case Stage::QCO:
-      pm.addPass(createQCToQCO());
-      break;
-    case Stage::PBC:
-      pm.addPass(pbc::createQCOToPBC());
-      // qco-to-pbc adds one global phase for each gate. This merges them.
-      pm.addPass(mlir::mqt::createNormalizeGlobalPhases());
-      break;
-    case Stage::Absorbed:
-      pm.addPass(pbc::createAbsorbCliffordRotations());
-      break;
-    case Stage::Reduced:
-      // The statistics go to stderr after the run.
-      // pm.enableStatistics();
-      pm.addPass(pbc::createReduceLayers());
-      break;
-    case Stage::Layers:
-      // pm.enableStatistics();
-      pm.addPass(pbc::createGroupLayers());
-      break;
-    }
-
-    if (simplify) {
-      // Canonicalizer moves constants to function start and merges equal
-      // constants.
-      pm.addPass(createCanonicalizerPass());
-      // CSE merges equal operations without side effects.
-      pm.addPass(createCSEPass());
-    }
-
-    if (failed(pm.run(*moduleOp))) {
-      return 1;
-    }
+  auto afterStage = [&](ModuleOp stageModule, Stage stage) {
     if ((stage == Stage::Reduced || stage == Stage::Layers) &&
-        !pbc::harness::printLayerSummaries(*moduleOp)) {
-      return 1;
+        !pbc::harness::printLayerSummaries(stageModule)) {
+      return failure();
     }
-
-    if (!pbc::harness::writeOutputs(*moduleOp, stage, outputKinds)) {
-      return 1;
-    }
+    return success(pbc::harness::writeOutputs(stageModule, stage, outputKinds));
+  };
+  if (failed(pbc::harness::runStages(*moduleOp, lastStage, simplify,
+                                     afterStage))) {
+    return 1;
   }
 
   /*

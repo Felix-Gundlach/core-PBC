@@ -63,8 +63,8 @@ fails, the files of the stages before it remain. Files always go to
 `PBC_Harness/outputs`. It is excluded from Git locally through
 `.git/info/exclude`.
 
-`.vscode/launch.json` has two launch configs. Both build the harness, run it
-under `gdb` with `--simplify --emit=stdout,file,dot`, and then run the task
+`.vscode/launch.json` has two launch configs for the harness. Both build it, run
+it under `gdb` with `--simplify --emit=stdout,file,dot`, and then run the task
 `pbc: render op graphs`:
 
 - `pbc-simple-setup (all stages)` runs all stages on the Bell program
@@ -82,7 +82,7 @@ deletes the `.dot` file. If `dot` fails, the `.dot` file remains.
 
 The PBC stages accept only the gates X, Y, Z, H, S, T, and CNOT, and
 measurements. `synthesize_clifford_t.py` transpiles other programs to this basis
-with Qiskit (`transpile` with `basis_gates`, optimization level 2 by default).
+with Qiskit (`transpile` with `basis_gates`, optimization level 0 by default).
 It reads each file in `inputs`, or every `*.qasm` file there if no file is
 given, and writes `inputs/<name>-synthesized.qasm` as OpenQASM 3. Qiskit
 approximates rotations outside the basis with the Solovay-Kitaev algorithm, so
@@ -94,7 +94,7 @@ translates to `qco.static` qubits. Run the script with the Python of `.venv`:
 .venv/bin/python PBC_Harness/synthesize_clifford_t.py [-O <level>] [<file>...]
 ```
 
-All launch configs run the task `pbc: prepare simple-setup` before the harness.
+Both launch configs run the task `pbc: prepare simple-setup` before the harness.
 It builds the harness and then runs the script on all inputs. The files
 `*-synthesized.qasm` are excluded from Git locally through `.git/info/exclude`.
 
@@ -319,13 +319,93 @@ Reproducer:
 fails, and succeeds after both changes. Before loading, replace the header and
 remove the `gphase` statements, and add their angles to
 `QuantumCircuit.global_phase`. Remove these steps when `loads_experimental`
-accepts both statements.
+accepts both statements. `load_lowered_qasm` in
+`Verification/circuit_creation.py` does this.
 
 For the `clifford-t` program, the circuits of all stages load this way. The
 `pbc` stage without its measurements has the `Operator` of the `qc` stage,
 including global phase. The `absorbed`, `reduced`, and `layers` stages measure
 in the middle of the circuit and change the unitary by design, but have the
 outcome distribution of the `qc` stage. Their T counts are 6, 4, and 4.
+
+## Verification
+
+`Verification/circuit_creation.py` checks the `pbc` stage of the harness against
+Qiskit on chosen OpenQASM programs. For each program, it runs
+`synthesize_clifford_t.py`, runs the harness stages up to `pbc` on
+`inputs/<name>-synthesized.qasm` in its own process, and compares three circuits
+pairwise:
+
+| Circuit     | Source                                                                                   |
+| ----------- | ---------------------------------------------------------------------------------------- |
+| `reference` | The synthesized program, as Qiskit reads it                                              |
+| `json`      | The circuit JSON export, read with `pbc_to_qiskit.py`                                    |
+| `qasm`      | The OpenQASM export, read with the workaround of [OpenQASM circuits](#openqasm-circuits) |
+
+The script runs the harness through the Python module `_pbc_harness`
+(`Python/module.cpp`, built with nanobind). Its function
+`export_stage(qasm, stage="pbc")` runs the same code as `pbc-simple-setup`
+(`Runtime/pipeline.h` and `Runtime/stage_export.h`), but reads the program from
+a string and writes nothing to `outputs`. It raises `ValueError` for a stage
+that is not a PBC stage and `RuntimeError` with the MLIR diagnostics if a step
+fails. The module links the static MLIR libraries of the build into a shared
+library, so the build needs position-independent code, and it must match the ABI
+of the Python that imports it. Configure `build/release` with these options in
+addition to the ones above, as the task `pbc: configure` does; changing the
+first one rebuilds the tree once:
+
+```bash
+cmake --preset release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DMQT_BUILD_PBC_HARNESS_PYTHON=ON -DPython_EXECUTABLE="$PWD/.venv/bin/python"
+cmake --build --preset release --target pbc-harness-python
+```
+
+The module stays in `build/release/PBC_Harness/Python`; `--module-dir` selects
+another directory. Run the script as a module from the repository root, so that
+`PBC_Harness` is importable:
+
+```bash
+.venv/bin/python -m PBC_Harness.Verification.circuit_creation \
+  [-O <level>] [--seed <n>] [--save <dir>] [<file>...]
+```
+
+Without files, it checks every program in `inputs`, as the synthesis does.
+`--save` also writes the two exports of each program to `<dir>`. The script
+prints the verdict of each pair and exits with status 1 if a pair differs or the
+harness fails, and with 2 if it cannot import `_pbc_harness`. The launch config
+`pbc verification (all inputs)` in `.vscode/launch.json` builds the module with
+the task `pbc: build python module` and then runs the script on all inputs under
+the Python debugger.
+
+`Verification/circuit_comparison.py` compares two circuits in two steps. First,
+the registers and the final measurements must be equal: which qubit each final
+`measure` reads and which classical bit it writes. A Qiskit
+`PauliProductMeasurement` is decomposed for this; a `+Z` measurement on one
+qubit becomes a `measure`, and any other product changes the basis back after
+its `measure`, so that `measure` is not final. Second, the unitaries of the
+gates before the final measurements must be equal up to global phase, both in
+MQT QCEC and with Qiskit's `Operator`. The verdict also says whether Qiskit
+finds the global phases equal. QCEC runs in its own environment
+(`Verification/qcec_circuit_comparison.py`, `uv run --script`), because the
+released `mqt.qcec` needs the released `mqt-core`, which conflicts with the
+development build in `.venv`. Thus the check needs `uv` on `PATH`, and its first
+run downloads the packages.
+
+The pattern of failing pairs shows where a defect is, and the script prints it:
+
+| Failing pairs                         | Defect                                                                                        |
+| ------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `reference/json` and `reference/qasm` | Before both exports: OpenQASM import, `qc-to-qco`, `qco-to-pbc`, or `normalize-global-phases` |
+| `reference/json` and `json/qasm`      | Circuit JSON export or `pbc_to_qiskit.py`                                                     |
+| `reference/qasm` and `json/qasm`      | OpenQASM export: `pbc-to-qco`, `qco-to-qc`, or the translation to OpenQASM 3                  |
+
+Only the `pbc` stage keeps the unitary of the program. The `absorbed`,
+`reduced`, and `layers` stages measure in the middle of the circuit and keep
+only the outcome distribution, so `compare_circuits` raises `ValueError` for
+them. Programs with resets, classical control, or physical qubits such as `$0`
+fail in the harness, and the script reports its diagnostic. `Operator` needs
+memory that grows as `4^n` for `n` qubits, so keep the programs to about 12
+qubits.
 
 ## Tests
 
@@ -345,8 +425,15 @@ To run a subset, call the test binary directly with a GoogleTest filter:
 build/release/PBC_Harness/test/pbc-harness-unittests --gtest_filter='*Layer*'
 ```
 
-The tests of `pbc_to_qiskit.py` use pytest:
+The tests of `pbc_to_qiskit.py`, of the module `_pbc_harness`, and of the
+verification helpers use pytest:
 
 ```bash
-.venv/bin/python -m pytest PBC_Harness/test/test_pbc_to_qiskit.py
+.venv/bin/python -m pytest PBC_Harness/test
 ```
+
+`test_pbc_harness_python.py` imports the module from
+`build/release/PBC_Harness/Python` and is skipped if it is not built there. A
+module that exists but cannot be loaded, for example one built for another
+Python, fails the tests instead. These tests compare circuits with Qiskit only,
+because QCEC needs `uv` and can download packages.

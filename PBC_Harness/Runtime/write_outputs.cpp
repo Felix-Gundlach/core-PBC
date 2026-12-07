@@ -22,10 +22,12 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Pass/Pass.h" // IWYU pragma: keep
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/ViewOpGraph.h"
 
 #include "llvm/ADT/SmallString.h"
@@ -34,6 +36,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cassert>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -85,49 +88,45 @@ bool writeTextFile(const StageInfo& stage, StringRef suffix, StringRef text) {
   return true;
 }
 
-// Writes the circuit of a PBC stage as JSON for PBC_Harness/pbc_to_qiskit.py.
-// The export writes nothing if it fails, so no file is created then.
-bool writeCircuitJSON(ModuleOp moduleOp, const StageInfo& stage) {
+} // namespace
+
+FailureOr<std::string> exportCircuitJSONText(ModuleOp moduleOp, Stage stage) {
+  const auto& info = stageInfo(stage);
+  assert(isPBCStage(info) && "the JSON export needs a PBC stage");
   std::string text;
   llvm::raw_string_ostream buffer(text);
-  if (failed(exportCircuitJSON(moduleOp, stage.name, buffer))) {
-    llvm::errs() << "Cannot export the circuit of the stage " << stage.name
-                 << "\n";
-    return false;
+  if (failed(exportCircuitJSON(moduleOp, info.name, buffer))) {
+    return emitError(moduleOp.getLoc())
+           << "cannot export the circuit of the stage " << info.name;
   }
-  return writeTextFile(stage, ".pbc.json", text);
+  return text;
 }
 
-// Writes the program of the stage as an OpenQASM 3 gate circuit, so that tools
-// that share no code with the harness, such as Qiskit, can check it. The
-// translation consumes its module, and the later stages need the IR of this
-// stage, so the export works on a copy.
-bool writeQasm(ModuleOp moduleOp, const StageInfo& stage) {
+// The translation consumes its module, and the later stages need the IR of
+// this stage, so the export works on a copy.
+FailureOr<std::string> exportQasmText(ModuleOp moduleOp, Stage stage) {
+  const auto& info = stageInfo(stage);
   OwningOpRef<ModuleOp> copy(moduleOp.clone());
   auto pm = PassManager::on<ModuleOp>(moduleOp.getContext());
-  if (isPBCStage(stage)) {
+  if (isPBCStage(info)) {
     pm.addPass(createInlineLayers());
     pm.addPass(createPBCToQCO());
     pm.addPass(mlir::mqt::createNormalizeGlobalPhases());
   }
-  if (stage.dialect != "qc") {
+  if (info.dialect != "qc") {
     pm.addPass(createQCOToQC());
   }
   if (failed(pm.run(*copy))) {
-    llvm::errs() << "Cannot lower the stage " << stage.name << " to QC\n";
-    return false;
+    return emitError(moduleOp.getLoc())
+           << "cannot lower the stage " << info.name << " to QC";
   }
-  std::string text;
-  llvm::raw_string_ostream buffer(text);
-  if (failed(qc::translateQCToOpenQASM3(std::move(copy), buffer))) {
-    llvm::errs() << "Cannot translate the stage " << stage.name
-                 << " to OpenQASM 3\n";
-    return false;
+  auto text = qc::translateQCToOpenQASM3(std::move(copy));
+  if (failed(text)) {
+    return emitError(moduleOp.getLoc())
+           << "cannot translate the stage " << info.name << " to OpenQASM 3";
   }
-  return writeTextFile(stage, ".qasm", text);
+  return text;
 }
-
-} // namespace
 
 bool prepareOutputDirectory() {
   if (std::error_code ec =
@@ -171,11 +170,15 @@ bool writeOutputs(ModuleOp moduleOp, Stage stage, const OutputKinds& kinds) {
       return false;
     }
   }
-  if (kinds.json && isPBCStage(info) && !writeCircuitJSON(moduleOp, info)) {
-    return false;
+  if (kinds.json && isPBCStage(info)) {
+    auto text = exportCircuitJSONText(moduleOp, stage);
+    if (failed(text) || !writeTextFile(info, ".pbc.json", *text)) {
+      return false;
+    }
   }
   if (kinds.qasm) {
-    return writeQasm(moduleOp, info);
+    auto text = exportQasmText(moduleOp, stage);
+    return succeeded(text) && writeTextFile(info, ".qasm", *text);
   }
   return true;
 }

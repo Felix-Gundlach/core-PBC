@@ -8,11 +8,18 @@
 
 # ruff: file-ignore[implicit-namespace-package] -- tests of standalone scripts, not part of a package
 
-"""Make the scripts in ``PBC_Harness`` importable in its tests."""
+"""Make the scripts in ``PBC_Harness`` importable in its tests.
+
+The scripts are importable by their file names, such as ``pbc_to_qiskit``. The
+verification scripts import the scripts as ``PBC_Harness.<name>``, as
+``python -m`` from the repository root does, so the repository root is on the
+path too.
+"""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+HARNESS_DIR = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(HARNESS_DIR), str(HARNESS_DIR.parent)]

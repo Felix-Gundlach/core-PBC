@@ -104,7 +104,7 @@ def prepare_files(files: list[Path]) -> list[Path]:
     return files
 
 
-def synthesize_to_clifford_t(files: list[Path], optimization_level: int = 0, seed: int = 0) -> None:
+def synthesize_to_clifford_t(files: list[Path], optimization_level: int = 0, seed: int = 0) -> list[Path]:
     """Transpile OpenQASM programs to the Clifford+T basis and write the results.
 
     The Python entry point; ``main`` wraps it for the command line. Stops at
@@ -115,6 +115,9 @@ def synthesize_to_clifford_t(files: list[Path], optimization_level: int = 0, see
         optimization_level: The Qiskit preset optimization level, 0 to 3.
         seed: The transpiler seed, for reproducible output.
 
+    Returns:
+        The paths of the written files, in the order of the program files.
+
     Raises:
         ValueError: If ``optimization_level`` is not in 0 to 3 or no program
             files are found.
@@ -123,10 +126,7 @@ def synthesize_to_clifford_t(files: list[Path], optimization_level: int = 0, see
         msg = f"Optimization level {optimization_level} not in [0-3]"
         raise ValueError(msg)
 
-    files = prepare_files(files)
-
-    for path in files:
-        synthesize(path, optimization_level, seed)
+    return [synthesize(path, optimization_level, seed) for path in prepare_files(files)]
 
 
 def main() -> int:

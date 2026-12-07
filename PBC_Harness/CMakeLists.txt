@@ -21,10 +21,15 @@ if(BUILD_MQT_CORE_TESTS)
   add_subdirectory(test)
 endif()
 
-add_executable(
-  pbc-simple-setup simple_setup.cpp Runtime/qasm_provider.cpp Runtime/write_outputs.cpp)
+# The stages, inputs, and exports of the harness, shared by pbc-simple-setup and the Python module.
+add_library(
+  PBCHarnessRuntime
+  STATIC
+    Runtime/pipeline.cpp Runtime/qasm_provider.cpp Runtime/stage_export.cpp
+    Runtime/write_outputs.cpp)
 target_link_libraries(
-  pbc-simple-setup
+  PBCHarnessRuntime
+  PUBLIC MLIRPass
   PRIVATE
     PBCHarnessAnalysis
     PBCHarnessDialect
@@ -46,14 +51,22 @@ target_link_libraries(
     MLIRMathDialect
     MLIRMemRefDialect
     MLIRSCFDialect
-    MLIRPass
     MLIRTransforms)
-mqt_mlir_target_use_project_options(pbc-simple-setup)
+mqt_mlir_target_use_project_options(PBCHarnessRuntime)
 
 # The harness reads relative --input paths from the inputs directory and writes its output files
 # to the outputs directory, whatever its working directory is.
 target_compile_definitions(
-  pbc-simple-setup
+  PBCHarnessRuntime
   PRIVATE
     PBC_HARNESS_INPUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/inputs"
     PBC_HARNESS_OUTPUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/outputs")
+
+add_executable(pbc-simple-setup simple_setup.cpp)
+target_link_libraries(pbc-simple-setup PRIVATE PBCHarnessRuntime)
+mqt_mlir_target_use_project_options(pbc-simple-setup)
+
+option(MQT_BUILD_PBC_HARNESS_PYTHON "Build the Python module of the PBC harness" OFF)
+if(MQT_BUILD_PBC_HARNESS_PYTHON)
+  add_subdirectory(Python)
+endif()

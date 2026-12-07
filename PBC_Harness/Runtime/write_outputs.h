@@ -13,6 +13,10 @@
 #include "Runtime/stages.h"
 
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
+
+#include <string>
 
 namespace mlir::pbc::harness {
 
@@ -40,19 +44,47 @@ struct OutputKinds {
 ///          created or a file cannot be removed.
 bool prepareOutputDirectory();
 
+/// Exports the circuit of a PBC stage as JSON.
+///
+/// The text is the content of `<stage>-output.pbc.json`, for
+/// `PBC_Harness/pbc_to_qiskit.py`. `pbc::exportCircuitJSON` defines the format
+/// and the supported input. The function does not change @p moduleOp.
+///
+/// \param moduleOp The IR of the stage.
+/// \param stage The stage that produced @p moduleOp. It must be a PBC stage.
+/// \returns The JSON text, or failure, with diagnostics, if the export does not
+///          support the program.
+[[nodiscard]] FailureOr<std::string> exportCircuitJSONText(ModuleOp moduleOp,
+                                                           Stage stage);
+
+/// Exports a stage as an OpenQASM 3 gate circuit.
+///
+/// The text is the content of `<stage>-output.qasm`. It contains only standard
+/// gates and measurements, so that tools that share no code with the harness,
+/// such as Qiskit, can check it. The function lowers a copy of the module to
+/// QC: a PBC stage goes through `pbc-inline-layers`, `pbc-to-qco`, and
+/// `normalize-global-phases`, and every stage after `qc` goes through
+/// `qco-to-qc`. The global phase is a top-level `gphase` statement. The
+/// function does not change @p moduleOp.
+///
+/// \param moduleOp The IR of the stage.
+/// \param stage The stage that produced @p moduleOp.
+/// \returns The OpenQASM text, or failure, with diagnostics, if the lowering
+///          or the translation fails.
+[[nodiscard]] FailureOr<std::string> exportQasmText(ModuleOp moduleOp,
+                                                    Stage stage);
+
 /// Writes the requested output files of a stage to `PBC_HARNESS_OUTPUT_DIR`.
 ///
-/// The circuit JSON is written only for a PBC stage. For the OpenQASM circuit,
-/// the function lowers a copy of the module to QC: a PBC stage goes through
-/// `pbc-inline-layers`, `pbc-to-qco`, and `normalize-global-phases`, and every
-/// stage after `qc` goes through `qco-to-qc`. The global phase is a top-level
-/// `gphase` statement. The function does not change @p moduleOp.
+/// The circuit JSON is written only for a PBC stage. `exportCircuitJSONText`
+/// and `exportQasmText` give the content of the circuit and OpenQASM files.
+/// The function does not change @p moduleOp.
 ///
 /// \param moduleOp The IR of the stage.
 /// \param stage The stage that produced @p moduleOp.
 /// \param kinds The files to write.
 /// \returns False, with a diagnostic or a message on stderr, at the first file
-///          that cannot be written.
+///          that cannot be exported or written.
 bool writeOutputs(ModuleOp moduleOp, Stage stage, const OutputKinds& kinds);
 
 /// Prints the rotation and layer counts of each function to stderr.
