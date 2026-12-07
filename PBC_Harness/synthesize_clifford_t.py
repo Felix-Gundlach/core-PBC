@@ -80,6 +80,55 @@ def synthesize(path: Path, optimization_level: int, seed: int) -> Path:
     return output
 
 
+def prepare_files(files: list[Path]) -> list[Path]:
+    """Resolve the program files to transpile.
+
+    Args:
+        files: The program files. A relative path is relative to the inputs
+            directory. If empty, use all ``*.qasm`` files in the inputs
+            directory except earlier results.
+
+    Returns:
+        The resolved program files.
+
+    Raises:
+        ValueError: If no program files are found.
+    """
+    files = [INPUT_DIR / file for file in files] or sorted(
+        path for path in INPUT_DIR.glob("*.qasm") if not path.stem.endswith(SUFFIX)
+    )
+    if not files:
+        msg = f"No OpenQASM files in {INPUT_DIR}\n"
+        sys.stderr.write(msg)
+        raise ValueError(msg)
+    return files
+
+
+def synthesize_to_clifford_t(files: list[Path], optimization_level: int = 0, seed: int = 0) -> None:
+    """Transpile OpenQASM programs to the Clifford+T basis and write the results.
+
+    The Python entry point; ``main`` wraps it for the command line. Stops at
+    the first failing program; results written before it stay on disk.
+
+    Args:
+        files: The program files, as accepted by ``prepare_files``.
+        optimization_level: The Qiskit preset optimization level, 0 to 3.
+        seed: The transpiler seed, for reproducible output.
+
+    Raises:
+        ValueError: If ``optimization_level`` is not in 0 to 3 or no program
+            files are found.
+    """
+    if optimization_level not in range(4):
+        msg = f"Optimization level {optimization_level} not in [0-3]"
+        raise ValueError(msg)
+
+    files = prepare_files(files)
+
+    for path in files:
+        synthesize(path, optimization_level, seed)
+
+
 def main() -> int:
     """Run the command-line interface.
 
@@ -104,19 +153,9 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=0, help="transpiler seed (default: %(default)s)")
     args = parser.parse_args()
 
-    files = [INPUT_DIR / file for file in args.files] or sorted(
-        path for path in INPUT_DIR.glob("*.qasm") if not path.stem.endswith(SUFFIX)
-    )
-    if not files:
-        sys.stderr.write(f"No OpenQASM files in {INPUT_DIR}\n")
-    succeeded = True
-    for path in files:
-        try:
-            synthesize(path, args.optimization_level, args.seed)
-        except Exception as error:  # ruff: ignore[blind-except] -- report the file and continue with the others
-            sys.stderr.write(f"Cannot synthesize {path}: {error}\n")
-            succeeded = False
-    return 0 if succeeded else 1
+    synthesize_to_clifford_t(args.files, args.optimization_level, args.seed)
+
+    return 0
 
 
 if __name__ == "__main__":
