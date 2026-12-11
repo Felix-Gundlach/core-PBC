@@ -400,15 +400,6 @@ TEST_P(LayerInvalidTest, FailsWithDiagnostic) {
 INSTANTIATE_TEST_SUITE_P(
     PBC, LayerInvalidTest,
     testing::Values(
-        InvalidLayerCase{"CliffordMember", R"mlir(
-          func.func @main(%q: !qco.qubit) -> !qco.qubit {
-            %r = pbc.layer (%a = %q) {
-              %a1 = pbc.ppr Z pi_4 %a : !qco.qubit
-              pbc.yield %a1 : !qco.qubit
-            } : {!qco.qubit} -> {!qco.qubit}
-            return %r : !qco.qubit
-          })mlir",
-                         "may contain only non-Clifford rotations"},
         InvalidLayerCase{"Measurement", R"mlir(
           func.func @main(%q: !qco.qubit) -> !qco.qubit {
             %r = pbc.layer (%a = %q) {
@@ -417,7 +408,7 @@ INSTANTIATE_TEST_SUITE_P(
             } : {!qco.qubit} -> {!qco.qubit}
             return %r : !qco.qubit
           })mlir",
-                         "may contain only non-Clifford rotations"},
+                         "may contain only pbc.ppr rotations"},
         InvalidLayerCase{"CapturedQubit", R"mlir(
           func.func @main(%q: !qco.qubit, %p: !qco.qubit) -> !qco.qubit {
             %r = pbc.layer (%a = %q) {
@@ -461,9 +452,11 @@ INSTANTIATE_TEST_SUITE_P(
       return std::string(info.param.name);
     });
 
-// Z on a and X on b commute, and XZ anticommutes with Z on a.
-TEST_F(LayerTest, VerifyLayersRejectsAnticommutingMembers) {
-  auto moduleOp = parseValid(R"mlir(
+// The verifier accepts both layers; a valid layering does not.
+TEST_F(LayerTest, VerifyLayersRejectsInvalidMembers) {
+  for (StringRef source : {
+           // Z on a and X on b commute, and XZ anticommutes with Z on a.
+           StringRef(R"mlir(
     func.func @main(%q0: !qco.qubit, %q1: !qco.qubit)
         -> (!qco.qubit, !qco.qubit) {
       %r:2 = pbc.layer (%a = %q0, %b = %q1) {
@@ -474,9 +467,22 @@ TEST_F(LayerTest, VerifyLayersRejectsAnticommutingMembers) {
         pbc.yield %a2, %b2 : !qco.qubit, !qco.qubit
       } : {!qco.qubit, !qco.qubit} -> {!qco.qubit, !qco.qubit}
       return %r#0, %r#1 : !qco.qubit, !qco.qubit
-    })mlir");
-  ASSERT_TRUE(moduleOp);
-  expectRejected(*moduleOp, [&] { return verifyLayers(*moduleOp); });
+    })mlir"),
+           // The Clifford member commutes with the other member.
+           StringRef(R"mlir(
+    func.func @main(%q: !qco.qubit) -> !qco.qubit {
+      %r = pbc.layer (%a = %q) {
+        %a1 = pbc.ppr Z pi_8 %a : !qco.qubit
+        %a2 = pbc.ppr Z pi_4 %a1 : !qco.qubit loc("offending")
+        pbc.yield %a2 : !qco.qubit
+      } : {!qco.qubit} -> {!qco.qubit}
+      return %r : !qco.qubit
+    })mlir"),
+       }) {
+    auto moduleOp = parseValid(source);
+    ASSERT_TRUE(moduleOp);
+    expectRejected(*moduleOp, [&] { return verifyLayers(*moduleOp); });
+  }
 }
 
 TEST_F(LayerTest, NormalFormTreatsLayerLikeRotation) {
@@ -518,6 +524,22 @@ TEST_F(LayerTest, NormalFormTreatsLayerLikeRotation) {
   ASSERT_TRUE(anticommuting);
   expectRejected(*anticommuting,
                  [&] { return verifyNormalForm(*anticommuting); });
+
+  // A Clifford member fails like a flat Clifford rotation.
+  auto clifford = parseValid(R"mlir(
+    func.func @main() -> i1 {
+      %a = qco.alloc : !qco.qubit
+      %a1 = pbc.layer (%x = %a) {
+        %x1 = pbc.ppr Z pi_8 %x : !qco.qubit
+        %x2 = pbc.ppr X pi_4 %x1 : !qco.qubit loc("offending")
+        pbc.yield %x2 : !qco.qubit
+      } : {!qco.qubit} -> {!qco.qubit}
+      %a2, %m = pbc.ppm Z %a1 : !qco.qubit
+      qco.sink %a2 : !qco.qubit
+      return %m : i1
+    })mlir");
+  ASSERT_TRUE(clifford);
+  expectRejected(*clifford, [&] { return verifyNormalForm(*clifford); });
 }
 
 // The QCO DD simulator applies a layer through its matrix, which must equal

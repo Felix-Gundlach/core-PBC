@@ -162,10 +162,10 @@ instead. A Clifford+T program from `--stage=pbc` whose measurements all follow
 its last T gate ends in normal form. For the Bell-state program, only
 `pbc.ppm X` on `q[0]` and `pbc.ppm ZX` on `q[1]`, `q[0]` remain. The pass does
 not merge rotations or move measurements. It fails before any change if a Pauli
-or Clifford rotation is inside a region, such as a `qco.if` branch, and it fails
-after a partial rewrite if an operation that it cannot move past, such as a QCO
-gate or a function result, blocks a rotation. The pass description in
-`Transforms/Passes.td` is the reference.
+or Clifford rotation is inside a region other than a `pbc.layer`, such as a
+`qco.if` branch, and it fails after a partial rewrite if an operation that it
+cannot move past, such as a QCO gate or a function result, blocks a rotation.
+The pass description in `Transforms/Passes.td` is the reference.
 
 ## Layers
 
@@ -196,12 +196,13 @@ and resource estimates:
 } : {!qco.qubit, !qco.qubit} -> {!qco.qubit, !qco.qubit}
 ```
 
-The body contains only rotations with `k ≥ 3`, and result `i` continues operand
-`i`. The verifier does not check that the members commute, because that check is
-quadratic in the member count; `pbc::verifyLayers` does. Passes that change
-rotations work on flat IR and recompute the layers.
-`Transforms/RotationMotion.h` reorders the rotations of a function
-(`pbc::reorderRotations`), wraps contiguous rotations in a layer
+The body contains only rotations, and result `i` continues operand `i`. A valid
+layering also has only members with `k ≥ 3` that commute in pairs;
+`pbc::verifyLayers` checks this, because the commutation check is quadratic in
+the member count. Clifford members exist only while Clifford absorption moves
+them through the body. Passes that merge or reorder rotations work on flat IR
+and recompute the layers. `Transforms/RotationMotion.h` reorders the rotations
+of a function (`pbc::reorderRotations`), wraps contiguous rotations in a layer
 (`pbc::groupLayer`), inlines a layer, and splits a layer into consecutive
 layers, for example for a scheduler with hardware limits.
 
@@ -222,10 +223,12 @@ Three passes work on the layers:
 then expect it in normal form. They change a copy of each function and replace
 the function only if all steps succeed (`pbc::transformRotationsOnCopy` in
 `Transforms/RotationMotion.h`), so a failure leaves the function unchanged.
-`pbc-absorb-clifford-rotations` does not move rotations past layers and fails
-before any change if a function with a Clifford rotation contains a layer, so
-run `pbc-inline-layers` first. The pass descriptions in `Transforms/Passes.td`
-are the reference.
+`pbc-absorb-clifford-rotations` moves Clifford rotations through layers: a
+rotation enters a layer, moves past its members, and leaves it. A member that
+anticommutes with the rotation also acts on the rotation's other qubits, so the
+layer can act on more qubits. The layering stays valid but need not be the fixed
+point, so run `pbc-group-layers` again if that matters. The pass descriptions in
+`Transforms/Passes.td` are the reference.
 
 In the `clifford-t` program, Clifford absorption leaves six π/8 rotations. The
 two on `q[0]` have equal axes in one layer, so the `reduced` stage merges them

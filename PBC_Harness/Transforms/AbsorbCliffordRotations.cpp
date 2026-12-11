@@ -26,12 +26,14 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/TypeRange.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -114,15 +116,25 @@ static SmallVector<Pauli> lettersOf(ArrayAttr paulis) {
 // IR queries
 //===----------------------------------------------------------------------===//
 
+/// Returns true if @p op is directly in the body of a `func.func` or of a
+/// `pbc.layer` there.
+static bool isInFunctionOrLayerBody(Operation* op) {
+  Operation* parent = op->getParentOp();
+  if (isa_and_present<LayerOp>(parent)) {
+    parent = parent->getParentOp();
+  }
+  return isa_and_present<func::FuncOp>(parent);
+}
+
 /// Returns true if a Clifford rotation in @p block can move past @p op.
 ///
-/// These are the Pauli product measurements and non-Clifford rotations in
-/// @p block.
+/// These are the Pauli product measurements, non-Clifford rotations, and
+/// layers in @p block.
 static bool canMovePast(Operation* op, Block* block) {
   if (op->getBlock() != block) {
     return false;
   }
-  if (isa<PPMOp>(op)) {
+  if (isa<PPMOp, LayerOp>(op)) {
     return true;
   }
   auto rotation = dyn_cast<PPROp>(op);
@@ -259,9 +271,9 @@ collectDependents(PPROp rotation, Operation* next,
 /// Checks that @p rotation and @p dependents can move past @p next.
 ///
 /// Fails if @p next uses a result of a dependent, if a dependent is a
-/// Pauli product measurement or a non-Clifford rotation, or if a dependent
-/// with memory effects would move past an operation with memory effects that
-/// stays.
+/// Pauli product measurement, a non-Clifford rotation, or a layer, or if a
+/// dependent with memory effects would move past an operation with memory
+/// effects that stays.
 static LogicalResult checkMovable(PPROp rotation, Operation* next,
                                   ArrayRef<Operation*> dependents,
                                   const SmallPtrSetImpl<Operation*>& members) {
@@ -432,17 +444,141 @@ static void moveRotationPast(PPROp rotation, OpTy next,
   rewriter.replaceOp(rotation, moved.getQubitsOut());
 }
 
+/// Replaces @p layer with a layer on @p operands that has the same members.
+///
+/// The new layer keeps the wires of @p layer that are not in @p removed, in
+/// their order, and adds one wire at the end for each further value of
+/// @p operands. @p operands starts with the operands of the kept wires. A
+/// removed wire must pass its block argument directly to `pbc.yield`, so its
+/// result is replaced with its operand. The body moves without a copy.
+///
+/// \returns The new layer. Its results replace those of the kept wires.
+static LayerOp rebuildLayer(LayerOp layer, ValueRange operands,
+                            const BitVector& removed,
+                            PatternRewriter& rewriter) {
+  Block* body = layer.getBody();
+  Operation* yield = body->getTerminator();
+  rewriter.modifyOpInPlace(yield, [&] { yield->eraseOperands(removed); });
+  body->eraseArguments(removed);
+  for (Value operand : operands.drop_front(body->getNumArguments())) {
+    BlockArgument argument =
+        body->addArgument(operand.getType(), operand.getLoc());
+    rewriter.modifyOpInPlace(yield, [&] {
+      yield->insertOperands(yield->getNumOperands(), argument);
+    });
+  }
+
+  rewriter.setInsertionPoint(layer);
+  auto rebuilt =
+      LayerOp::create(rewriter, layer.getLoc(), TypeRange(operands), operands);
+  rewriter.inlineRegionBefore(layer.getRegion(), rebuilt.getRegion(),
+                              rebuilt.getRegion().end());
+  SmallVector<Value> replacements;
+  auto result = rebuilt.getQubitsOut().begin();
+  for (auto [i, operand] : llvm::enumerate(layer.getQubitsIn())) {
+    replacements.push_back(removed.test(i) ? operand : Value(*result++));
+  }
+  rewriter.replaceOp(layer, replacements);
+  return rebuilt;
+}
+
+/// Moves @p rotation into @p layer, to the start of its body.
+///
+/// The layer gains a wire for each qubit of @p rotation that it does not use,
+/// so that a member that anticommutes with the rotation can act on it.
+/// @p dependents move after the layer. @p rotation has no letter `I`.
+static void enterLayer(PPROp rotation, LayerOp layer,
+                       ArrayRef<Operation*> dependents,
+                       PatternRewriter& rewriter) {
+  // The operands of the new layer, and the wire of each rotation qubit.
+  const size_t numWires = layer.getNumQubits();
+  SmallVector<Value> operands(layer.getQubitsIn());
+  SmallVector<size_t> wireOf;
+  for (auto [in, out] :
+       llvm::zip_equal(rotation.getQubitsIn(), rotation.getQubitsOut())) {
+    OpOperand& use = *out.use_begin();
+    if (use.getOwner() == layer) {
+      wireOf.push_back(use.getOperandNumber());
+      operands[wireOf.back()] = in;
+    } else {
+      wireOf.push_back(operands.size());
+      operands.push_back(in);
+    }
+  }
+  LayerOp rebuilt =
+      rebuildLayer(layer, operands, BitVector(numWires), rewriter);
+  for (auto [wire, out] : llvm::zip_equal(wireOf, rotation.getQubitsOut())) {
+    if (wire >= numWires) {
+      rewriter.replaceAllUsesWith(out, rebuilt.getQubitsOut()[wire]);
+    }
+  }
+
+  Block* body = rebuilt.getBody();
+  SmallVector<Value> arguments = llvm::map_to_vector(
+      wireOf, [&](size_t wire) -> Value { return body->getArgument(wire); });
+  rewriter.setInsertionPointToStart(body);
+  auto moved = PPROp::create(rewriter, rotation.getLoc(), arguments,
+                             lettersOf(rotation.getPaulis()),
+                             rotation.getSign(), rotation.getAngleExponent());
+  for (auto [argument, out] :
+       llvm::zip_equal(arguments, moved.getQubitsOut())) {
+    rewriter.replaceAllUsesExcept(argument, out, moved);
+  }
+  Operation* last = rebuilt;
+  for (Operation* dependent : dependents) {
+    rewriter.moveOpAfter(dependent, last);
+    last = dependent;
+  }
+  rewriter.eraseOp(rotation);
+}
+
+/// Moves @p rotation, whose results all go to `pbc.yield`, directly after its
+/// layer.
+///
+/// The layer loses the wires on which only the rotation acts.
+static void exitLayer(PPROp rotation, PatternRewriter& rewriter) {
+  auto layer = cast<LayerOp>(rotation->getParentOp());
+  BitVector removed(layer.getNumQubits());
+  SmallVector<Value> qubits;
+  for (auto [in, out] :
+       llvm::zip_equal(rotation.getQubitsIn(), rotation.getQubitsOut())) {
+    const size_t wire = out.use_begin()->getOperandNumber();
+    qubits.push_back(layer.getQubitsOut()[wire]);
+    if (isa<BlockArgument>(in) && in.hasOneUse()) {
+      removed.set(wire);
+    }
+  }
+  rewriter.setInsertionPointAfter(layer);
+  auto moved = PPROp::create(rewriter, rotation.getLoc(), qubits,
+                             lettersOf(rotation.getPaulis()),
+                             rotation.getSign(), rotation.getAngleExponent());
+  for (auto [qubit, out] : llvm::zip_equal(qubits, moved.getQubitsOut())) {
+    rewriter.replaceAllUsesExcept(qubit, out, moved);
+  }
+  rewriter.replaceOp(rotation, rotation.getQubitsIn());
+  if (removed.any()) {
+    SmallVector<Value> operands;
+    for (auto [i, operand] : llvm::enumerate(layer.getQubitsIn())) {
+      if (!removed.test(i)) {
+        operands.push_back(operand);
+      }
+    }
+    rebuildLayer(layer, operands, removed, rewriter);
+  }
+}
+
 namespace {
 
-/// Moves a Clifford rotation one operation later or removes it.
+/// Moves a Clifford rotation one operation later, into or out of a layer, or
+/// removes it.
 struct AbsorbCliffordRotation final : OpRewritePattern<PPROp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(PPROp rotation,
                                 PatternRewriter& rewriter) const override {
-    if (!rotation.isClifford() || !isa<func::FuncOp>(rotation->getParentOp())) {
+    if (!rotation.isClifford() || !isInFunctionOrLayerBody(rotation)) {
       return rewriter.notifyMatchFailure(
-          rotation, "not a Clifford rotation in a function body");
+          rotation, "not a Clifford rotation in a function or layer body");
     }
     if (dropIdentityQubits(rotation, rewriter)) {
       return success();
@@ -451,6 +587,13 @@ struct AbsorbCliffordRotation final : OpRewritePattern<PPROp> {
     if (llvm::all_of(rotation.getQubitsOut(),
                      [&](Value qubit) { return endsQubit(qubit, block); })) {
       rewriter.replaceOp(rotation, rotation.getQubitsIn());
+      return success();
+    }
+    // Only a rotation in a layer body can have pbc.yield as user.
+    if (llvm::all_of(rotation.getQubitsOut(), [](Value qubit) {
+          return isa<YieldOp>(*qubit.user_begin());
+        })) {
+      exitLayer(rotation, rewriter);
       return success();
     }
     Operation* next = findNextOperation(rotation);
@@ -465,7 +608,9 @@ struct AbsorbCliffordRotation final : OpRewritePattern<PPROp> {
           rotation, "the operations between the rotation and the next "
                     "operation cannot be reordered");
     }
-    if (auto measurement = dyn_cast<PPMOp>(next)) {
+    if (auto layer = dyn_cast<LayerOp>(next)) {
+      enterLayer(rotation, layer, dependents, rewriter);
+    } else if (auto measurement = dyn_cast<PPMOp>(next)) {
       moveRotationPast(rotation, measurement, dependents, rewriter);
     } else {
       moveRotationPast(rotation, cast<PPROp>(next), dependents, rewriter);
@@ -483,23 +628,7 @@ LogicalResult absorbCliffordRotations(ArrayRef<PPROp> seeds) {
   // The functions that contain seeds, in seed order.
   SetVector<func::FuncOp> functions;
   for (PPROp seed : seeds) {
-    functions.insert(cast<func::FuncOp>(seed->getParentOp()));
-  }
-
-  // A layer would block every rotation that reaches it, after a partial
-  // rewrite. Report every layer before any change.
-  bool hasLayer = false;
-  for (func::FuncOp func : functions) {
-    func.walk([&](LayerOp layer) {
-      layer.emitOpError(
-          "blocks Clifford absorption, which does not move rotations past "
-          "layers; inline the layers first, for example with "
-          "pbc-inline-layers");
-      hasLayer = true;
-    });
-  }
-  if (hasLayer) {
-    return failure();
+    functions.insert(seed->getParentOfType<func::FuncOp>());
   }
 
   // The driver's worklist is a stack, so it starts with the last seed. It
@@ -513,6 +642,14 @@ LogicalResult absorbCliffordRotations(ArrayRef<PPROp> seeds) {
   config.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps)
       .enableFolding(false)
       .enableConstantCSE(false);
+  // The driver adds only new operations in its scope to the worklist. By
+  // default, the scope is the closest region that contains every seed, which
+  // can be a layer body that a rotation leaves. For seeds in several
+  // functions, that region contains the functions.
+  if (functions.size() == 1) {
+    func::FuncOp func = functions.front();
+    config.setScope(&func.getBody());
+  }
   SmallVector<Operation*> ops = llvm::map_to_vector(
       seeds, [](PPROp seed) { return seed.getOperation(); });
   if (failed(applyOpPatternsGreedily(ops, std::move(patterns), config))) {
@@ -533,7 +670,8 @@ LogicalResult absorbCliffordRotations(ArrayRef<PPROp> seeds) {
       if (Operation* blocker = findFirstBlockingUser(rotation)) {
         diagnostic.attachNote(blocker->getLoc())
             << "this user neither ends the qubit nor is a Pauli product "
-               "measurement or non-Clifford rotation in the same block";
+               "measurement, non-Clifford rotation, or layer in the same "
+               "block";
       }
     });
   }
@@ -541,9 +679,15 @@ LogicalResult absorbCliffordRotations(ArrayRef<PPROp> seeds) {
 }
 
 bool reachesQubitEnd(Value qubit) {
-  Block* block = qubit.getParentBlock();
   while (qubit.hasOneUse()) {
-    Operation* user = *qubit.user_begin();
+    OpOperand& use = *qubit.use_begin();
+    Operation* user = use.getOwner();
+    if (isa<YieldOp>(user)) {
+      // The qubit leaves the layer body at the result of the same index.
+      qubit = user->getParentOp()->getResult(use.getOperandNumber());
+      continue;
+    }
+    Block* block = qubit.getParentBlock();
     if (!canMovePast(user, block)) {
       return endsQubit(qubit, block);
     }
@@ -573,10 +717,11 @@ protected:
       if (!rotation.isClifford()) {
         return;
       }
-      if (!isa<func::FuncOp>(rotation->getParentOp())) {
+      if (!isInFunctionOrLayerBody(rotation)) {
         rotation.emitOpError(
             "cannot be absorbed: the pass supports Pauli and Clifford "
-            "rotations only directly in the body of a func.func");
+            "rotations only directly in the body of a func.func or of a "
+            "pbc.layer there");
         supported = false;
         return;
       }

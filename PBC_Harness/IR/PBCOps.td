@@ -212,11 +212,10 @@ def LayerOp
     same time. For a Clifford+T program, the members are π/8 rotations and the
     layer is a T layer. Each member consumes one magic state.
 
-    The body has one block and contains only `pbc.ppr` with an angle exponent
-    `k ≥ 3`, followed by `pbc.yield`. Clifford rotations, measurements, and
-    classical operations are not allowed. Every order of commuting members
-    gives the same operator, so transformations may reorder, merge, or split
-    the members. An empty body is the identity.
+    The body has one block and contains only `pbc.ppr`, followed by
+    `pbc.yield`. Measurements and classical operations are not allowed. Every
+    order of commuting members gives the same operator, so transformations may
+    reorder, merge, or split the members. An empty body is the identity.
 
     Operands and results are qubits. Block argument `i` and result `i`
     continue operand `i`, and operand `i` of `pbc.yield` must continue block
@@ -224,8 +223,11 @@ def LayerOp
     above.
 
     The verifier checks only this structure, in time linear in the size of the
-    body. It does not check that the members commute; `pbc::verifyLayers` in
-    `Analysis/Layering.h` does that.
+    body. A valid layering, which `pbc::verifyLayers` in `Analysis/Layering.h`
+    checks, also requires that every member has an angle exponent `k ≥ 3` and
+    that the members commute in pairs. Clifford members (`k ≤ 2`) exist only
+    while Clifford absorption (`pbc-absorb-clifford-rotations`) moves them
+    through the body.
 
     The unitary matrix has `4^n` entries for `n` operands. Use it only for
     layers on few qubits.

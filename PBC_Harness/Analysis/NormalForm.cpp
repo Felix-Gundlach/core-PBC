@@ -94,11 +94,7 @@ private:
            llvm::none_of(op->getResultTypes(), qco::isLinearQubitType);
   }
 
-  LogicalResult checkRotation(PPROp rotation) {
-    if (seenMeasurement_) {
-      return rotation.emitOpError(
-          "must precede every Pauli product measurement in PBC normal form");
-    }
+  static LogicalResult checkNonClifford(PPROp rotation) {
     if (rotation.isClifford()) {
       return rotation.emitOpError("requires an angle exponent of at least 3 "
                                   "in PBC normal form, but found ")
@@ -106,15 +102,32 @@ private:
              << "; Pauli and Clifford rotations must be absorbed into the "
                 "measurements";
     }
+    return success();
+  }
+
+  LogicalResult checkRotation(PPROp rotation) {
+    if (seenMeasurement_) {
+      return rotation.emitOpError(
+          "must precede every Pauli product measurement in PBC normal form");
+    }
+    if (failed(checkNonClifford(rotation))) {
+      return failure();
+    }
     return wires_.visit(rotation);
   }
 
-  /// The layer verifier allows only non-Clifford rotations as members, so
-  /// a layer is checked like one rotation on its qubits.
+  /// A layer with only non-Clifford members is checked like one rotation on
+  /// its qubits. The layer verifier allows Clifford members, so they are
+  /// checked here.
   LogicalResult checkLayer(LayerOp layer) {
     if (seenMeasurement_) {
       return layer.emitOpError(
           "must precede every Pauli product measurement in PBC normal form");
+    }
+    for (PPROp member : layer.getMembers()) {
+      if (failed(checkNonClifford(member))) {
+        return failure();
+      }
     }
     return wires_.visit(layer);
   }

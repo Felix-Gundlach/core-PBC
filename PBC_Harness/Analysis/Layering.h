@@ -134,14 +134,17 @@ struct LayerSummary {
 ///          `computeRotationLayering`.
 [[nodiscard]] FailureOr<LayerSummary> summarizeLayers(func::FuncOp func);
 
-/// Checks that the members of every `pbc.layer` under @p root commute in
-/// pairs.
+/// Checks that every `pbc.layer` under @p root is a valid layer: its members
+/// are non-Clifford rotations (`k ≥ 3`) that commute in pairs.
 ///
-/// The `pbc.layer` verifier checks only the structure of the body, because
-/// this check costs `O(m² · w/64)` for `m` members on `w` qubits.
+/// The `pbc.layer` verifier checks only the structure of the body. It allows
+/// Clifford members, because Clifford absorption moves Clifford rotations
+/// through the body in several rewrites. It does not check commutation,
+/// because this check costs `O(m² · w/64)` for `m` members on `w` qubits.
 ///
-/// \returns Failure with an error on the later member of the first
-///          anticommuting pair and a note at the earlier member.
+/// \returns Failure with an error on the first Clifford member of a layer, or
+///          on the later member of the first anticommuting pair, with a note
+///          at the earlier member.
 [[nodiscard]] LogicalResult verifyLayers(Operation* root);
 
 } // namespace mlir::pbc

@@ -28,9 +28,9 @@ namespace mlir::pbc {
 ///    operations without quantum operands, quantum results, or regions. Calls,
 ///    QCO gates, `qco.measure`, `qco.reset`, and other region operations such
 ///    as `qco.ctrl`, `qco.if`, and `scf.for` are not allowed.
-/// 2. Every `pbc.ppr` has an angle exponent `k ≥ 3`. Pauli and Clifford
-///    rotations (`k ≤ 2`) must be absorbed into the measurements. The
-///    `pbc.layer` verifier allows only such rotations as members.
+/// 2. Every `pbc.ppr`, also every member of a `pbc.layer`, has an angle
+///    exponent `k ≥ 3`. Pauli and Clifford rotations (`k ≤ 2`) must be
+///    absorbed into the measurements.
 /// 3. No `pbc.ppr` or `pbc.layer` follows a `pbc.ppm` in block order.
 /// 4. The measured products commute in pairs. Two products commute exactly
 ///    when the number of shared wires on which their letters differ and

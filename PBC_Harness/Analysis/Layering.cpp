@@ -247,6 +247,12 @@ LogicalResult mlir::pbc::verifyLayers(Operation* root) {
     SmallVector<PPROp> members = llvm::to_vector(layer.getMembers());
     SmallVector<PauliString> products;
     for (PPROp member : members) {
+      if (member.isClifford()) {
+        member.emitOpError(
+            "is a Pauli or Clifford rotation in a pbc.layer; the members of a "
+            "layer must have an angle exponent of at least 3");
+        return WalkResult::interrupt();
+      }
       PauliString product;
       for (auto [qubit, pauli] : llvm::zip_equal(
                member.getQubitsIn(),

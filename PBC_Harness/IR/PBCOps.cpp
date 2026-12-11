@@ -332,10 +332,8 @@ LogicalResult LayerOp::verifyRegions() {
   }
   for (Operation& op : body->without_terminator()) {
     auto rotation = dyn_cast<PPROp>(op);
-    if (!rotation || rotation.isClifford()) {
-      auto diagnostic = emitOpError(
-          "may contain only non-Clifford rotations, which are pbc.ppr with "
-          "an angle exponent of at least 3");
+    if (!rotation) {
+      auto diagnostic = emitOpError("may contain only pbc.ppr rotations");
       diagnostic.attachNote(op.getLoc()) << "this operation is not one";
       return diagnostic;
     }

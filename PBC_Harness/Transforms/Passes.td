@@ -43,13 +43,35 @@ def AbsorbCliffordRotations
 
     The pass handles the Clifford rotations from the last to the first. The
     next operation of a rotation is the first operation in block order that
-    uses one of its qubit results, is in the same block, and is a `pbc.ppm` or
-    a `pbc.ppr` with `k ≥ 3`. The changed operation acts on its old qubits in
-    operand order, also where its new letter is `I`. For `i·s·P·Q`, it also
-    acts on the other qubits of the rotation, after its old qubits. The
-    rotation then follows it. Operations between the rotation and the next
-    operation that depend on the rotation move after the rotation, in their
-    order. A Clifford rotation never moves past another one.
+    uses one of its qubit results, is in the same block, and is a `pbc.ppm`, a
+    `pbc.ppr` with `k ≥ 3`, or a `pbc.layer`. The changed operation acts on
+    its old qubits in operand order, also where its new letter is `I`. For
+    `i·s·P·Q`, it also acts on the other qubits of the rotation, after its old
+    qubits. The rotation then follows it. Operations between the rotation and
+    the next operation that depend on the rotation move after the rotation,
+    in their order. A Clifford rotation never moves past another one.
+
+    A rotation moves through a `pbc.layer` in steps. It enters the layer: the
+    layer gains a wire for each qubit of the rotation that it does not use,
+    the rotation moves to the start of the body, and the operations that
+    depend on the rotation move after the layer. In the body, the rotation
+    moves past the members as past other non-Clifford rotations. When all its
+    qubits reach `pbc.yield`, it leaves the layer and continues directly after
+    it, and the layer loses the wires on which only the rotation acted. A
+    Pauli or Clifford rotation in a layer body, such as the Clifford rotation
+    of a merge, starts where it is.
+
+    All members of a layer are conjugated by the same rotation, so they still
+    commute in pairs, and the layer keeps its members and their angles. A
+    member that anticommutes with the rotation also acts on the other qubits
+    of the rotation, so the layer can act on more qubits. A rotation that
+    starts in a body conjugates only the members after it, so the layer stays
+    valid only if the rotation commutes with each of them. The result passes
+    `pbc::verifyLayers` under these conditions, but it need not be the
+    fixed-point layering of `pbc-group-layers`: the rotations before a
+    Clifford rotation do not change, so a later member can start to commute
+    with a whole earlier layer. Run `pbc-group-layers` again if the fixed
+    point matters.
 
     Before a rotation moves, it drops its qubits with the letter `I`. A Pauli
     or Clifford rotation whose letters are all `I` is a global phase, and the
@@ -64,14 +86,14 @@ def AbsorbCliffordRotations
 
     The pass requires verified IR, runs `qco::verifyLinearity` first, and
     fails if the check fails. It fails with a diagnostic and does not change
-    the IR if a Pauli or Clifford rotation is not directly in the body of a
-    `func.func`, for example in a `qco.if` branch or a `qco.ctrl` body, or if
-    a function with such a rotation contains a `pbc.layer`. The pass does not
-    move rotations past layers; `pbc-inline-layers` removes them.
+    the IR if a Pauli or Clifford rotation is neither directly in the body of
+    a `func.func` nor in a `pbc.layer` there, for example in a `qco.if` branch
+    or a `qco.ctrl` body.
 
     A rotation stays when an operation that the pass cannot move it past
-    blocks it, for example a QCO gate, a call, a region operation, a function
-    result, or a register slot that the program extracts again. A rotation
+    blocks it, for example a QCO gate, a call, a region operation other than
+    `pbc.layer`, a function result, or a register slot that the program
+    extracts again. A rotation
     also stays when moving it would reorder operations with memory effects,
     such as `qco.sink` and `cbit.store`. The pass then reports an error on
     each Pauli or Clifford rotation that remains, with a note at the first
@@ -231,9 +253,9 @@ def InlineLayers : Pass<"pbc-inline-layers", "mlir::ModuleOp"> {
   let summary = "Replace each pbc.layer with its member rotations";
   let description = [{
     Replaces every `pbc.layer` with its members, in body order, at the
-    position of the layer. The result applies the same unitary. Passes that
-    work across layers, such as `pbc-absorb-clifford-rotations`, need this
-    flat form, and `pbc-group-layers` groups the rotations again.
+    position of the layer. The result applies the same unitary. Consumers
+    that do not support layers, such as `pbc-to-qco`, need this flat form,
+    and `pbc-group-layers` groups the rotations again.
   }];
 
   let dependentDialects = ["mlir::pbc::PBCDialect"];

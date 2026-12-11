@@ -15,13 +15,16 @@
 #include "mqt/Dialect/QTensor/IR/QTensorDialect.h"
 #include "mqt/Dialect/QTensor/IR/QTensorOps.h"
 
+#include "Analysis/Layering.h"
 #include "Analysis/NormalForm.h"
 #include "Conversion/QCOToPBC.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
 #include "OutcomeSimulator.h"
 #include "Support/IRVerification.h"
+#include "Transforms/CliffordAbsorption.h"
 #include "Transforms/Passes.h"
+#include "Transforms/RotationMotion.h"
 
 #include "gtest/gtest.h"
 
@@ -36,6 +39,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -45,6 +49,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <array>
@@ -78,6 +83,7 @@ struct OperationCounts {
   size_t cliffordRotations = 0;
   size_t nonCliffordRotations = 0;
   size_t measurements = 0;
+  size_t layers = 0;
 };
 
 } // namespace
@@ -90,6 +96,8 @@ static OperationCounts countOperations(ModuleOp moduleOp) {
                                : counts.nonCliffordRotations);
     } else if (isa<PPMOp>(op)) {
       ++counts.measurements;
+    } else if (isa<pbc::LayerOp>(op)) {
+      ++counts.layers;
     }
   });
   return counts;
@@ -127,8 +135,8 @@ protected:
   /// Absorbs the Clifford rotations of @p moduleOp and checks the result.
   ///
   /// The result must verify, contain no Pauli or Clifford rotation, keep
-  /// every other rotation and every measurement, and have the outcome
-  /// distribution of the input.
+  /// every other rotation, every measurement, and every layer, pass
+  /// `pbc::verifyLayers`, and have the outcome distribution of the input.
   ///
   /// \returns The distribution of the result.
   static std::optional<Distribution> expectAbsorbed(ModuleOp moduleOp) {
@@ -141,6 +149,8 @@ protected:
     EXPECT_EQ(after.cliffordRotations, 0U);
     EXPECT_EQ(after.nonCliffordRotations, before.nonCliffordRotations);
     EXPECT_EQ(after.measurements, before.measurements);
+    EXPECT_EQ(after.layers, before.layers);
+    EXPECT_TRUE(succeeded(pbc::verifyLayers(moduleOp)));
     auto actual = simulateOutcomes(moduleOp);
     EXPECT_TRUE(expected && actual);
     if (expected && actual) {
@@ -328,10 +338,123 @@ INSTANTIATE_TEST_SUITE_P(
             %r6 = qtensor.insert %q1d into %r5[%c1] : tensor<2x!qco.qubit>
             qtensor.dealloc %r6 : tensor<2x!qco.qubit>
             return %m0, %m1 : i1, i1
+          })mlir"},
+        // Z enters the layer, turns the member X into a Y rotation, and
+        // leaves it.
+        AbsorptionCase{"Layer", R"mlir(
+          func.func @main() -> i1 {
+            %q = qco.alloc : !qco.qubit
+            %q1 = pbc.ppr Z pi_4 %q : !qco.qubit
+            %q2 = pbc.layer (%a = %q1) {
+              %a1 = pbc.ppr X pi_8 %a : !qco.qubit
+              pbc.yield %a1 : !qco.qubit
+            } : {!qco.qubit} -> {!qco.qubit}
+            %q3, %m = pbc.ppm Z %q2 : !qco.qubit
+            qco.sink %q3 : !qco.qubit
+            return %m : i1
+          })mlir"},
+        // XZ anticommutes with the member Z on a, which then also acts on b,
+        // so the layer keeps the wire b that it gains when XZ enters. The
+        // member on c does not share a qubit with XZ.
+        AbsorptionCase{"LayerGainsWire", R"mlir(
+          func.func @main() -> (i1, i1) {
+            %a = qco.alloc : !qco.qubit
+            %b = qco.alloc : !qco.qubit
+            %c = qco.alloc : !qco.qubit
+            %a0 = pbc.ppr Y pi_8 %a : !qco.qubit
+            %b0 = pbc.ppr X pi_8 %b : !qco.qubit
+            %a1, %b1 = pbc.ppr XZ pi_4 %a0, %b0 : !qco.qubit, !qco.qubit
+            %a2, %c1 = pbc.layer (%x = %a1, %z = %c) {
+              %x1 = pbc.ppr Z pi_8 %x : !qco.qubit
+              %z1 = pbc.ppr X -pi_8 %z : !qco.qubit
+              pbc.yield %x1, %z1 : !qco.qubit, !qco.qubit
+            } : {!qco.qubit, !qco.qubit} -> {!qco.qubit, !qco.qubit}
+            %a3, %b3, %m0 = pbc.ppm XY %a2, %b1 : !qco.qubit, !qco.qubit
+            %c2, %m1 = pbc.ppm Z %c1 : !qco.qubit
+            qco.sink %a3 : !qco.qubit
+            qco.sink %b3 : !qco.qubit
+            qco.sink %c2 : !qco.qubit
+            return %m0, %m1 : i1, i1
+          })mlir"},
+        // The sink of b depends on XX and moves after each layer that XX
+        // enters. XX commutes with the member of the first layer, which
+        // loses the wire b again, and anticommutes with the member of the
+        // second, which keeps it.
+        AbsorptionCase{"DependentMovesAfterLayers", R"mlir(
+          func.func @main() -> i1 {
+            %a = qco.alloc : !qco.qubit
+            %b = qco.alloc : !qco.qubit
+            %a0 = pbc.ppr Y pi_8 %a : !qco.qubit
+            %a1, %b1 = pbc.ppr XX pi_4 %a0, %b : !qco.qubit, !qco.qubit
+            qco.sink %b1 : !qco.qubit
+            %a2 = pbc.layer (%x = %a1) {
+              %x1 = pbc.ppr X pi_8 %x : !qco.qubit
+              pbc.yield %x1 : !qco.qubit
+            } : {!qco.qubit} -> {!qco.qubit}
+            %a3 = pbc.layer (%x = %a2) {
+              %x1 = pbc.ppr Z pi_8 %x : !qco.qubit
+              pbc.yield %x1 : !qco.qubit
+            } : {!qco.qubit} -> {!qco.qubit}
+            %a4, %m = pbc.ppm X %a3 : !qco.qubit
+            qco.sink %a4 : !qco.qubit
+            return %m : i1
           })mlir"}),
     [](const testing::TestParamInfo<AbsorptionCase>& info) {
       return std::string(info.param.name);
     });
+
+// A Clifford member that commutes with the later members of its layer, such
+// as the Clifford rotation of a merge, leaves the layer and is absorbed. The
+// flat program with the same rotations is the reference.
+TEST_F(CliffordAbsorptionTest, CliffordMemberMatchesFlatProgram) {
+  auto layered = parseValid(R"mlir(
+    func.func @main() -> (i1, i1) {
+      %a = qco.alloc : !qco.qubit
+      %b = qco.alloc : !qco.qubit
+      %a0 = pbc.ppr Y pi_8 %a : !qco.qubit
+      %a1, %b1 = pbc.layer (%x = %a0, %y = %b) {
+        %x1 = pbc.ppr Z pi_8 %x : !qco.qubit
+        %x2 = pbc.ppr Z pi_4 %x1 : !qco.qubit
+        %y1 = pbc.ppr X pi_8 %y : !qco.qubit
+        %x3, %y2 = pbc.ppr ZX -pi_8 %x2, %y1 : !qco.qubit, !qco.qubit
+        pbc.yield %x3, %y2 : !qco.qubit, !qco.qubit
+      } : {!qco.qubit, !qco.qubit} -> {!qco.qubit, !qco.qubit}
+      %a2, %m0 = pbc.ppm X %a1 : !qco.qubit
+      %b2, %m1 = pbc.ppm Y %b1 : !qco.qubit
+      qco.sink %a2 : !qco.qubit
+      qco.sink %b2 : !qco.qubit
+      return %m0, %m1 : i1, i1
+    })mlir");
+  auto flat = parseValid(R"mlir(
+    func.func @main() -> (i1, i1) {
+      %a = qco.alloc : !qco.qubit
+      %b = qco.alloc : !qco.qubit
+      %a0 = pbc.ppr Y pi_8 %a : !qco.qubit
+      %a1 = pbc.ppr Z pi_8 %a0 : !qco.qubit
+      %a2 = pbc.ppr Z pi_4 %a1 : !qco.qubit
+      %b1 = pbc.ppr X pi_8 %b : !qco.qubit
+      %a3, %b2 = pbc.ppr ZX -pi_8 %a2, %b1 : !qco.qubit, !qco.qubit
+      %a4, %m0 = pbc.ppm X %a3 : !qco.qubit
+      %b3, %m1 = pbc.ppm Y %b2 : !qco.qubit
+      qco.sink %a4 : !qco.qubit
+      qco.sink %b3 : !qco.qubit
+      return %m0, %m1 : i1, i1
+    })mlir");
+  ASSERT_TRUE(layered && flat);
+  // The qubit of the Clifford member reaches its end through pbc.yield.
+  PPROp member;
+  layered->walk([&](PPROp rotation) {
+    if (rotation.isClifford()) {
+      member = rotation;
+    }
+  });
+  ASSERT_TRUE(member);
+  EXPECT_TRUE(pbc::reachesQubitEnd(member.getQubitsOut()[0]));
+  auto expected = simulateOutcomes(*flat);
+  auto actual = expectAbsorbed(*layered);
+  ASSERT_TRUE(expected && actual);
+  expectSameDistribution(*expected, *actual);
+}
 
 //===----------------------------------------------------------------------===//
 // Random programs
@@ -410,18 +533,57 @@ static OwningOpRef<ModuleOp> buildRandomProgram(MLIRContext* context,
   return moduleOp;
 }
 
+/// Wraps each run of contiguous, pairwise commuting non-Clifford rotations
+/// of @p func in a `pbc.layer`.
+static void groupCommutingRuns(func::FuncOp func) {
+  auto layering = pbc::computeRotationLayering(func);
+  ASSERT_TRUE(succeeded(layering));
+  SmallVector<PPROp>& rotations = layering->rotations;
+  SmallVector<SmallVector<size_t>> runs;
+  for (size_t i = 0; i < rotations.size(); ++i) {
+    if (rotations[i].isClifford()) {
+      continue;
+    }
+    const bool extends =
+        !runs.empty() &&
+        rotations[runs.back().back()]->getNextNode() ==
+            rotations[i].getOperation() &&
+        llvm::none_of(runs.back(), [&](size_t j) {
+          return layering->products[i].anticommutes(layering->products[j]);
+        });
+    if (!extends) {
+      runs.emplace_back();
+    }
+    runs.back().push_back(i);
+  }
+  IRRewriter rewriter(func.getContext());
+  for (const auto& run : runs) {
+    SmallVector<PPROp> members =
+        llvm::map_to_vector(run, [&](size_t i) { return rotations[i]; });
+    EXPECT_TRUE(succeeded(pbc::groupLayer(members, rewriter)));
+  }
+}
+
 namespace {
 
 // Random products, operand orders, signs, and exponents check the sign and
-// phase bookkeeping of every rule.
+// phase bookkeeping of every rule. Each program runs flat and with its runs of
+// commuting non-Clifford rotations in layers.
 TEST_F(CliffordAbsorptionTest, RandomProgramsKeepOutcomeDistribution) {
   for (uint32_t seed = 0; seed < 40; ++seed) {
-    SCOPED_TRACE(testing::Message() << "seed " << seed);
-    std::mt19937 rng(seed);
-    auto moduleOp = buildRandomProgram(&context, rng);
-    ASSERT_TRUE(succeeded(verify(*moduleOp)));
-    ASSERT_TRUE(succeeded(qco::verifyLinearity(*moduleOp)));
-    expectAbsorbed(*moduleOp);
+    for (const bool layered : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "seed " << seed << (layered ? ", layered" : ""));
+      std::mt19937 rng(seed);
+      auto moduleOp = buildRandomProgram(&context, rng);
+      if (layered) {
+        groupCommutingRuns(moduleOp->lookupSymbol<func::FuncOp>("main"));
+      }
+      ASSERT_TRUE(succeeded(verify(*moduleOp)));
+      ASSERT_TRUE(succeeded(qco::verifyLinearity(*moduleOp)));
+      ASSERT_TRUE(succeeded(pbc::verifyLayers(*moduleOp)));
+      expectAbsorbed(*moduleOp);
+    }
   }
 }
 
@@ -521,20 +683,6 @@ INSTANTIATE_TEST_SUITE_P(
             return %m : i1
           })mlir",
                       false},
-        // The pass does not move rotations past layers.
-        RejectionCase{"Layer", R"mlir(
-          func.func @main() -> i1 {
-            %q = qco.alloc : !qco.qubit
-            %q1 = pbc.ppr Z pi_4 %q : !qco.qubit
-            %q2 = pbc.layer (%a = %q1) {
-              %a1 = pbc.ppr X pi_8 %a : !qco.qubit
-              pbc.yield %a1 : !qco.qubit
-            } : {!qco.qubit} -> {!qco.qubit} loc("offending")
-            %q3, %m = pbc.ppm Z %q2 : !qco.qubit
-            qco.sink %q3 : !qco.qubit
-            return %m : i1
-          })mlir",
-                      true},
         // qco-to-pbc converts a classically controlled X to this branch. The
         // rotation on %c could be absorbed, but the pass fails first.
         RejectionCase{"ClassicallyControlledGate", R"mlir(
