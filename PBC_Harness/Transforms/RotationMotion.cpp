@@ -13,6 +13,7 @@
 #include "mqt/Dialect/MQT/Utils/Modifiers.h"
 
 #include "Analysis/Layering.h"
+#include "Analysis/NormalForm.h"
 #include "IR/PBCOps.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -22,12 +23,15 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/TypeRange.h"
 #include "mlir/IR/Value.h"
+#include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Visitors.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -80,39 +84,52 @@ static bool usesValueOf(Operation* op, Block& block,
 }
 
 /// Computes the placement of `checkReorderable` and checks its condition.
-static FailureOr<Placement> computePlacement(func::FuncOp func) {
+///
+/// With @p layersAsRotations, a `pbc.layer` counts as one rotation on its
+/// qubits, and `Placement::rotations` lists only the rotations directly in the
+/// body. The check then rejects every function whose inlined form it rejects.
+/// Otherwise a layer fails the check.
+static FailureOr<Placement> computePlacement(func::FuncOp func,
+                                             bool layersAsRotations = false) {
   if (!func.getBody().hasOneBlock()) {
     return func.emitOpError("must have one block to reorder its rotations");
   }
   Block& body = func.getBody().front();
   Placement placement;
+  // The first and the last rotation or layer.
+  Operation* first = nullptr;
+  Operation* last = nullptr;
   for (Operation& op : body) {
     if (auto layer = dyn_cast<LayerOp>(op)) {
-      return layer.emitOpError(
-          "prevents reordering the rotations of its function; inline the "
-          "layers first");
-    }
-    if (auto rotation = dyn_cast<PPROp>(op)) {
+      if (!layersAsRotations) {
+        return layer.emitOpError(
+            "prevents reordering the rotations of its function; inline the "
+            "layers first");
+      }
+    } else if (auto rotation = dyn_cast<PPROp>(op)) {
       placement.rotations.push_back(rotation);
+    } else {
+      continue;
     }
+    first = first == nullptr ? &op : first;
+    last = &op;
   }
-  if (placement.rotations.empty()) {
+  if (first == nullptr) {
     return placement;
   }
 
   SmallPtrSet<Operation*, 16> after;
   bool effectsGoAfter = false;
   auto goesAfter = [&](Operation* op) {
-    return isa<PPROp>(op) || after.contains(op);
+    return isa<PPROp, LayerOp>(op) || after.contains(op);
   };
-  Operation* last = placement.rotations.back();
-  for (Operation* op = placement.rotations.front(); op != last->getNextNode();
+  for (Operation* op = first; op != last->getNextNode();
        op = op->getNextNode()) {
-    if (auto rotation = dyn_cast<PPROp>(op)) {
-      for (Value operand : rotation.getQubitsIn()) {
+    if (isa<PPROp, LayerOp>(op)) {
+      for (Value operand : op->getOperands()) {
         Operation* producer = operand.getDefiningOp();
         if (producer != nullptr && after.contains(producer)) {
-          auto diagnostic = rotation.emitOpError(
+          auto diagnostic = op->emitOpError(
               "cannot be reordered with the other rotations of its function: "
               "it uses a result of an operation that must stay after them");
           diagnostic.attachNote(producer->getLoc())
@@ -430,4 +447,172 @@ FailureOr<SmallVector<LayerOp>> mlir::pbc::splitLayer(LayerOp layer,
     layers.push_back(createLayer(part, rewriter));
   }
   return layers;
+}
+
+LayerOp mlir::pbc::rebuildLayer(LayerOp layer, ValueRange operands,
+                                const BitVector& removed,
+                                RewriterBase& rewriter) {
+  Block* body = layer.getBody();
+  Operation* yield = body->getTerminator();
+  rewriter.modifyOpInPlace(yield, [&] { yield->eraseOperands(removed); });
+  body->eraseArguments(removed);
+  for (Value operand : operands.drop_front(body->getNumArguments())) {
+    BlockArgument argument =
+        body->addArgument(operand.getType(), operand.getLoc());
+    rewriter.modifyOpInPlace(yield, [&] {
+      yield->insertOperands(yield->getNumOperands(), argument);
+    });
+  }
+
+  rewriter.setInsertionPoint(layer);
+  auto rebuilt =
+      LayerOp::create(rewriter, layer.getLoc(), TypeRange(operands), operands);
+  rewriter.inlineRegionBefore(layer.getRegion(), rebuilt.getRegion(),
+                              rebuilt.getRegion().end());
+  SmallVector<Value> replacements;
+  auto result = rebuilt.getQubitsOut().begin();
+  for (auto [i, operand] : llvm::enumerate(layer.getQubitsIn())) {
+    replacements.push_back(removed.test(i) ? operand : Value(*result++));
+  }
+  rewriter.replaceOp(layer, replacements);
+  return rebuilt;
+}
+
+void mlir::pbc::pruneLayers(func::FuncOp func, RewriterBase& rewriter) {
+  if (func.isDeclaration()) {
+    return;
+  }
+  for (LayerOp layer :
+       llvm::to_vector(func.getBody().front().getOps<LayerOp>())) {
+    if (layer.getNumMembers() == 0) {
+      inlineLayer(layer, rewriter);
+      continue;
+    }
+    // A wire on which no member acts passes its block argument directly to
+    // pbc.yield.
+    Block* body = layer.getBody();
+    BitVector idle(layer.getNumQubits());
+    SmallVector<Value> operands;
+    for (auto [i, argument] : llvm::enumerate(body->getArguments())) {
+      if (isa<YieldOp>(*argument.user_begin())) {
+        idle.set(i);
+      } else {
+        operands.push_back(layer.getQubitsIn()[i]);
+      }
+    }
+    if (idle.any()) {
+      rebuildLayer(layer, operands, idle, rewriter);
+    }
+  }
+}
+
+//===----------------------------------------------------------------------===//
+// Regrouping
+//===----------------------------------------------------------------------===//
+
+/// Returns true if the `pbc.layer` operations of @p func hold @p layering, the
+/// fixed point of its rotations.
+///
+/// This is the case if every rotation is a member of a layer, no operation
+/// lies between two layers, no layer is empty, and the layer of each rotation
+/// in block order is its fixed-point layer.
+static bool holdsFixedPoint(func::FuncOp func,
+                            const RotationLayering& layering) {
+  if (func.isDeclaration()) {
+    return true;
+  }
+  size_t numLayers = 0;
+  size_t rotation = 0;
+  Operation* previous = nullptr;
+  for (Operation& op : func.getBody().front()) {
+    if (isa<PPROp>(op)) {
+      return false;
+    }
+    auto layer = dyn_cast<LayerOp>(op);
+    if (!layer) {
+      continue;
+    }
+    if ((previous != nullptr && previous->getNextNode() != &op) ||
+        layer.getNumMembers() == 0) {
+      return false;
+    }
+    // The layering lists the members in body order at the position of their
+    // layer.
+    for (size_t i = 0; i < layer.getNumMembers(); ++i) {
+      if (layering.layerOf[rotation++] != numLayers) {
+        return false;
+      }
+    }
+    previous = &op;
+    ++numLayers;
+  }
+  return numLayers == layering.layers.size();
+}
+
+FailureOr<bool> mlir::pbc::regroupLayers(func::FuncOp func,
+                                         RewriterBase& rewriter) {
+  auto layering = computeRotationLayering(func);
+  if (failed(layering)) {
+    return failure();
+  }
+  if (holdsFixedPoint(func, *layering)) {
+    return false;
+  }
+  // Check everything that can fail before any change.
+  for (PPROp rotation : layering->rotations) {
+    if (rotation.isClifford()) {
+      return rotation.emitOpError(
+          "cannot be a member of a pbc.layer, which contains only rotations "
+          "with an angle exponent of at least 3");
+    }
+  }
+  if (failed(computePlacement(func, /*layersAsRotations=*/true))) {
+    return failure();
+  }
+
+  // Inlining moves the members, so the handles of the layering stay valid,
+  // and the program order of the rotations stays the same.
+  inlineLayers(func, rewriter);
+  SmallVector<SmallVector<PPROp>> layers;
+  SmallVector<PPROp> order;
+  for (const auto& layer : layering->layers) {
+    layers.push_back(llvm::map_to_vector(
+        layer, [&](unsigned i) { return layering->rotations[i]; }));
+    llvm::append_range(order, layers.back());
+  }
+  // The placement check above rejects every function whose inlined form the
+  // reordering rejects, and the layer order keeps every anticommuting pair in
+  // order.
+  if (failed(reorderRotations(func, order, rewriter))) {
+    return failure();
+  }
+  // Each layer is now contiguous and has only non-Clifford rotations.
+  for (const auto& members : layers) {
+    if (failed(groupLayer(members, rewriter))) {
+      return failure();
+    }
+  }
+  return true;
+}
+
+/// Returns true if a `pbc.layer` is directly in the body of @p func.
+static bool hasLayerInBody(func::FuncOp func) {
+  return !func.getBody().front().getOps<LayerOp>().empty();
+}
+
+FailureOr<bool> mlir::pbc::ensureLayeredNormalForm(func::FuncOp func,
+                                                   RewriterBase& rewriter) {
+  if (func.isDeclaration()) {
+    return false;
+  }
+  if (hasLayerInBody(func)) {
+    if (failed(verifyLayeredNormalForm(func))) {
+      return failure();
+    }
+    return false;
+  }
+  if (failed(verifyNormalForm(func)) || failed(checkReorderable(func))) {
+    return failure();
+  }
+  return regroupLayers(func, rewriter);
 }

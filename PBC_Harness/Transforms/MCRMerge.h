@@ -23,9 +23,14 @@
 /// rotations. The functions that match and apply one step are public, so that
 /// a caller can choose the steps in another way than `mergeWithMCR`.
 ///
-/// Layers are the fixed-point layers of `pbc::computeRotationLayering`, which
-/// equal the T layers of Mori, Hakoshima, and Fujii (arXiv:2509.20052,
-/// Definition 1). `MultiProductCommutation.h` describes the notation.
+/// The windows of the rewrites come from adjacent layers. The step works on
+/// the layers of the IR: a function in layered normal form
+/// (`pbc::verifyLayeredNormalForm`) and its explicit layering
+/// (`pbc::computeRotationLayering` with `LayeringKind::Explicit`). The step
+/// changes only the layers that it touches, and keeps layered normal form. At
+/// the fixed point of `pbc::computeRotationLayering`, the layers equal the T
+/// layers of Mori, Hakoshima, and Fujii (arXiv:2509.20052, Definition 1).
+/// `MultiProductCommutation.h` describes the notation.
 
 #pragma once
 
@@ -93,7 +98,8 @@ struct MCRMergeCounts {
   size_t numRotationsAfter = 0;
   /// The number of fixed-point layers of the input.
   size_t numLayersBefore = 0;
-  /// The number of fixed-point layers of the output.
+  /// The number of `pbc.layer` operations of the output, which equals the
+  /// number of its fixed-point layers.
   size_t numLayersAfter = 0;
   /// The number of steps with StandardMCR.
   size_t numStandardSteps = 0;
@@ -103,9 +109,12 @@ struct MCRMergeCounts {
   size_t numSplits = 0;
   /// The number of merges that the steps enabled.
   size_t numStepMerges = 0;
-  /// The number of merged groups of the plain merging of `pbc-reduce-layers`
-  /// before the first step and after each step.
+  /// The number of merged groups of the plain merging within layers
+  /// (`mergeWithinLayers`) before the first step and after each step.
   size_t numPlainMerges = 0;
+  /// The number of regroupings to the fixed-point layering that changed the
+  /// IR, including the grouping of flat input.
+  size_t numRegroups = 0;
 };
 
 /// Checks whether the rotations @p window form an MCR merge step.
@@ -133,7 +142,15 @@ struct MCRMergeCounts {
 /// The cost is `O(n·W/64)` for `n` rotations on `W` wires. The IR does not
 /// change.
 ///
-/// \param layering The layering of a function in PBC normal form.
+/// Every valid layering supports this order, because the rotations of one
+/// layer commute and the layers execute in order. With the explicit layering
+/// of a function in layered normal form, the order is the order of the IR
+/// after `applyMCRMergeStep` makes the window contiguous.
+///
+/// \param layering A valid layering of a function in PBC normal form: the
+///                 fixed point, or the explicit layering of a function in
+///                 layered normal form. `applyMCRMergeStep` requires the
+///                 explicit layering.
 /// \param rewrite The rewrite.
 /// \param window Indices into `layering.rotations`, in the parameter order of
 ///               `applyStandardMCR` or `applyEndpointMCR`.
@@ -158,7 +175,7 @@ matchMCRMergeStep(const RotationLayering& layering, MCRRewrite rewrite,
 /// is the size of layer ℓ and `W` the number of wires, plus `O(n·W/64)` for
 /// each window that satisfies the relation.
 ///
-/// \param layering The layering of a function in PBC normal form.
+/// \param layering A valid layering, as for `matchMCRMergeStep`.
 /// \param options The rewrites to try. The search skips the windows of the
 ///                other rewrite.
 /// \returns The step, or `std::nullopt` if no window enables a merge.
@@ -166,20 +183,40 @@ matchMCRMergeStep(const RotationLayering& layering, MCRRewrite rewrite,
 findMCRMergeStep(const RotationLayering& layering,
                  const MCRMergeOptions& options);
 
-/// Applies the MCR merge step @p step to @p func.
+/// Applies the MCR merge step @p step to the layers of @p func.
 ///
-/// The step executes the order of `matchMCRMergeStep` with
-/// `pbc::reorderRotations`, applies the rewrite to the window, which is then
-/// contiguous, merges each rotation of `step.merges` with its partner
-/// (`mergeRotationGroup`), and absorbs the Clifford rotation of a split and
-/// the Clifford rotations of the merges (`absorbCliffordRotations`). Each
-/// merge removes two π/8 rotations. The step keeps the measurement outcomes
-/// and their probabilities. It does not add a global phase.
+/// The step:
 ///
-/// \param func A function in PBC normal form without `pbc.layer` that passes
-///             `pbc::checkReorderable`.
-/// \param layering The layering of @p func, without a change to @p func since
-///                 it was computed.
+/// 1. makes the window contiguous: it splits the layers of the window
+///    (`splitLayer`) so that `A, B` (StandardMCR) or `C` (EndpointMCR) are at
+///    the end of their layer and `C, D` or `D` at the start of theirs, and
+///    inlines the window rotations (`inlineLayer`). Because no operation lies
+///    between two layers, the window is then contiguous and in the order of
+///    `matchMCRMergeStep`;
+/// 2. applies the rewrite to the window;
+/// 3. puts the result into layers without changing its order: the longest
+///    prefix of non-Clifford rotations that commute with each other and with
+///    the layer before the result joins that layer, the longest such suffix
+///    for the layer after it joins that layer, and each maximal run of the
+///    other non-Clifford rotations that commute in pairs becomes a new layer.
+///    The Clifford rotation of a split stays between the layers;
+/// 4. merges each rotation of `step.merges` with its partner
+///    (`mergeRotationGroup`), also across layers;
+/// 5. absorbs the Clifford rotation of a split and the Clifford rotations of
+///    the merges (`absorbCliffordRotations`);
+/// 6. removes empty layers and the wires on which no member acts
+///    (`pruneLayers`).
+///
+/// Each merge removes two π/8 rotations. The step keeps the measurement
+/// outcomes and their probabilities, and it does not add a global phase. The
+/// result is in layered normal form, but its layers need not be the fixed
+/// point: the number of layers can grow by up to two.
+///
+/// \param func A function in layered normal form
+///             (`pbc::verifyLayeredNormalForm`).
+/// \param layering The explicit layering of @p func
+///                 (`computeRotationLayering(func, LayeringKind::Explicit)`),
+///                 without a change to @p func since it was computed.
 /// \param step A step that `matchMCRMergeStep` or `findMCRMergeStep`
 ///             returned for @p layering.
 /// \param rewriter The rewriter that makes and reports every change.
@@ -200,7 +237,8 @@ findMCRMergeStep(const RotationLayering& layering,
 /// strategy, its input, and its failures. A function without rotations does
 /// not change.
 ///
-/// \param func The function, which the call changes in place.
+/// \param func The function, which the call changes in place. A flat
+///             function is grouped first.
 /// \param options The rewrites to use.
 /// \returns The counts, or failure with a diagnostic. If an input check
 ///          fails, @p func does not change. If an absorption fails, @p func is

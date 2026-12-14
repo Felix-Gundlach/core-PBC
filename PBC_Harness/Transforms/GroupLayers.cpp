@@ -21,7 +21,6 @@
 #include "mlir/Support/LogicalResult.h"
 
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/SmallVectorExtras.h"
 
 #include <cassert>
 #include <cstddef>
@@ -41,11 +40,8 @@ struct LayerCounts {
 
 } // namespace
 
-/// Runs the steps of `pbc-group-layers` on @p func, which may change even if
-/// a step fails.
+/// Runs the steps of `pbc-group-layers` on @p func.
 static LogicalResult group(func::FuncOp func, LayerCounts& counts) {
-  IRRewriter rewriter(func.getContext());
-  inlineLayers(func, rewriter);
   if (failed(verifyNormalForm(func))) {
     return failure();
   }
@@ -55,27 +51,12 @@ static LogicalResult group(func::FuncOp func, LayerCounts& counts) {
   }
   counts.numNaiveLayers = layering->numNaiveLayers;
   counts.numLayers = layering->layers.size();
-
-  SmallVector<SmallVector<PPROp>> layers;
-  SmallVector<PPROp> order;
-  for (const auto& layer : layering->layers) {
-    layers.push_back(llvm::map_to_vector(
-        layer, [&](unsigned i) { return layering->rotations[i]; }));
-    llvm::append_range(order, layers.back());
-  }
-  // The reordering checks the dependence condition before any change.
-  if (failed(reorderRotations(func, order, rewriter))) {
+  IRRewriter rewriter(func.getContext());
+  if (failed(regroupLayers(func, rewriter))) {
     return failure();
   }
-  // Each layer is now contiguous, and normal form allows only non-Clifford
-  // rotations.
-  for (const auto& members : layers) {
-    if (failed(groupLayer(members, rewriter))) {
-      return failure();
-    }
-  }
-  assert(succeeded(verifyNormalForm(func)) && "the result is in normal form");
-  assert(succeeded(verifyLayers(func)) && "the layers commute");
+  assert(succeeded(verifyLayeredNormalForm(func)) &&
+         "the result is in layered normal form");
   return success();
 }
 

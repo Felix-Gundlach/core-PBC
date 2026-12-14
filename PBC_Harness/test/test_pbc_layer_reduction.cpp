@@ -56,6 +56,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <numeric>
 #include <random>
 #include <string>
 #include <utility>
@@ -95,16 +96,16 @@ static std::string printReduced(ModuleOp moduleOp) {
   return text;
 }
 
-/// Expects that a second run of the pass that @p createPass returns does not
-/// change @p moduleOp.
+/// Expects that the pass that @p createPass returns does not change
+/// @p moduleOp.
 static void
-expectSecondRunKeepsIR(ModuleOp moduleOp,
-                       function_ref<std::unique_ptr<Pass>()> createPass) {
+expectPassKeepsIR(ModuleOp moduleOp,
+                  function_ref<std::unique_ptr<Pass>()> createPass) {
   OwningOpRef<ModuleOp> again = moduleOp.clone();
   ASSERT_TRUE(succeeded(runPass(*again, createPass())));
   EXPECT_TRUE(areModulesStructurallyEquivalent(*again, moduleOp))
-      << "first run:\n"
-      << printReduced(moduleOp) << "\nsecond run:\n"
+      << "before the pass:\n"
+      << printReduced(moduleOp) << "\nafter the pass:\n"
       << printReduced(*again);
 }
 
@@ -115,20 +116,11 @@ static void expectValidNormalForm(ModuleOp moduleOp) {
   EXPECT_TRUE(succeeded(verifyNormalForm(moduleOp)));
 }
 
-/// Expects that @p moduleOp has the properties of a `pbc-reduce-layers`
-/// result: it is flat, and a second run does not change it.
-static void expectReduced(ModuleOp moduleOp) {
+/// Expects that @p moduleOp is in layered normal form and that each
+/// `pbc.layer` holds one fixed-point layer, in layer order.
+static void expectFixedPointLayers(ModuleOp moduleOp) {
   expectValidNormalForm(moduleOp);
-  EXPECT_TRUE(mainOf(moduleOp).getBody().front().getOps<LayerOp>().empty());
-  expectSecondRunKeepsIR(moduleOp, [] { return createReduceLayers(); });
-}
-
-/// Expects that @p moduleOp has the properties of a `pbc-group-layers`
-/// result: each `pbc.layer` holds one fixed-point layer, in layer order, and
-/// a second run does not change it.
-static void expectGrouped(ModuleOp moduleOp) {
-  expectValidNormalForm(moduleOp);
-  EXPECT_TRUE(succeeded(verifyLayers(moduleOp)));
+  EXPECT_TRUE(succeeded(verifyLayeredNormalForm(moduleOp)));
   func::FuncOp main = mainOf(moduleOp);
   auto layering = computeRotationLayering(main);
   ASSERT_TRUE(succeeded(layering));
@@ -140,7 +132,40 @@ static void expectGrouped(ModuleOp moduleOp) {
               llvm::map_to_vector(
                   indices, [&](unsigned i) { return layering->rotations[i]; }));
   }
-  expectSecondRunKeepsIR(moduleOp, [] { return createGroupLayers(); });
+}
+
+/// Expects that @p moduleOp has the properties of a `pbc-reduce-layers`
+/// result: it holds the fixed-point layers, and neither a second run nor
+/// `pbc-group-layers` changes it.
+static void expectReduced(ModuleOp moduleOp) {
+  expectFixedPointLayers(moduleOp);
+  expectPassKeepsIR(moduleOp, [] { return createReduceLayers(); });
+  expectPassKeepsIR(moduleOp, [] { return createGroupLayers(); });
+}
+
+/// Expects that @p moduleOp has the properties of a `pbc-group-layers`
+/// result: it holds the fixed-point layers, and a second run does not change
+/// it.
+static void expectGrouped(ModuleOp moduleOp) {
+  expectFixedPointLayers(moduleOp);
+  expectPassKeepsIR(moduleOp, [] { return createGroupLayers(); });
+}
+
+/// Splits each `pbc.layer` of `@main` into one layer for each member, which
+/// keeps layered normal form but is not the fixed point.
+///
+/// \returns True if a layer had more than one member.
+static bool splitIntoRotationLayers(ModuleOp moduleOp) {
+  IRRewriter rewriter(moduleOp.getContext());
+  bool split = false;
+  for (LayerOp layer :
+       llvm::to_vector(mainOf(moduleOp).getBody().front().getOps<LayerOp>())) {
+    SmallVector<unsigned> parts(layer.getNumMembers());
+    std::iota(parts.begin(), parts.end(), 0U);
+    split |= parts.size() > 1;
+    EXPECT_TRUE(succeeded(splitLayer(layer, parts, rewriter)));
+  }
+  return split;
 }
 
 namespace {
@@ -166,38 +191,53 @@ protected:
     return moduleOp;
   }
 
-  /// Reduces and then groups @p moduleOp and checks both results against the
-  /// outcome oracle.
+  /// Reduces @p moduleOp and checks the result against the outcome oracle.
+  ///
+  /// The same program, grouped and then split into one layer per rotation,
+  /// must reach the same rotation counts and the same distribution.
   ///
   /// \returns The reduction counts of `@main`.
   static FailureOr<LayerReductionCounts> expectSameOutcomes(ModuleOp moduleOp) {
     auto expected = simulateOutcomes(moduleOp);
-    auto expectSame = [&] {
-      auto actual = simulateOutcomes(moduleOp);
+    auto expectSame = [&](ModuleOp result) {
+      auto actual = simulateOutcomes(result);
       EXPECT_TRUE(expected && actual);
       if (expected && actual) {
         expectSameDistribution(*expected, *actual);
       }
     };
+    OwningOpRef<ModuleOp> split = moduleOp.clone();
+    EXPECT_TRUE(succeeded(runPass(*split, createGroupLayers())));
+    const bool notFixedPoint = splitIntoRotationLayers(*split);
+    EXPECT_TRUE(succeeded(verifyLayeredNormalForm(*split)));
+
     auto counts = reduceLayers(mainOf(moduleOp));
     EXPECT_TRUE(succeeded(counts));
     expectReduced(moduleOp);
-    expectSame();
+    expectSame(moduleOp);
     if (succeeded(counts)) {
       EXPECT_LE(counts->numRotationsAfter, counts->numRotationsBefore);
       EXPECT_LE(counts->numLayersAfter, counts->numLayersBefore);
+      // The flat input is grouped first.
+      EXPECT_GE(counts->numRegroups, 1U);
     }
-    EXPECT_TRUE(succeeded(runPass(moduleOp, createGroupLayers())));
-    expectGrouped(moduleOp);
-    expectSame();
 
-    // On grouped input, pbc-reduce-layers inlines the layers and finds
-    // nothing more to merge.
-    OwningOpRef<ModuleOp> reducedAgain = moduleOp.clone();
-    OwningOpRef<ModuleOp> inlined = moduleOp.clone();
-    EXPECT_TRUE(succeeded(runPass(*reducedAgain, createReduceLayers())));
-    EXPECT_TRUE(succeeded(runPass(*inlined, createInlineLayers())));
-    EXPECT_TRUE(areModulesStructurallyEquivalent(*reducedAgain, *inlined));
+    SCOPED_TRACE("one layer per rotation");
+    auto splitCounts = reduceLayers(mainOf(*split));
+    EXPECT_TRUE(succeeded(splitCounts));
+    expectReduced(*split);
+    expectSame(*split);
+    if (succeeded(counts) && succeeded(splitCounts)) {
+      EXPECT_GE(splitCounts->numRegroups, notFixedPoint ? 1U : 0U);
+      auto summary = summarizeLayers(mainOf(moduleOp));
+      auto splitSummary = summarizeLayers(mainOf(*split));
+      EXPECT_TRUE(succeeded(summary) && succeeded(splitSummary));
+      if (succeeded(summary) && succeeded(splitSummary)) {
+        EXPECT_EQ(splitSummary->rotationsPerExponent,
+                  summary->rotationsPerExponent);
+        EXPECT_EQ(splitSummary->rotationsPerLayer, summary->rotationsPerLayer);
+      }
+    }
     return counts;
   }
 
@@ -438,7 +478,7 @@ TEST_F(LayerReductionTest, GroupingKeepsUnitary) {
 }
 
 // The function returns the qubit, so the π/4 rotation of the sum cannot be
-// absorbed. Both rotations stay, and grouping puts them in one layer.
+// absorbed. Both rotations stay in one layer.
 TEST_F(LayerReductionTest, SkipsMergeOnReturnedQubit) {
   static constexpr const char* SOURCE = R"mlir(
     func.func @main(%q: !qco.qubit) -> !qco.qubit {
@@ -456,8 +496,6 @@ TEST_F(LayerReductionTest, SkipsMergeOnReturnedQubit) {
   EXPECT_EQ(counts->numSkippedMerges, 1U);
   EXPECT_EQ(counts->numRotationsAfter, 2U);
   expectReduced(*moduleOp);
-  ASSERT_TRUE(succeeded(runPass(*moduleOp, createGroupLayers())));
-  expectGrouped(*moduleOp);
   auto layers = mainOf(*moduleOp).getBody().front().getOps<LayerOp>();
   ASSERT_EQ(llvm::range_size(layers), 1U);
   EXPECT_EQ((*layers.begin()).getNumMembers(), 2U);
@@ -471,9 +509,9 @@ TEST_F(LayerReductionTest, SkipsMergeOnReturnedQubit) {
 struct ReductionRejectionCase {
   const char* name;
   const char* source;
-  /// True if `pbc-reduce-layers` accepts the source, which it does not
-  /// change, because only the reordering of `pbc-group-layers` is blocked.
-  bool reduceAccepts;
+  /// True if `pbc-group-layers` accepts the source, which then has another
+  /// grouping.
+  bool groupAccepts;
 };
 
 class LayerReductionRejectedTest
@@ -500,22 +538,21 @@ TEST_P(LayerReductionRejectedTest, ReportsOffendingOperationAndKeepsIR) {
     EXPECT_TRUE(onOffendingOp) << diagnostics;
     EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *original));
   };
-  expectRejected(createGroupLayers());
-  if (!GetParam().reduceAccepts) {
-    expectRejected(createReduceLayers());
+  expectRejected(createReduceLayers());
+  if (!GetParam().groupAccepts) {
+    expectRejected(createGroupLayers());
     return;
   }
   auto moduleOp = parseValid(GetParam().source);
   ASSERT_TRUE(moduleOp);
-  EXPECT_TRUE(succeeded(runPass(*moduleOp, createReduceLayers())));
-  EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *original));
+  EXPECT_TRUE(succeeded(runPass(*moduleOp, createGroupLayers())));
+  expectGrouped(*moduleOp);
 }
 
 INSTANTIATE_TEST_SUITE_P(
     PBC, LayerReductionRejectedTest,
     testing::Values(
-        // The input must be in normal form. The layer is inlined in the copy
-        // only.
+        // The input must be in normal form.
         ReductionRejectionCase{"CliffordRotation", R"mlir(
           func.func @main(%q: !qco.qubit) -> !qco.qubit {
             %q1 = pbc.layer (%a = %q) {
@@ -526,8 +563,8 @@ INSTANTIATE_TEST_SUITE_P(
             return %q2 : !qco.qubit
           })mlir",
                                false},
-        // The second rotation depends on the first through the register. The
-        // rotations anticommute, so they do not merge.
+        // The second rotation depends on the first through the register, so
+        // the rotations cannot be grouped.
         ReductionRejectionCase{"RegisterRoundTrip", R"mlir(
           func.func @main() -> i1 {
             %c0 = arith.constant 0 : index
@@ -543,7 +580,7 @@ INSTANTIATE_TEST_SUITE_P(
             qtensor.dealloc %r4 : tensor<1x!qco.qubit>
             return %m : i1
           })mlir",
-                               true},
+                               false},
         // The sink of a must follow every rotation, and the allocation of b
         // must stay after the sink.
         ReductionRejectionCase{"AllocationAfterSink", R"mlir(
@@ -556,6 +593,33 @@ INSTANTIATE_TEST_SUITE_P(
             %b2, %m = pbc.ppm Z %b1 : !qco.qubit
             qco.sink %b2 : !qco.qubit
             return %m : i1
+          })mlir",
+                               false},
+        // pbc-reduce-layers accepts layers only in layered normal form, in
+        // which no operation lies between two layers. pbc-group-layers
+        // regroups them.
+        ReductionRejectionCase{"OperationBetweenLayers", R"mlir(
+          func.func @main() -> (i1, i1) {
+            %c0 = arith.constant 0 : index
+            %c1 = arith.constant 1 : index
+            %r = qtensor.alloc(%c1) : tensor<1x!qco.qubit>
+            %a = qco.alloc : !qco.qubit
+            %a1 = pbc.layer (%x = %a) {
+              %x1 = pbc.ppr Z pi_8 %x : !qco.qubit
+              pbc.yield %x1 : !qco.qubit
+            } : {!qco.qubit} -> {!qco.qubit}
+            %r1, %b = qtensor.extract %r[%c0] : tensor<1x!qco.qubit>
+                loc("offending")
+            %a2, %b1 = pbc.layer (%x = %a1, %y = %b) {
+              %x1, %y1 = pbc.ppr XX pi_8 %x, %y : !qco.qubit, !qco.qubit
+              pbc.yield %x1, %y1 : !qco.qubit, !qco.qubit
+            } : {!qco.qubit, !qco.qubit} -> {!qco.qubit, !qco.qubit}
+            %a3, %m0 = pbc.ppm Z %a2 : !qco.qubit
+            %b2, %m1 = pbc.ppm Z %b1 : !qco.qubit
+            qco.sink %a3 : !qco.qubit
+            %r2 = qtensor.insert %b2 into %r1[%c0] : tensor<1x!qco.qubit>
+            qtensor.dealloc %r2 : tensor<1x!qco.qubit>
+            return %m0, %m1 : i1, i1
           })mlir",
                                true}),
     [](const testing::TestParamInfo<ReductionRejectionCase>& info) {

@@ -5,6 +5,9 @@ comparison with the paper's Table 1 is deferred; it and the other items under
 [Limitations and follow-ups](#limitations-and-follow-ups) are open. Builds on
 [pbc-absorption-steps.md](pbc-absorption-steps.md) and
 [pbc-mcr-rewrites.md](pbc-mcr-rewrites.md).
+[pbc-layered-optimization.md](pbc-layered-optimization.md) later moved the step
+and the strategy onto the `pbc.layer` operations and changed decisions 3, 5, 7,
+8, 9, 10, and 11; this record describes the result.
 
 ## Outcome and scope
 
@@ -22,7 +25,8 @@ The harness now has the _MCR merge step_. One step:
 
 A step applies only if it enables at least one merge. One simple strategy uses
 the step: find the first step in a fixed search order, apply it, merge as
-`pbc-reduce-layers` does, and repeat until no step applies. The pass
+`pbc-reduce-layers` does, and repeat; regroup to the fixed-point layers when
+nothing applies, and stop when the fixed point allows nothing either. The pass
 `pbc-mcr-merge` and the library function `pbc::mergeWithMCR` run this strategy.
 The functions that match and apply one step are public, so that a later analysis
 can choose the steps in another way.
@@ -30,22 +34,23 @@ can choose the steps in another way.
 | Path                                          | Contents                                                                                                                          |
 | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `PBC_Harness/Transforms/MCRMerge.{h,cpp}`     | `matchMCRMergeStep`, `findMCRMergeStep`, `applyMCRMergeStep`, `mergeWithMCR`, and the pass                                        |
-| `PBC_Harness/Transforms/ReduceLayers.{h,cpp}` | The shared merge code: `Angle`, `AngleSum`, `sumAngles`, `mergeRotationGroup`, `reduceLayersInPlace`                              |
+| `PBC_Harness/Transforms/ReduceLayers.{h,cpp}` | The shared merge code: `Angle`, `AngleSum`, `sumAngles`, `mergeRotationGroup`, `mergeWithinLayers`                                |
 | `PBC_Harness/Transforms/Passes.td`            | The description of `pbc-mcr-merge` (def `MergeWithMCR`), the reference for its behavior, input, and failures                      |
 | `PBC_Harness/test/test_pbc_mcr.cpp`           | The tests of the step and the pass (fixture `MCRMergeTest`), after the tests of the rewrites (`MCRRewriteTest`)                   |
 
-Out of scope: a harness stage in `pbc-simple-setup` (the pass is a library pass
-that the tests run), the paper's sweep schedule, identity padding, steps that
-pay off only after several exchanges, rotations with `k ≠ 3`, and functions that
-return qubits (decision 6). The [follow-ups](#limitations-and-follow-ups)
-describe these.
+`pbc-simple-setup` runs the pass in its last stage, `mcr`, after `reduced`. Out
+of scope: the paper's sweep schedule, identity padding, steps that pay off only
+after several exchanges, rotations with `k ≠ 3`, and functions that return
+qubits (decision 6). The [follow-ups](#limitations-and-follow-ups) describe
+these.
 
 ## Background
 
 [pbc-mcr-rewrites.md](pbc-mcr-rewrites.md#background) defines the conventions,
-the relation, and the four cases of the two rewrites. Layers are the fixed-point
-layers of `pbc::computeRotationLayering`. They equal the paper's T layers
-(Definition 1), as
+the relation, and the four cases of the two rewrites. Layers are the `pbc.layer`
+operations of the function. At the fixed point of
+`pbc::computeRotationLayering`, they equal the paper's T layers (Definition 1),
+as
 [pbc-rotation-layers.md](pbc-rotation-layers.md#litinskis-algorithm-and-its-fixed-point)
 shows.
 
@@ -105,9 +110,9 @@ Qiskit.
    if it enables a merge.** Two π/8 rotations with one axis merge into a π/4
    rotation or cancel, so each step removes at least two π/8 rotations. A loop
    of steps therefore ends, although the relation is symmetric, without sweeps,
-   guards, or an iteration count. Every step leaves the function in normal form,
-   so the layering stays meaningful between steps, and any strategy can choose
-   the next step.
+   guards, or an iteration count. Every step leaves the function in layered
+   normal form, so the layers stay valid between steps, and any strategy can
+   choose the next step.
 
 2. **Plain functions, not an MLIR `RewritePattern`.** A step matches on the
    layering of the whole function, which every step changes. A pattern rooted at
@@ -115,7 +120,13 @@ Qiskit.
    pattern-based pass can still use the absorption pattern of
    [pbc-absorption-steps.md](pbc-absorption-steps.md).
 
-3. **Windows come from the fixed-point layering.**
+3. **Windows come from adjacent layers of the IR.** The layers are those of the
+   `pbc.layer` operations (`computeRotationLayering` with
+   `LayeringKind::Explicit`), which need not be the fixed point. The argument of
+   [Background](#why-the-windows-come-from-adjacent-layers) uses only that the
+   members of a layer commute and that the layers execute in order, so it holds
+   for every valid layering
+   ([pbc-layered-optimization.md](pbc-layered-optimization.md)).
    - StandardMCR: `A`, `B` in layer ℓ, `C`, `D` in layer ℓ+1.
    - EndpointMCR: layer ℓ contains exactly `A` and `B`, `C` is in layer ℓ−1, and
      `D` in layer ℓ+1.
@@ -158,26 +169,39 @@ Qiskit.
    split's Clifford rotation then really stops a scan (`C` backward in the
    StandardMCR split), so a defect there makes a test fail (mutation check 1).
 
-5. **Applying a step.** `applyMCRMergeStep`:
-   1. executes the order of decision 4 with `pbc::reorderRotations`, which
-      checks that it keeps every anticommuting pair in order. The rotations of
-      different layers keep their layer order, so the check passes;
-   2. calls `applyStandardMCR` or `applyEndpointMCR` on the window, which is now
-      contiguous;
-   3. merges each partner pair with `mergeRotationGroup`, the two members in
-      program order. One merge does not invalidate another: the sum takes the
-      place of a member with the same axis, so every rotation between the
-      members of another pair still commutes with that pair's axis;
-   4. absorbs the Clifford rotation of the split and the Clifford remainders of
+5. **Applying a step to the layers.** `applyMCRMergeStep` requires layered
+   normal form and the explicit layering
+   ([pbc-layered-optimization.md](pbc-layered-optimization.md), decisions 5 and
+   6):
+   1. it makes the window contiguous in the order of decision 4: `splitLayer`
+      gives each window rotation its own layer, at the end of the layer of the
+      first window rotation and at the start of the later layers, and
+      `inlineLayer` inlines these layers. No other operation lies between two
+      layers, so the window is then contiguous;
+   2. calls `applyStandardMCR` or `applyEndpointMCR` on the window;
+   3. places the result into layers without changing its order: the longest
+      prefix of non-Clifford rotations that commute with each other and with the
+      layer before joins it, the longest such suffix joins the layer after, and
+      each maximal run of the other pairwise commuting non-Clifford rotations
+      becomes a new layer. The Clifford rotation of a split stays flat;
+   4. merges each partner pair with `mergeRotationGroup`, the two members in
+      program order, also across layer bodies. One merge does not invalidate
+      another: the sum takes the place of a member with the same axis, so every
+      rotation between the members of another pair still commutes with that
+      pair's axis;
+   5. absorbs the Clifford rotation of the split and the Clifford remainders of
       the merges with `absorbCliffordRotations`, which handles the last one
       first ([pbc-absorption-steps.md](pbc-absorption-steps.md#decisions)). This
       order matters: in the EndpointMCR split case, the remainder of `D` and its
-      partner can precede `C_{π/4}`.
+      partner can precede `C_{π/4}`;
+   6. removes the empty layers and the wires on which no member acts
+      (`pruneLayers`).
 
    Two π/8 rotations sum to `±π/4` or to nothing, never with the factor
    `P_π = −I`, so a step adds no global phase; the code asserts this.
-   `reorderRotations` keeps the rotation handles, so the partner handles stay
-   valid. The rewrite returns new handles for the window.
+   `splitLayer`, `inlineLayer`, and `groupLayer` move the members without a
+   copy, so the partner handles stay valid. The rewrite returns new handles for
+   the window.
 
 6. **No copy; a failed absorption is an error.** The step and the pass change
    the function in place, without `transformRotationsOnCopy`. The input contract
@@ -191,41 +215,47 @@ Qiskit.
    and the merges are exact and every absorption step keeps the outcomes, but it
    is not in normal form.
 
-7. **Input checks run before any change.** `mergeWithMCR` checks normal form
-   (`pbc::verifyNormalForm`), `pbc::checkReorderable`, which also rejects a
-   `pbc.layer`, and `computeRotationLayering`. On failure, it reports their
-   diagnostic and does not change the function. The input must be flat, because
-   inlining layers before the checks would change a function that then fails,
-   and there is no copy to restore. Run `pbc-inline-layers` first, or use the
-   output of `pbc-reduce-layers`, which is flat.
+7. **The input is layered or flat, and the checks run before any change.**
+   `mergeWithMCR` accepts a function in layered normal form
+   (`pbc::verifyLayeredNormalForm`) or a flat function in PBC normal form that
+   passes `pbc::checkReorderable`, which it groups first
+   (`pbc::ensureLayeredNormalForm`,
+   [pbc-layered-optimization.md](pbc-layered-optimization.md), decision 8).
+   Other input, for example layers with another operation between them, fails
+   with a diagnostic and without a change, because there is no copy to restore.
+   This record first required flat input and recomputed the fixed point after
+   each step; the layered step replaced that.
 
 8. **Shared merge code.** `Angle`, `AngleSum`, `sumAngles`, and
    `mergeRotationGroup` (formerly the private `mergeGroup`) are in `mlir::pbc`
    and declared in `ReduceLayers.h`. The merge loop of `pbc-reduce-layers` is
-   public as `reduceLayersInPlace(func, rewriter, counts)`. It requires a flat
-   function in normal form, merges in place until no merge applies, and fails
-   after a partial rewrite if absorption fails. `reduceLayers` keeps its
-   behavior: it copies the function, inlines the layers, checks normal form, and
-   calls `reduceLayersInPlace`.
+   public as `mergeWithinLayers(func, rewriter, counts)`. It requires layered
+   normal form, merges within the layers of the IR until no merge applies, and
+   fails after a partial rewrite if absorption fails. `reduceLayers` copies the
+   function and runs the loop of decision 9 without steps.
 
-9. **The strategy: the first step, then plain merging, until no step applies.**
+9. **The strategy: plain merging and the first step, regrouping when stuck.**
 
    ```text
-   check the input (decision 7)
-   reduceLayersInPlace
+   check the input and group a flat function (decision 7)
    loop:
-     layering = computeRotationLayering(func)
+     mergeWithinLayers
+     layering = computeRotationLayering(func, LayeringKind::Explicit)
      step = findMCRMergeStep(layering, options)
-     stop if there is no step
-     applyMCRMergeStep(func, layering, step)
-     reduceLayersInPlace
+     if there is a step: applyMCRMergeStep(func, layering, step); continue
+     stop if regroupLayers(func) changes nothing
    ```
 
    Plain merging after each step finds merges that absorption creates. A
    Clifford rotation conjugates only the rotations after it, so one of them can
-   gain a partner before it, as in `pbc-reduce-layers`. Each step removes at
-   least two π/8 rotations and plain merging adds none, so there are at most
-   `T/2` steps for `T` π/8 rotations in the input.
+   gain a partner before it, as in `pbc-reduce-layers`. The steps work on the
+   layers that the previous steps leave, which need not be the fixed point; the
+   pass regroups only when neither a merge nor a step applies, and stops when
+   the fixed point allows neither
+   ([pbc-layered-optimization.md](pbc-layered-optimization.md), decision 3).
+   Each step removes at least two π/8 rotations and plain merging adds none, so
+   there are at most `T/2` steps for `T` π/8 rotations in the input, and a
+   regroup that changes the IR follows a merge or a step.
 
    Search order: for ℓ = 0, 1, …, first the StandardMCR windows of layers ℓ and
    ℓ+1, then the EndpointMCR windows with middle layer ℓ+1. For StandardMCR, the
@@ -242,7 +272,8 @@ Qiskit.
    Cost of one search: `O(Σ_ℓ m_ℓ²·m_{ℓ+1}·W/64)` for the relation tests, where
    `m_ℓ` is the size of layer ℓ and `W` the number of wires, plus `O(n·W/64)`
    for the scans of each window that satisfies the relation, with `n` rotations.
-   Each step adds one layering, one reorder, and the absorption. This is
+   Each step adds the splits of two or three layers, the placement, which is
+   linear in the sizes of the neighbouring layers, and the absorption. This is
    acceptable for the paper's benchmark sizes (at most five qubits and about 300
    rotations); it is not measured.
 
@@ -257,10 +288,11 @@ Qiskit.
 
     `matchMCRMergeStep` checks decisions 3 and 4 for a window that the caller
     chooses and does not change the IR. A later analysis can use it in place of
-    `findMCRMergeStep`. `applyMCRMergeStep` requires a step that one of the two
-    returned for the current layering of `func`, with no change to the IR since.
-    It fails only if absorption fails or the code has a defect, with a
-    diagnostic. `MCRMergeOptions` selects the rewrites. `MCRMergeCounts` follows
+    `findMCRMergeStep`, on any valid layering. `applyMCRMergeStep` requires a
+    function in layered normal form and a step that one of the two returned for
+    its explicit layering, with no change to the IR since. It fails only if
+    absorption fails or the code has a defect, with a diagnostic.
+    `MCRMergeOptions` selects the rewrites. `MCRMergeCounts` follows
     `LayerReductionCounts`. `Transforms/MCRMerge.cpp` also holds the pass and
     belongs to `PBCHarnessTransforms`.
 
@@ -277,23 +309,26 @@ Qiskit.
       of `cl::values`, so an enum list option compiles but rejects every value
       ("Cannot find option named 'standard'"). An enum list becomes possible
       when `Pass::ListOption` applies `cl::values` to its element parser.
-    - On success, the result is flat and in normal form. Each step removes at
-      least two π/8 rotations, and no step adds one. The measurement outcomes
-      and their probabilities stay the same. The unitary is not kept when a
-      Clifford rotation is absorbed, as in `pbc-reduce-layers`. The layer count
-      can grow, because the steps target the T count, the only count that the
-      paper reports. `pbc-group-layers` afterwards restores the fixed-point
-      layering.
+    - On success, the result is in layered normal form, with one fixed-point
+      layer in each `pbc.layer`. Each step removes at least two π/8 rotations,
+      and no step adds one. The measurement outcomes and their probabilities
+      stay the same. The unitary is not kept when a Clifford rotation is
+      absorbed, as in `pbc-reduce-layers`. The layer count can grow, because the
+      steps target the T count, the only count that the paper reports.
     - Failure: decisions 6 and 7.
     - Statistics and counts: rotations and fixed-point layers before and after,
-      StandardMCR and EndpointMCR steps, splits, merges of steps, and plain
-      merges.
+      StandardMCR and EndpointMCR steps, splits, merges of steps, plain merges,
+      and regroupings that changed the IR.
 
 ## Validation
 
 The oracle is the outcome distribution (`test/OutcomeSimulator`, at most five
-qubits) of measured programs. Every result must pass `verifyNormalForm` and
-`qco::verifyLinearity`, be flat, and not have more π/8 rotations than the input.
+qubits) of measured programs. Every result must pass `verifyLayeredNormalForm`
+and `qco::verifyLinearity`, hold one fixed-point layer in each `pbc.layer`, and
+not have more π/8 rotations than the input. Each library run also starts from
+the program grouped into its fixed-point layers and split into one layer per
+rotation, which must reach the same π/8 count
+([pbc-layered-optimization.md](pbc-layered-optimization.md#validation)).
 The library runs also check that each step removes at least two π/8 rotations
 and that a disabled rewrite takes no step. The exact unitary of each rewrite is
 tested in [pbc-mcr-rewrites.md](pbc-mcr-rewrites.md#validation).
@@ -334,7 +369,8 @@ Cases in `PBC_Harness/test/test_pbc_mcr.cpp` (fixture `MCRMergeTest`):
 4. **No enabled merge** (`KeepsProgramWithoutEnabledMerge`). `XX, YY, XY, YX`
    and `XX, XY, YX, YY` on two measured qubits: the rewrite applies to the
    window, but `matchMCRMergeStep` returns nothing, `mergeWithMCR` takes no
-   step, and the module stays unchanged (`areModulesStructurallyEquivalent`).
+   step, and the module equals the output of `pbc-group-layers`
+   (`areModulesStructurallyEquivalent`).
 5. **Random programs** (`RandomProgramsKeepOutcomeDistribution`, 30 seeds of
    `std::mt19937`). Three or four measured qubits, three to six random π/8
    filler rotations, and one or two inserted identities
@@ -347,10 +383,11 @@ Cases in `PBC_Harness/test/test_pbc_mcr.cpp` (fixture `MCRMergeTest`):
    at least once.
 6. **Rejections** (`RejectsUnsupportedInputWithoutChange`,
    `RejectsUnknownRewrite`). An error at `loc("offending")` and an unchanged
-   module for a Clifford rotation in the input (not normal form), a `pbc.layer`
-   in the input, and a register round trip between two rotations
-   (`checkReorderable`). An unknown value of `rewrites` fails with a diagnostic
-   that names it, and the module stays unchanged.
+   module for a Clifford rotation in the input (not normal form), a
+   `qtensor.extract` between two layers (not layered normal form), and a
+   register round trip between two rotations (`checkReorderable`). An unknown
+   value of `rewrites` fails with a diagnostic that names it, and the module
+   stays unchanged.
 7. **Contract violation** (`FailsWhenSplitCannotBeAbsorbed`). Fig. 6 with the
    first `YX` negated on returned qubits, with `rewrites=standard`: the pass
    fails with the absorption error on the Clifford rotation of the split `XX`.
@@ -363,7 +400,7 @@ Mutation checks:
    `*KeepsProgramWithoutEnabledMerge*` and a timeout.
 3. Skip the absorption of a step: the normal-form check fails, as the assertion
    at the end of `mergeWithMCR` in builds with assertions and as the test's
-   `verifyNormalForm` check otherwise.
+   `verifyLayeredNormalForm` check otherwise.
 
 Commands, from the repository root:
 
@@ -374,11 +411,12 @@ build/release/PBC_Harness/test/pbc-harness-unittests --gtest_filter='*MCR*'
 ```
 
 Latest local result (14 December 2026, `release` preset with Clang 23 and LLVM
-23.1 with assertions): all harness tests pass, including the existing tests of
-`pbc-reduce-layers`, unchanged after decision 8. Each mutation check made the
-listed cases fail. `clang-tidy` with `mlir/.clang-tidy` reports nothing in the
-changed sources and headers, and `uvx pre-commit run --files` passes on the
-changed files (see the harness lint notes in
+23.1 with assertions): all harness tests pass. Each mutation check made the
+listed cases fail, also after the step moved onto the layers
+([pbc-layered-optimization.md](pbc-layered-optimization.md#validation)).
+`clang-tidy` with `mlir/.clang-tidy` reports nothing in the changed sources and
+headers, and `uvx pre-commit run --files` passes on the changed files (see the
+harness lint notes in
 [pbc-dialect.md](pbc-dialect.md#validation)).
 
 ## Limitations and follow-ups
@@ -417,8 +455,6 @@ changed files (see the harness lint notes in
   skip the windows whose Clifford rotations cannot be absorbed.
 - **Layer count.** The pass can increase the T depth. A T-depth-aware variant
   would need a criterion that the paper does not give.
-- **A harness stage** `mcr` between `reduced` and `layers` in
-  `pbc-simple-setup`.
 
 ## References
 

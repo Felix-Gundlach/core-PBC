@@ -55,12 +55,15 @@ int main(int argc, char** argv) {
           clEnumValN(Stage::Absorbed, "absorbed",
                      "Then remove the Clifford rotations "
                      "(pbc-absorb-clifford-rotations)"),
-          clEnumValN(Stage::Reduced, "reduced",
-                     "Then merge the non-Clifford rotations within layers "
-                     "(pbc-reduce-layers)"),
           clEnumValN(Stage::Layers, "layers",
                      "Then group the non-Clifford rotations into layers "
-                     "(pbc-group-layers)")),
+                     "(pbc-group-layers)"),
+          clEnumValN(Stage::Reduced, "reduced",
+                     "Then merge the non-Clifford rotations within the "
+                     "layers (pbc-reduce-layers)"),
+          clEnumValN(Stage::MCR, "mcr",
+                     "Then merge the pi/8 rotations after exchanges by the "
+                     "multi-product commutation relation (pbc-mcr-merge)")),
       llvm::cl::init(Stage::QC));
   llvm::cl::opt<Source> source(
       "program", llvm::cl::desc("The qasm program to translate"),
@@ -156,7 +159,8 @@ int main(int argc, char** argv) {
   }
 
   auto afterStage = [&](ModuleOp stageModule, Stage stage) {
-    if ((stage == Stage::Reduced || stage == Stage::Layers) &&
+    if ((stage == Stage::Layers || stage == Stage::Reduced ||
+         stage == Stage::MCR) &&
         !pbc::harness::printLayerSummaries(stageModule)) {
       return failure();
     }

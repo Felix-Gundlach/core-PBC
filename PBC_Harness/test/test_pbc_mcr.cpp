@@ -24,6 +24,7 @@
 #include "Transforms/MultiProductCommutation.h"
 #include "Transforms/Passes.h"
 #include "Transforms/ReduceLayers.h"
+#include "Transforms/RotationMotion.h"
 
 #include "gtest/gtest.h"
 
@@ -56,6 +57,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <string>
@@ -768,6 +770,112 @@ static MCRMergeOptions makeMCRMergeOptions(bool standard, bool endpoint) {
   return options;
 }
 
+/// The three settings of the option `rewrites`: each rewrite alone, and both.
+static constexpr std::array<std::pair<bool, bool>, 3> MCR_REWRITE_SETTINGS = {
+    std::pair{true, false},
+    std::pair{false, true},
+    std::pair{true, true},
+};
+
+/// Groups `@main` into its fixed-point layers with `pbc-group-layers`.
+static void groupMCRLayers(ModuleOp moduleOp) {
+  PassManager pm(moduleOp.getContext());
+  pm.addPass(createGroupLayers());
+  EXPECT_TRUE(succeeded(pm.run(moduleOp)));
+}
+
+/// Splits each `pbc.layer` of `@main` into one layer for each member, which
+/// keeps layered normal form but is not the fixed point.
+static void splitMCRLayersIntoRotations(ModuleOp moduleOp) {
+  IRRewriter rewriter(moduleOp.getContext());
+  for (LayerOp layer : llvm::to_vector(
+           getMCRMain(moduleOp).getBody().front().getOps<LayerOp>())) {
+    SmallVector<unsigned> parts(layer.getNumMembers());
+    std::iota(parts.begin(), parts.end(), 0U);
+    EXPECT_TRUE(succeeded(splitLayer(layer, parts, rewriter)));
+  }
+}
+
+/// Expects that each `pbc.layer` of `@main` has members and that a member
+/// acts on each of its wires, as `pruneLayers` leaves them.
+static void expectMCRPrunedLayers(ModuleOp moduleOp) {
+  for (LayerOp layer :
+       getMCRMain(moduleOp).getBody().front().getOps<LayerOp>()) {
+    EXPECT_GT(layer.getNumMembers(), 0U);
+    for (BlockArgument argument : layer.getBody()->getArguments()) {
+      EXPECT_FALSE(isa<YieldOp>(*argument.user_begin()));
+    }
+  }
+}
+
+/// Expects that each `pbc.layer` of `@main` holds one fixed-point layer, in
+/// layer order.
+static void expectMCRFixedPointLayers(ModuleOp moduleOp) {
+  func::FuncOp main = getMCRMain(moduleOp);
+  auto layering = computeRotationLayering(main);
+  ASSERT_TRUE(succeeded(layering));
+  SmallVector<LayerOp> layers =
+      llvm::to_vector(main.getBody().front().getOps<LayerOp>());
+  ASSERT_EQ(layers.size(), layering->layers.size());
+  for (auto [layer, indices] : llvm::zip_equal(layers, layering->layers)) {
+    EXPECT_EQ(llvm::to_vector(layer.getMembers()),
+              llvm::map_to_vector(
+                  indices, [&](unsigned i) { return layering->rotations[i]; }));
+  }
+}
+
+namespace {
+
+/// A program in which one rewrite splits a rotation.
+struct MCRSplitCase {
+  const char* name;
+  SmallVector<Pauli> measured;
+  SmallVector<MCRTestRotation> rotations;
+  MCRMergeOptions options;
+};
+
+} // namespace
+
+/// Returns programs in which StandardMCR or EndpointMCR splits a rotation.
+static SmallVector<MCRSplitCase, 3> makeMCRSplitCases() {
+  // Fig. 6 with the first YX negated: StandardMCR on the first two layers
+  // has `D = +ABC`.
+  SmallVector<MCRTestRotation> fig6 = makeMCRFig6Rotations();
+  fig6[3] = invertMCRRotation(fig6[3]);
+  // The identity with D negated: StandardMCR on layers 1 and 2 has
+  // `D = +ABC`.
+  SmallVector<MCRTestRotation> standardIdentity =
+      makeMCRIdentityAfterRotation();
+  standardIdentity[4] = invertMCRRotation(standardIdentity[4]);
+  standardIdentity[8] = invertMCRRotation(standardIdentity[8]);
+  // The identity with −B negated: EndpointMCR around {C, D} has `D = −ABC`
+  // for the window A, C, D, B.
+  SmallVector<MCRTestRotation> endpointIdentity =
+      makeMCRIdentityAfterRotation();
+  endpointIdentity[6] = invertMCRRotation(endpointIdentity[6]);
+
+  return {
+      {
+          .name = "StandardMCR on Fig. 6",
+          .measured = makeMCRLetters("XZ"),
+          .rotations = fig6,
+          .options = makeMCRMergeOptions(true, false),
+      },
+      {
+          .name = "StandardMCR on the identity",
+          .measured = makeMCRLetters("XYZ"),
+          .rotations = standardIdentity,
+          .options = makeMCRMergeOptions(true, false),
+      },
+      {
+          .name = "EndpointMCR on the identity",
+          .measured = makeMCRLetters("XYZ"),
+          .rotations = endpointIdentity,
+          .options = makeMCRMergeOptions(false, true),
+      },
+  };
+}
+
 namespace {
 
 class MCRMergeTest : public testing::Test {
@@ -780,16 +888,16 @@ protected:
     context.loadAllAvailableDialects();
   }
 
-  /// Expects a valid, flat result in normal form with the outcome
-  /// distribution @p expected and at most @p pi8Before π/8 rotations.
+  /// Expects a valid result in layered normal form with the fixed-point
+  /// layers, the outcome distribution @p expected, and at most @p pi8Before
+  /// π/8 rotations.
   static void expectMCRMergeResult(ModuleOp moduleOp,
                                    const test::Distribution& expected,
                                    size_t pi8Before) {
     EXPECT_TRUE(succeeded(verify(moduleOp)));
     EXPECT_TRUE(succeeded(qco::verifyLinearity(moduleOp)));
-    EXPECT_TRUE(succeeded(verifyNormalForm(moduleOp)));
-    EXPECT_TRUE(
-        getMCRMain(moduleOp).getBody().front().getOps<LayerOp>().empty());
+    EXPECT_TRUE(succeeded(verifyLayeredNormalForm(moduleOp)));
+    expectMCRFixedPointLayers(moduleOp);
     EXPECT_LE(countMCRPi8Rotations(moduleOp), pi8Before);
     auto actual = test::simulateOutcomes(moduleOp);
     EXPECT_TRUE(actual);
@@ -799,6 +907,11 @@ protected:
   }
 
   /// Runs `mergeWithMCR` on `@main` and checks the result.
+  ///
+  /// The same program, grouped into its fixed-point layers and split into one
+  /// layer per rotation, must reach the same number of π/8 rotations.
+  ///
+  /// \returns The counts of the run on @p moduleOp.
   static FailureOr<MCRMergeCounts>
   runMergeWithMCR(ModuleOp moduleOp, const MCRMergeOptions& options) {
     auto expected = test::simulateOutcomes(moduleOp);
@@ -807,23 +920,103 @@ protected:
       return failure();
     }
     const size_t pi8Before = countMCRPi8Rotations(moduleOp);
-    auto counts = mergeWithMCR(getMCRMain(moduleOp), options);
-    EXPECT_TRUE(succeeded(counts));
-    if (failed(counts)) {
-      return failure();
+    OwningOpRef<ModuleOp> grouped = moduleOp.clone();
+    groupMCRLayers(*grouped);
+    OwningOpRef<ModuleOp> split = grouped->clone();
+    splitMCRLayersIntoRotations(*split);
+
+    auto run = [&](ModuleOp input) -> FailureOr<MCRMergeCounts> {
+      auto counts = mergeWithMCR(getMCRMain(input), options);
+      EXPECT_TRUE(succeeded(counts));
+      if (failed(counts)) {
+        return failure();
+      }
+      expectMCRMergeResult(input, *expected, pi8Before);
+      if (!options.standard) {
+        EXPECT_EQ(counts->numStandardSteps, 0U);
+      }
+      if (!options.endpoint) {
+        EXPECT_EQ(counts->numEndpointSteps, 0U);
+      }
+      // Each step removes at least two π/8 rotations.
+      const size_t numSteps =
+          counts->numStandardSteps + counts->numEndpointSteps;
+      EXPECT_GE(counts->numStepMerges, numSteps);
+      EXPECT_LE(countMCRPi8Rotations(input) + (2 * numSteps), pi8Before);
+      EXPECT_EQ(counts->numLayersAfter,
+                llvm::range_size(
+                    getMCRMain(input).getBody().front().getOps<LayerOp>()));
+      return counts;
+    };
+    auto counts = run(moduleOp);
+    if (succeeded(counts)) {
+      // The flat input is grouped first.
+      EXPECT_GE(counts->numRegroups, 1U);
     }
-    expectMCRMergeResult(moduleOp, *expected, pi8Before);
-    if (!options.standard) {
-      EXPECT_EQ(counts->numStandardSteps, 0U);
+    for (auto [input, name] : {
+             std::pair{*grouped, "fixed-point layers"},
+             std::pair{*split, "one layer per rotation"},
+         }) {
+      SCOPED_TRACE(name);
+      EXPECT_TRUE(succeeded(run(input)));
+      EXPECT_EQ(countMCRPi8Rotations(input), countMCRPi8Rotations(moduleOp));
     }
-    if (!options.endpoint) {
-      EXPECT_EQ(counts->numEndpointSteps, 0U);
-    }
-    // Each step removes at least two π/8 rotations.
-    const size_t numSteps = counts->numStandardSteps + counts->numEndpointSteps;
-    EXPECT_GE(counts->numStepMerges, numSteps);
-    EXPECT_LE(countMCRPi8Rotations(moduleOp) + (2 * numSteps), pi8Before);
     return counts;
+  }
+
+  /// Runs the strategy of `mergeWithMCR` with single calls of the library
+  /// functions and checks the function after each change.
+  ///
+  /// After the grouping, each plain merging, each step, and each regrouping,
+  /// the function must be in layered normal form with pruned layers and keep
+  /// the outcome distribution. Each step must remove at least two π/8
+  /// rotations. The result must hold the fixed-point layers.
+  ///
+  /// \param numSteps Gets the number of steps added.
+  static void runMCRStepsChecked(ModuleOp moduleOp,
+                                 const MCRMergeOptions& options,
+                                 size_t& numSteps) {
+    auto expected = test::simulateOutcomes(moduleOp);
+    ASSERT_TRUE(expected);
+    func::FuncOp main = getMCRMain(moduleOp);
+    IRRewriter rewriter(moduleOp.getContext());
+    auto check = [&] {
+      EXPECT_TRUE(succeeded(verify(moduleOp)));
+      EXPECT_TRUE(succeeded(qco::verifyLinearity(moduleOp)));
+      EXPECT_TRUE(succeeded(verifyLayeredNormalForm(moduleOp)));
+      expectMCRPrunedLayers(moduleOp);
+      auto actual = test::simulateOutcomes(moduleOp);
+      EXPECT_TRUE(actual);
+      if (actual) {
+        test::expectSameDistribution(*expected, *actual);
+      }
+    };
+    ASSERT_TRUE(succeeded(ensureLayeredNormalForm(main, rewriter)));
+    check();
+    while (true) {
+      LayerReductionCounts reduction;
+      ASSERT_TRUE(succeeded(mergeWithinLayers(main, rewriter, reduction)));
+      check();
+      auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+      ASSERT_TRUE(succeeded(layering));
+      if (const auto step = findMCRMergeStep(*layering, options)) {
+        SCOPED_TRACE(testing::Message() << "step " << numSteps);
+        const size_t pi8Before = countMCRPi8Rotations(moduleOp);
+        ASSERT_TRUE(
+            succeeded(applyMCRMergeStep(main, *layering, *step, rewriter)));
+        ++numSteps;
+        check();
+        EXPECT_LE(countMCRPi8Rotations(moduleOp) + 2, pi8Before);
+        continue;
+      }
+      auto regrouped = regroupLayers(main, rewriter);
+      ASSERT_TRUE(succeeded(regrouped));
+      if (!*regrouped) {
+        break;
+      }
+      check();
+    }
+    expectMCRFixedPointLayers(moduleOp);
   }
 
   /// Runs `pbc-mcr-merge` with the textual options @p options and checks the
@@ -890,10 +1083,22 @@ TEST_F(MCRMergeTest, RemovesAllRotationsOfFig6) {
            "rewrites=standard,endpoint",
        }) {
     SCOPED_TRACE(options);
-    auto moduleOp = buildMeasuredMCRProgram(&context, measured, rotations);
-    ASSERT_TRUE(succeeded(verifyNormalForm(*moduleOp)));
-    runMCRMergePass(*moduleOp, options);
-    EXPECT_EQ(countMCRPi8Rotations(*moduleOp), 0U);
+    // Flat input, its fixed-point layers, and one layer per rotation. From
+    // the fixed point, the pass gets stuck after one StandardMCR step with
+    // two layers that commute as a whole, and only a regroup merges them.
+    for (const char* input : {"flat", "fixed point", "split"}) {
+      SCOPED_TRACE(input);
+      auto moduleOp = buildMeasuredMCRProgram(&context, measured, rotations);
+      ASSERT_TRUE(succeeded(verifyNormalForm(*moduleOp)));
+      if (StringRef(input) != "flat") {
+        groupMCRLayers(*moduleOp);
+      }
+      if (StringRef(input) == "split") {
+        splitMCRLayersIntoRotations(*moduleOp);
+      }
+      runMCRMergePass(*moduleOp, options);
+      EXPECT_EQ(countMCRPi8Rotations(*moduleOp), 0U);
+    }
   }
 }
 
@@ -928,49 +1133,7 @@ TEST_F(MCRMergeTest, RemovesMCRIdentityAfterRotation) {
 // The split cases of both rewrites lower the T count and keep the outcome
 // distribution.
 TEST_F(MCRMergeTest, SplitsKeepOutcomeDistribution) {
-  struct SplitCase {
-    const char* name;
-    SmallVector<Pauli> measured;
-    SmallVector<MCRTestRotation> rotations;
-    MCRMergeOptions options;
-  };
-  // Fig. 6 with the first YX negated: StandardMCR on the first two layers
-  // has `D = +ABC`.
-  SmallVector<MCRTestRotation> fig6 = makeMCRFig6Rotations();
-  fig6[3] = invertMCRRotation(fig6[3]);
-  // The identity with D negated: StandardMCR on layers 1 and 2 has
-  // `D = +ABC`.
-  SmallVector<MCRTestRotation> standardIdentity =
-      makeMCRIdentityAfterRotation();
-  standardIdentity[4] = invertMCRRotation(standardIdentity[4]);
-  standardIdentity[8] = invertMCRRotation(standardIdentity[8]);
-  // The identity with −B negated: EndpointMCR around {C, D} has `D = −ABC`
-  // for the window A, C, D, B.
-  SmallVector<MCRTestRotation> endpointIdentity =
-      makeMCRIdentityAfterRotation();
-  endpointIdentity[6] = invertMCRRotation(endpointIdentity[6]);
-
-  const SmallVector<SplitCase, 3> cases = {
-      {
-          .name = "StandardMCR on Fig. 6",
-          .measured = makeMCRLetters("XZ"),
-          .rotations = fig6,
-          .options = makeMCRMergeOptions(true, false),
-      },
-      {
-          .name = "StandardMCR on the identity",
-          .measured = makeMCRLetters("XYZ"),
-          .rotations = standardIdentity,
-          .options = makeMCRMergeOptions(true, false),
-      },
-      {
-          .name = "EndpointMCR on the identity",
-          .measured = makeMCRLetters("XYZ"),
-          .rotations = endpointIdentity,
-          .options = makeMCRMergeOptions(false, true),
-      },
-  };
-  for (const SplitCase& testCase : cases) {
+  for (const MCRSplitCase& testCase : makeMCRSplitCases()) {
     SCOPED_TRACE(testCase.name);
     auto moduleOp = buildMeasuredMCRProgram(&context, testCase.measured,
                                             testCase.rotations);
@@ -1013,7 +1176,7 @@ TEST_F(MCRMergeTest, SplitCliffordRotationStopsScan) {
 }
 
 // Windows that satisfy the relation but enable no merge: neither rewrite
-// applies, and the program does not change.
+// applies, and the pass only groups the program.
 TEST_F(MCRMergeTest, KeepsProgramWithoutEnabledMerge) {
   struct NoMergeCase {
     const char* name;
@@ -1056,9 +1219,11 @@ TEST_F(MCRMergeTest, KeepsProgramWithoutEnabledMerge) {
     }
     ASSERT_FALSE(matchMCRMergeStep(*layering, testCase.rewrite, {0, 1, 2, 3}));
 
+    // The pass groups the flat input and changes nothing else.
     auto counts = mergeWithMCR(getMCRMain(*moduleOp), MCRMergeOptions());
     ASSERT_TRUE(succeeded(counts));
     EXPECT_EQ(counts->numStandardSteps + counts->numEndpointSteps, 0U);
+    groupMCRLayers(*original);
     EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *original));
   }
 }
@@ -1174,52 +1339,68 @@ shuffleMCRRotations(ArrayRef<MCRTestRotation> rotations, std::mt19937& rng) {
 
 namespace {
 
-// Random measured programs on three or four qubits: random filler rotations
-// and one or two inserted MCR identities, some with a flipped sign. In half
-// of the programs, a random exchange of commuting rotations hides the
-// identities among the filler rotations, as the exchange step of
-// Algorithm 4 of "Quantum circuit unoptimization" does. Every result keeps
-// the outcome distribution, and across the seeds, each rewrite and a split
-// apply.
+/// A random measured program.
+struct MCRRandomProgram {
+  /// The letter of the final measurement of each qubit.
+  SmallVector<Pauli> measured;
+  SmallVector<MCRTestRotation> rotations;
+};
+
+} // namespace
+
+/// Returns a random measured program on three or four qubits: three to six
+/// random filler rotations and one or two inserted MCR identities, a third of
+/// them with a flipped sign. In half of the programs, a random exchange of
+/// commuting rotations hides the identities among the filler rotations, as the
+/// exchange step of Algorithm 4 of "Quantum circuit unoptimization" does.
+static MCRRandomProgram makeRandomMCRProgram(uint32_t seed) {
+  std::mt19937 rng(seed);
+  const unsigned numQubits = 3 + (rng() % 2);
+  MCRRandomProgram program;
+  const size_t numFillers = 3 + (rng() % 4);
+  for (size_t i = 0; i < numFillers; ++i) {
+    program.rotations.push_back(makeRandomMCRFiller(numQubits, rng));
+  }
+  const size_t numIdentities = 1 + (rng() % 2);
+  for (size_t i = 0; i < numIdentities; ++i) {
+    const bool flipped = rng() % 3 == 0;
+    const size_t position = rng() % (program.rotations.size() + 1);
+    const SmallVector<MCRTestRotation> identity =
+        makeRandomMCRIdentity(numQubits, flipped, rng);
+    program.rotations.insert(program.rotations.begin() +
+                                 static_cast<ptrdiff_t>(position),
+                             identity.begin(), identity.end());
+  }
+  if (rng() % 2 == 0) {
+    program.rotations = shuffleMCRRotations(program.rotations, rng);
+  }
+  static constexpr std::array MEASURED = {Pauli::X, Pauli::Y, Pauli::Z};
+  for (unsigned q = 0; q < numQubits; ++q) {
+    program.measured.push_back(MEASURED.at(rng() % MEASURED.size()));
+  }
+  return program;
+}
+
+/// The number of random programs of each random test.
+static constexpr uint32_t NUM_MCR_RANDOM_PROGRAMS = 30;
+
+namespace {
+
+// Random measured programs (`makeRandomMCRProgram`) with each rewrite alone and
+// with both. Every result keeps the outcome distribution, and across the
+// seeds, each rewrite and a split apply.
 TEST_F(MCRMergeTest, RandomProgramsKeepOutcomeDistribution) {
   size_t numStandardSteps = 0;
   size_t numEndpointSteps = 0;
   size_t numSplits = 0;
-  for (uint32_t seed = 0; seed < 30; ++seed) {
+  for (uint32_t seed = 0; seed < NUM_MCR_RANDOM_PROGRAMS; ++seed) {
     SCOPED_TRACE(testing::Message() << "seed " << seed);
-    std::mt19937 rng(seed);
-    const unsigned numQubits = 3 + (rng() % 2);
-    SmallVector<MCRTestRotation> rotations;
-    const size_t numFillers = 3 + (rng() % 4);
-    for (size_t i = 0; i < numFillers; ++i) {
-      rotations.push_back(makeRandomMCRFiller(numQubits, rng));
-    }
-    const size_t numIdentities = 1 + (rng() % 2);
-    for (size_t i = 0; i < numIdentities; ++i) {
-      const bool flipped = rng() % 3 == 0;
-      const size_t position = rng() % (rotations.size() + 1);
-      const SmallVector<MCRTestRotation> identity =
-          makeRandomMCRIdentity(numQubits, flipped, rng);
-      rotations.insert(rotations.begin() + static_cast<ptrdiff_t>(position),
-                       identity.begin(), identity.end());
-    }
-    if (rng() % 2 == 0) {
-      rotations = shuffleMCRRotations(rotations, rng);
-    }
-    static constexpr std::array MEASURED = {Pauli::X, Pauli::Y, Pauli::Z};
-    SmallVector<Pauli> measured;
-    for (unsigned q = 0; q < numQubits; ++q) {
-      measured.push_back(MEASURED.at(rng() % MEASURED.size()));
-    }
-
-    for (const auto& [standard, endpoint] : {
-             std::pair{true, false},
-             std::pair{false, true},
-             std::pair{true, true},
-         }) {
+    const MCRRandomProgram program = makeRandomMCRProgram(seed);
+    for (const auto& [standard, endpoint] : MCR_REWRITE_SETTINGS) {
       SCOPED_TRACE(testing::Message()
                    << "standard " << standard << ", endpoint " << endpoint);
-      auto moduleOp = buildMeasuredMCRProgram(&context, measured, rotations);
+      auto moduleOp = buildMeasuredMCRProgram(&context, program.measured,
+                                              program.rotations);
       ASSERT_TRUE(succeeded(verify(*moduleOp)));
       ASSERT_TRUE(succeeded(verifyNormalForm(*moduleOp)));
       auto counts =
@@ -1233,6 +1414,43 @@ TEST_F(MCRMergeTest, RandomProgramsKeepOutcomeDistribution) {
   EXPECT_GT(numStandardSteps, 0U);
   EXPECT_GT(numEndpointSteps, 0U);
   EXPECT_GT(numSplits, 0U);
+}
+
+// Single MCR merge steps keep layered normal form, remove the layers and wires
+// that they empty, and keep the outcome distribution, on Fig. 6, the split
+// cases, and the random programs. Absorption must keep the layers
+// consecutive, and the placement of the result of a rewrite must keep each
+// layer commuting.
+TEST_F(MCRMergeTest, StepsKeepLayeredNormalForm) {
+  size_t numSteps = 0;
+  for (const auto& [standard, endpoint] : MCR_REWRITE_SETTINGS) {
+    SCOPED_TRACE(testing::Message() << "Fig. 6, standard " << standard
+                                    << ", endpoint " << endpoint);
+    auto moduleOp = buildMeasuredMCRProgram(&context, makeMCRLetters("XZ"),
+                                            makeMCRFig6Rotations());
+    runMCRStepsChecked(*moduleOp, makeMCRMergeOptions(standard, endpoint),
+                       numSteps);
+    EXPECT_EQ(countMCRPi8Rotations(*moduleOp), 0U);
+  }
+  for (const MCRSplitCase& testCase : makeMCRSplitCases()) {
+    SCOPED_TRACE(testCase.name);
+    auto moduleOp = buildMeasuredMCRProgram(&context, testCase.measured,
+                                            testCase.rotations);
+    runMCRStepsChecked(*moduleOp, testCase.options, numSteps);
+  }
+  for (uint32_t seed = 0; seed < NUM_MCR_RANDOM_PROGRAMS; ++seed) {
+    SCOPED_TRACE(testing::Message() << "seed " << seed);
+    const MCRRandomProgram program = makeRandomMCRProgram(seed);
+    for (const auto& [standard, endpoint] : MCR_REWRITE_SETTINGS) {
+      SCOPED_TRACE(testing::Message()
+                   << "standard " << standard << ", endpoint " << endpoint);
+      auto moduleOp = buildMeasuredMCRProgram(&context, program.measured,
+                                              program.rotations);
+      runMCRStepsChecked(*moduleOp, makeMCRMergeOptions(standard, endpoint),
+                         numSteps);
+    }
+  }
+  EXPECT_GT(numSteps, 0U);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1261,17 +1479,29 @@ TEST_F(MCRMergeTest, RejectsUnsupportedInputWithoutChange) {
           })mlir",
       },
       {
-          .name = "layer",
+          .name = "operation between layers",
           .source = R"mlir(
-          func.func @main() -> i1 {
-            %q = qco.alloc : !qco.qubit
-            %q1 = pbc.layer (%a = %q) {
-              %a1 = pbc.ppr Z pi_8 %a : !qco.qubit
-              pbc.yield %a1 : !qco.qubit
-            } : {!qco.qubit} -> {!qco.qubit} loc("offending")
-            %q2, %m = pbc.ppm X %q1 : !qco.qubit
-            qco.sink %q2 : !qco.qubit
-            return %m : i1
+          func.func @main() -> (i1, i1) {
+            %c0 = arith.constant 0 : index
+            %c1 = arith.constant 1 : index
+            %r = qtensor.alloc(%c1) : tensor<1x!qco.qubit>
+            %a = qco.alloc : !qco.qubit
+            %a1 = pbc.layer (%x = %a) {
+              %x1 = pbc.ppr Z pi_8 %x : !qco.qubit
+              pbc.yield %x1 : !qco.qubit
+            } : {!qco.qubit} -> {!qco.qubit}
+            %r1, %b = qtensor.extract %r[%c0] : tensor<1x!qco.qubit>
+                loc("offending")
+            %a2, %b1 = pbc.layer (%x = %a1, %y = %b) {
+              %x1, %y1 = pbc.ppr XX pi_8 %x, %y : !qco.qubit, !qco.qubit
+              pbc.yield %x1, %y1 : !qco.qubit, !qco.qubit
+            } : {!qco.qubit, !qco.qubit} -> {!qco.qubit, !qco.qubit}
+            %a3, %m0 = pbc.ppm Z %a2 : !qco.qubit
+            %b2, %m1 = pbc.ppm Z %b1 : !qco.qubit
+            qco.sink %a3 : !qco.qubit
+            %r2 = qtensor.insert %b2 into %r1[%c0] : tensor<1x!qco.qubit>
+            qtensor.dealloc %r2 : tensor<1x!qco.qubit>
+            return %m0, %m1 : i1, i1
           })mlir",
       },
       {
@@ -1302,6 +1532,27 @@ TEST_F(MCRMergeTest, RejectsUnsupportedInputWithoutChange) {
     expectMCRMergeError(*moduleOp);
     EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *original));
   }
+}
+
+// Layers in layered normal form are accepted input. A layer that holds the
+// fixed point and allows no merge stays unchanged.
+TEST_F(MCRMergeTest, AcceptsLayeredInput) {
+  auto moduleOp = parseSourceString<ModuleOp>(R"mlir(
+    func.func @main() -> i1 {
+      %q = qco.alloc : !qco.qubit
+      %q1 = pbc.layer (%a = %q) {
+        %a1 = pbc.ppr Z pi_8 %a : !qco.qubit
+        pbc.yield %a1 : !qco.qubit
+      } : {!qco.qubit} -> {!qco.qubit}
+      %q2, %m = pbc.ppm X %q1 : !qco.qubit
+      qco.sink %q2 : !qco.qubit
+      return %m : i1
+    })mlir",
+                                              &context);
+  ASSERT_TRUE(moduleOp);
+  OwningOpRef<ModuleOp> original = moduleOp->clone();
+  runMCRMergePass(*moduleOp, "");
+  EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *original));
 }
 
 // The option rewrites accepts only the names of the two rewrites.

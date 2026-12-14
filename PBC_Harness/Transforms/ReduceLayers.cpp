@@ -133,6 +133,14 @@ static bool canAbsorbOnQubits(PPROp rotation) {
 PPROp mergeRotationGroup(ArrayRef<PPROp> members, const AngleSum& sum,
                          RewriterBase& rewriter) {
   assert(members.size() >= 2 && "a merge needs two rotations");
+  assert(llvm::all_of(members,
+                      [](PPROp member) {
+                        Operation* parent = member->getParentOp();
+                        return isa<func::FuncOp>(isa<LayerOp>(parent)
+                                                     ? parent->getParentOp()
+                                                     : parent);
+                      }) &&
+         "each member is in a function body or in a layer body there");
   PPROp first = members.front();
   const Location loc = rewriter.getFusedLoc(llvm::map_to_vector(
       members, [](PPROp member) { return member.getLoc(); }));
@@ -156,25 +164,22 @@ PPROp mergeRotationGroup(ArrayRef<PPROp> members, const AngleSum& sum,
     clifford = emit(*sum.clifford);
   }
   rewriter.replaceOp(first, qubits);
-  // Every rotation between the members commutes with their axis.
+  // Every rotation between the members commutes with their axis. Each member
+  // is replaced in its own block.
   for (PPROp member : members.drop_front()) {
     rewriter.replaceOp(member, member.getQubitsIn());
   }
   return clifford;
 }
 
-LogicalResult reduceLayersInPlace(func::FuncOp func, RewriterBase& rewriter,
-                                  LayerReductionCounts& counts) {
-  counts = LayerReductionCounts();
+LogicalResult mergeWithinLayers(func::FuncOp func, RewriterBase& rewriter,
+                                LayerReductionCounts& counts) {
   bool negates = false;
-  for (bool first = true;; first = false) {
-    auto layering = computeRotationLayering(func);
+  bool merged = false;
+  while (true) {
+    auto layering = computeRotationLayering(func, LayeringKind::Explicit);
     if (failed(layering)) {
       return failure();
-    }
-    if (first) {
-      counts.numRotationsBefore = layering->rotations.size();
-      counts.numLayersBefore = layering->layers.size();
     }
     // Decide every merge before any change: a merge does not change where
     // the qubits of another group end.
@@ -193,13 +198,12 @@ LogicalResult reduceLayersInPlace(func::FuncOp func, RewriterBase& rewriter,
       }
       merges.emplace_back(std::move(members), std::move(sum));
     }
+    counts.numSkippedMerges = skipped;
     if (merges.empty()) {
-      counts.numRotationsAfter = layering->rotations.size();
-      counts.numLayersAfter = layering->layers.size();
-      counts.numSkippedMerges = skipped;
       break;
     }
 
+    // The sums stay in the layers of their groups.
     SmallVector<PPROp> cliffords;
     for (const auto& [members, sum] : merges) {
       negates = negates != sum.negates;
@@ -208,15 +212,19 @@ LogicalResult reduceLayersInPlace(func::FuncOp func, RewriterBase& rewriter,
       }
     }
     counts.numMerges += merges.size();
+    merged = true;
     if (failed(absorbCliffordRotations(cliffords, rewriter))) {
       return failure();
     }
   }
 
+  if (merged) {
+    pruneLayers(func, rewriter);
+  }
   if (negates) {
     // A global phase commutes with every operation. At the start of the
-    // body, it lies outside the range of operations that reordering moves,
-    // and between no Clifford rotation and its next operation.
+    // body, it lies before every layer and between no Clifford rotation and
+    // its next operation.
     rewriter.setInsertionPointToStart(&func.getBody().front());
     qco::GPhaseOp::create(rewriter, func.getLoc(), std::numbers::pi);
   }
@@ -227,14 +235,45 @@ LogicalResult reduceLayersInPlace(func::FuncOp func, RewriterBase& rewriter,
 /// a step fails.
 static LogicalResult reduce(func::FuncOp func, LayerReductionCounts& counts) {
   IRRewriter rewriter(func.getContext());
-  inlineLayers(func, rewriter);
-  if (failed(verifyNormalForm(func))) {
+  auto grouped = ensureLayeredNormalForm(func, rewriter);
+  if (failed(grouped)) {
     return failure();
   }
-  if (failed(reduceLayersInPlace(func, rewriter, counts))) {
+  counts.numRegroups = *grouped ? 1 : 0;
+  // Grouping changes neither the rotations nor their fixed point.
+  auto before = computeRotationLayering(func);
+  if (failed(before)) {
     return failure();
   }
-  assert(succeeded(verifyNormalForm(func)) && "the result is in normal form");
+  counts.numRotationsBefore = before->rotations.size();
+  counts.numLayersBefore = before->layers.size();
+
+  // Merge within the layers of the IR, and regroup only when no merge
+  // applies. Each merge removes a non-Clifford rotation, and a regroup that
+  // changes the IR follows a merge, except for the first one, so the loop
+  // ends. It stops at the fixed point, where no merge applies.
+  while (true) {
+    if (failed(mergeWithinLayers(func, rewriter, counts))) {
+      return failure();
+    }
+    auto regrouped = regroupLayers(func, rewriter);
+    if (failed(regrouped)) {
+      return failure();
+    }
+    if (!*regrouped) {
+      break;
+    }
+    ++counts.numRegroups;
+  }
+
+  auto after = computeRotationLayering(func, LayeringKind::Explicit);
+  if (failed(after)) {
+    return failure();
+  }
+  counts.numRotationsAfter = after->rotations.size();
+  counts.numLayersAfter = after->layers.size();
+  assert(succeeded(verifyLayeredNormalForm(func)) &&
+         "the result is in layered normal form");
   return success();
 }
 
@@ -273,6 +312,7 @@ protected:
       numLayersAfter += counts->numLayersAfter;
       numMerges += counts->numMerges;
       numSkippedMerges += counts->numSkippedMerges;
+      numRegroups += counts->numRegroups;
     }
     if (!succeededAll) {
       signalPassFailure();

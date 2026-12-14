@@ -68,7 +68,7 @@ NB_MODULE(_pbc_harness, m) {
       "Args:\n"
       "    qasm: The OpenQASM program.\n"
       "    stage: The last stage to run. It must be a PBC stage: ``pbc``, "
-      "``absorbed``, ``reduced``, or ``layers``.\n"
+      "``absorbed``, ``layers``, ``reduced``, or ``mcr``.\n"
       "    simplify: Run canonicalize and CSE in each stage, as "
       "``--simplify`` does.\n"
       "\n"

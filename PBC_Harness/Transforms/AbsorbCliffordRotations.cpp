@@ -17,6 +17,7 @@
 #include "IR/PBCOps.h"
 #include "Transforms/CliffordAbsorption.h"
 #include "Transforms/Passes.h"
+#include "Transforms/RotationMotion.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -445,43 +446,6 @@ static PPROp moveRotationPast(PPROp rotation, OpTy next,
   // driver retry the operations that define its operands.
   rewriter.replaceOp(rotation, moved.getQubitsOut());
   return moved;
-}
-
-/// Replaces @p layer with a layer on @p operands that has the same members.
-///
-/// The new layer keeps the wires of @p layer that are not in @p removed, in
-/// their order, and adds one wire at the end for each further value of
-/// @p operands. @p operands starts with the operands of the kept wires. A
-/// removed wire must pass its block argument directly to `pbc.yield`, so its
-/// result is replaced with its operand. The body moves without a copy.
-///
-/// \returns The new layer. Its results replace those of the kept wires.
-static LayerOp rebuildLayer(LayerOp layer, ValueRange operands,
-                            const BitVector& removed, RewriterBase& rewriter) {
-  Block* body = layer.getBody();
-  Operation* yield = body->getTerminator();
-  rewriter.modifyOpInPlace(yield, [&] { yield->eraseOperands(removed); });
-  body->eraseArguments(removed);
-  for (Value operand : operands.drop_front(body->getNumArguments())) {
-    BlockArgument argument =
-        body->addArgument(operand.getType(), operand.getLoc());
-    rewriter.modifyOpInPlace(yield, [&] {
-      yield->insertOperands(yield->getNumOperands(), argument);
-    });
-  }
-
-  rewriter.setInsertionPoint(layer);
-  auto rebuilt =
-      LayerOp::create(rewriter, layer.getLoc(), TypeRange(operands), operands);
-  rewriter.inlineRegionBefore(layer.getRegion(), rebuilt.getRegion(),
-                              rebuilt.getRegion().end());
-  SmallVector<Value> replacements;
-  auto result = rebuilt.getQubitsOut().begin();
-  for (auto [i, operand] : llvm::enumerate(layer.getQubitsIn())) {
-    replacements.push_back(removed.test(i) ? operand : Value(*result++));
-  }
-  rewriter.replaceOp(layer, replacements);
-  return rebuilt;
 }
 
 /// Moves @p rotation into @p layer, to the start of its body.

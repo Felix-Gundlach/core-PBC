@@ -38,8 +38,9 @@ the stage before it:
 | `qco`          | `qc-to-qco`                                  | `qco`       |
 | `pbc`          | `qco-to-pbc`, `normalize-global-phases`      | `pbc`       |
 | `absorbed`     | `pbc-absorb-clifford-rotations`              | `absorbed`  |
-| `reduced`      | `pbc-reduce-layers`                          | `reduced`   |
 | `layers`       | `pbc-group-layers`                           | `layers`    |
+| `reduced`      | `pbc-reduce-layers`                          | `reduced`   |
+| `mcr`          | `pbc-mcr-merge`                              | `mcr`       |
 
 `--emit` takes a comma-separated list of outputs:
 
@@ -51,25 +52,25 @@ the stage before it:
 | `json`             | Circuit of each PBC stage that ran in `outputs/<stem>-output.pbc.json`               |
 | `qasm`             | Each stage that ran as an OpenQASM 3 gate circuit in `outputs/<stem>-output.qasm`    |
 
-`<dialect>` is `qc`, `qco`, or `pbc`; the `absorbed`, `reduced`, and `layers`
-stages write `<stem>-output.pbc.mlir`. The `reduced` and `layers` stages also
-print the statistics of their pass and the counts of `pbc::summarizeLayers` for
-each function to stderr, so stdout keeps only the IR. `json` writes nothing for
-the `qc` and `qco` stages; see [Qiskit circuits](#qiskit-circuits) and
-[OpenQASM circuits](#openqasm-circuits). Before the first stage, the harness
-deletes the `.mlir`, `.dot`, `.png`, `.pbc.json`, and `.qasm` files of all
-stages, so `outputs` contains only the files of the current run. If a stage
-fails, the files of the stages before it remain. Files always go to
-`PBC_Harness/outputs`. It is excluded from Git locally through
-`.git/info/exclude`.
+`<dialect>` is `qc`, `qco`, or `pbc`; the `absorbed`, `layers`, `reduced`, and
+`mcr` stages write `<stem>-output.pbc.mlir`. The `layers`, `reduced`, and `mcr`
+stages also print the statistics of their pass and the counts of
+`pbc::summarizeLayers` for each function to stderr, so stdout keeps only the IR.
+`json` writes nothing for the `qc` and `qco` stages; see
+[Qiskit circuits](#qiskit-circuits) and [OpenQASM circuits](#openqasm-circuits).
+Before the first stage, the harness deletes the `.mlir`, `.dot`, `.png`,
+`.pbc.json`, and `.qasm` files of all stages, so `outputs` contains only the
+files of the current run. If a stage fails, the files of the stages before it
+remain. Files always go to `PBC_Harness/outputs`. It is excluded from Git
+locally through `.git/info/exclude`.
 
 `.vscode/launch.json` has two launch configs for the harness. Both build it, run
 it under `gdb` with `--simplify --emit=stdout,file,dot`, and then run the task
 `pbc: render op graphs`:
 
 - `pbc-simple-setup (all stages)` runs all stages on the Bell program
-  (`--program=bell --stage=layers`), so `outputs` then contains the `.mlir` file
-  and the `.png` graph of each of the six stages.
+  (`--program=bell --stage=mcr`), so `outputs` then contains the `.mlir` file
+  and the `.png` graph of each of the seven stages.
 - `pbc-simple-setup (pick program)` asks for the program (Bell pair, Clifford+T,
   or an OpenQASM file), then for the name of a file in `inputs` without `.qasm`
   (default `example`), and then for the last stage. It passes them as
@@ -201,42 +202,65 @@ The body contains only rotations, and result `i` continues operand `i`. A valid
 layering also has only members with `k ≥ 3` that commute in pairs;
 `pbc::verifyLayers` checks this, because the commutation check is quadratic in
 the member count. Clifford members exist only while Clifford absorption moves
-them through the body. Passes that merge or reorder rotations work on flat IR
-and recompute the layers. `Transforms/RotationMotion.h` reorders the rotations
-of a function (`pbc::reorderRotations`), wraps contiguous rotations in a layer
-(`pbc::groupLayer`), inlines a layer, and splits a layer into consecutive
-layers, for example for a scheduler with hardware limits.
+them through the body. `Transforms/RotationMotion.h` reorders the rotations of a
+function (`pbc::reorderRotations`), wraps contiguous rotations in a layer
+(`pbc::groupLayer`), inlines a layer, splits a layer into consecutive layers,
+for example for a scheduler with hardware limits, and regroups a function into
+its fixed-point layers (`pbc::regroupLayers`).
 
-Three passes work on the layers:
+The `pbc.layer` operations are the working representation of the optimizations.
+A function is in _layered normal form_ (`pbc::verifyLayeredNormalForm` in
+`Analysis/NormalForm.h`) if it is in normal form, every rotation is a member of
+a layer, no other operation lies between two layers, and the layers are valid.
+The layers need not be the fixed point. `pbc::computeRotationLayering` with
+`LayeringKind::Explicit` reads these layers instead of computing the fixed
+point. The passes:
 
+- `pbc-group-layers` (`pbc::createGroupLayers()`) moves the rotations into the
+  fixed-point layer order and wraps each layer in a `pbc.layer`. Its output is
+  in layered normal form, and it keeps the unitary. If the layers already are
+  the fixed point, it changes nothing.
 - `pbc-reduce-layers` (`pbc::createReduceLayers()`) merges rotations with equal
-  axes in one layer, for example two π/8 rotations into a π/4 rotation, absorbs
-  the Clifford rotations of the sums into the measurements, and repeats this
-  until no merge applies. Its output is flat. It skips a merge with a Clifford
-  rotation if a qubit of the axis does not end after its measurements, for
-  example a function result. `pbc::reduceLayers` (`Transforms/ReduceLayers.h`)
-  runs it on one function and returns its counts.
-- `pbc-group-layers` (`pbc::createGroupLayers()`) moves the rotations into layer
-  order and wraps each layer in a `pbc.layer`. It keeps the unitary.
+  axes within each layer, for example two π/8 rotations into a π/4 rotation,
+  absorbs the Clifford rotations of the sums into the measurements, and removes
+  the layers that become empty. When no merge applies, it regroups the rotations
+  into the fixed-point layers, which can enable new merges, and stops when the
+  fixed point allows none. It skips a merge with a Clifford rotation if a qubit
+  of the axis does not end after its measurements, for example a function
+  result. `pbc::reduceLayers` (`Transforms/ReduceLayers.h`) runs it on one
+  function and returns its counts.
+- `pbc-mcr-merge` (`pbc::createMergeWithMCR()`) adds MCR merge steps to this
+  loop: it exchanges two pairs of π/8 rotations in adjacent layers when that
+  lets rotations with equal axes merge, and places the result into the
+  neighbouring layers or new layers. It regroups only when neither a merge nor a
+  step applies. `.agent/plans/pbc-mcr-merge.md` and
+  `.agent/plans/pbc-layered-optimization.md` record the design.
 - `pbc-inline-layers` (`pbc::createInlineLayers()`) removes the layers again.
 
-`pbc-reduce-layers` and `pbc-group-layers` inline the layers of a function and
-then expect it in normal form. They change a copy of each function and replace
-the function only if all steps succeed (`pbc::transformRotationsOnCopy` in
+`pbc-reduce-layers` and `pbc-mcr-merge` accept a function in layered normal form
+or a flat function in normal form whose rotations can be reordered
+(`pbc::checkReorderable`); they group the flat function first. Their output is
+in layered normal form with one fixed-point layer in each `pbc.layer`, so
+`pbc-group-layers` afterwards changes nothing. Other input, for example layers
+with an operation between them, fails without a change. `pbc-reduce-layers` and
+`pbc-group-layers` change a copy of each function and replace the function only
+if all steps succeed (`pbc::transformRotationsOnCopy` in
 `Transforms/RotationMotion.h`), so a failure leaves the function unchanged.
-`pbc-absorb-clifford-rotations` moves Clifford rotations through layers: a
-rotation enters a layer, moves past its members, and leaves it. A member that
-anticommutes with the rotation also acts on the rotation's other qubits, so the
-layer can act on more qubits. The layering stays valid but need not be the fixed
-point, so run `pbc-group-layers` again if that matters. The pass descriptions in
+`pbc-mcr-merge` works in place. `pbc-absorb-clifford-rotations` moves Clifford
+rotations through layers: a rotation enters a layer, moves past its members, and
+leaves it. A member that anticommutes with the rotation also acts on the
+rotation's other qubits, so the layer can act on more qubits. The layering stays
+valid but need not be the fixed point. The pass descriptions in
 `Transforms/Passes.td` are the reference.
 
 In the `clifford-t` program, Clifford absorption leaves six π/8 rotations. The
-two on `q[0]` have equal axes in one layer, so the `reduced` stage merges them
-and absorbs the π/4 sum into the measurements, which leaves four rotations. The
 naive partition of their order has three layers, and the `layers` stage groups
-them into two `pbc.layer` operations. The Bell program has no T gate, so its
-`reduced` and `layers` stages contain no rotation.
+them into two `pbc.layer` operations with four and two rotations. The two
+rotations on `q[0]` have equal axes and share the first layer, so the `reduced`
+stage merges them and absorbs the π/4 sum into the measurements, which leaves
+four rotations in two layers. The `mcr` stage finds no MCR merge step in these
+four rotations and keeps them. The Bell program has no T gate, so its `layers`,
+`reduced`, and `mcr` stages contain no rotation.
 
 ## Qiskit circuits
 
@@ -278,8 +302,9 @@ shows `R_XZ` with `q[1]` as argument 0. Qiskit reduces the global phase modulo
 
 For the `clifford-t` program, the circuit of the `pbc` stage without its
 measurements has the same `Operator`, including global phase, as the input
-program without its measurements, and the summary of the `layers` stage reports
-four π/8 rotations in two layers.
+program without its measurements. The summary of the `layers` stage reports six
+π/8 rotations in two layers, and those of the `reduced` and `mcr` stages report
+four in two layers.
 
 ## OpenQASM circuits
 
@@ -306,8 +331,8 @@ module. For a PBC stage, the copy runs `pbc-inline-layers`, `pbc-to-qco`, and
 `normalize-global-phases`; every stage after `qc` then runs `qco-to-qc`, and
 `qc::translateQCToOpenQASM3` writes `outputs/<stem>-output.qasm`. If a step
 fails, the harness reports the stage and exits with status 1. The lowered
-circuits are not optimized: in the `absorbed`, `reduced`, and `layers` stages, a
-measurement of `X` becomes `h`, `measure`, `h`, for example.
+circuits are not optimized: in the `absorbed`, `layers`, `reduced`, and `mcr`
+stages, a measurement of `X` becomes `h`, `measure`, `h`, for example.
 
 Qiskit 2.6.2 cannot load the files unchanged with `qasm3.loads_experimental`,
 and the alternative importer `qasm3.loads` needs `qiskit_qasm3_import`, which
@@ -328,9 +353,9 @@ accepts both statements. `load_lowered_qasm` in
 
 For the `clifford-t` program, the circuits of all stages load this way. The
 `pbc` stage without its measurements has the `Operator` of the `qc` stage,
-including global phase. The `absorbed`, `reduced`, and `layers` stages measure
-in the middle of the circuit and change the unitary by design, but have the
-outcome distribution of the `qc` stage. Their T counts are 6, 4, and 4.
+including global phase. The `absorbed`, `layers`, `reduced`, and `mcr` stages
+measure in the middle of the circuit and change the unitary by design, but have
+the outcome distribution of the `qc` stage. Their T counts are 6, 6, 4, and 4.
 
 ## Verification
 
@@ -406,20 +431,19 @@ The pattern of failing pairs shows where a defect is, and the script prints it:
 | `reference/json` and `json/qasm`      | Circuit JSON export or `pbc_to_qiskit.py`                                                     |
 | `reference/qasm` and `json/qasm`      | OpenQASM export: `pbc-to-qco`, `qco-to-qc`, or the translation to OpenQASM 3                  |
 
-Only the `pbc` stage keeps the unitary of the program. The `absorbed`,
-`reduced`, and `layers` stages measure in the middle of the circuit and keep
-only the outcome distribution, so `compare_circuits` raises `ValueError` for
-them. Programs with resets, classical control, or physical qubits such as `$0`
-fail in the harness, and the script reports its diagnostic. `Operator` needs
-memory that grows as `4^n` for `n` qubits, so keep the programs to about 12
-qubits.
+Only the `pbc` stage keeps the unitary of the program. The `absorbed`, `layers`,
+`reduced`, and `mcr` stages measure in the middle of the circuit and keep only
+the outcome distribution, so `compare_circuits` raises `ValueError` for them.
+Programs with resets, classical control, or physical qubits such as `$0` fail in
+the harness, and the script reports its diagnostic. `Operator` needs memory that
+grows as `4^n` for `n` qubits, so keep the programs to about 12 qubits.
 
 ## Tests
 
 `pbc-simple-setup` registers the dialect and runs the passes in its `absorbed`,
-`reduced`, and `layers` stages. The unit tests need `BUILD_MQT_CORE_TESTS`,
-which is on by default when MQT Core is the top-level project. Build and run
-them from the repository root:
+`layers`, `reduced`, and `mcr` stages. The unit tests need
+`BUILD_MQT_CORE_TESTS`, which is on by default when MQT Core is the top-level
+project. Build and run them from the repository root:
 
 ```bash
 cmake --build --preset release --target pbc-harness-unittests

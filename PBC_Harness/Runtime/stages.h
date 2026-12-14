@@ -24,7 +24,7 @@ namespace mlir::pbc::harness {
 ///
 /// The stages run in this order. Each stage starts from the IR of the stage
 /// before it. The value of a stage is its index in `STAGES`.
-enum class Stage : uint8_t { QC, QCO, PBC, Absorbed, Reduced, Layers };
+enum class Stage : uint8_t { QC, QCO, PBC, Absorbed, Layers, Reduced, MCR };
 
 /// The names that the output files of a stage use.
 struct StageInfo {
@@ -43,8 +43,9 @@ inline constexpr auto STAGES = std::to_array<StageInfo>({
     {.name = "qco", .dialect = "qco"},
     {.name = "pbc", .dialect = "pbc"},
     {.name = "absorbed", .dialect = "pbc"},
-    {.name = "reduced", .dialect = "pbc"},
     {.name = "layers", .dialect = "pbc"},
+    {.name = "reduced", .dialect = "pbc"},
+    {.name = "mcr", .dialect = "pbc"},
 });
 
 /// Returns the information of @p stage.

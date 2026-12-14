@@ -1,7 +1,9 @@
-OPENQASM 2.0;
-include "qelib1.inc";
+OPENQASM 3.0;
+include "stdgates.inc";
 // arXiv:2509.20052 Fig.6/8 input: R_XX,R_YY,R_XY,R_YX,R_XX,R_YY,R_XY,R_YX all at pi/4 (T-count 8)
-qreg q[2];
+qubit[2] q;
+bit[2] c;
+
 h q[0];
 h q[1];
 cx q[0],q[1];
@@ -74,3 +76,5 @@ cx q[0],q[1];
 h q[0];
 s q[0];
 h q[1];
+
+c = measure q;

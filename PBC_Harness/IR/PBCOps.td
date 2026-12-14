@@ -217,6 +217,17 @@ def LayerOp
     order of commuting members gives the same operator, so transformations may
     reorder, merge, or split the members. An empty body is the identity.
 
+    Layers are the working representation of the layer optimizations of the
+    harness. `pbc-group-layers` creates them in layered normal form
+    (`pbc::verifyLayeredNormalForm` in `Analysis/NormalForm.h`): every
+    rotation is a member of a layer, and the layers are consecutive.
+    `pbc-reduce-layers` and `pbc-mcr-merge` merge rotations within a layer,
+    split layers, and move rotations between neighbouring layers in place;
+    the layers they leave need not have the fewest layers. Consumers such as
+    schedulers, resource estimates, and exports read the same operations, and
+    consecutive layers can also be a schedule that splits a layer for hardware
+    limits.
+
     Operands and results are qubits. Block argument `i` and result `i`
     continue operand `i`, and operand `i` of `pbc.yield` must continue block
     argument `i` through the members. The body cannot capture a qubit from

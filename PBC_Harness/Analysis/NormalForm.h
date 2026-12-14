@@ -51,4 +51,34 @@ namespace mlir::pbc {
 /// \returns Success if every function is in normal form.
 [[nodiscard]] LogicalResult verifyNormalForm(Operation* root);
 
+/// Check that every function under @p root is in layered normal form.
+///
+/// Layered normal form is the contract between the passes that work on the
+/// layers of a function: `pbc-group-layers` produces it, and
+/// `pbc-reduce-layers` and `pbc-mcr-merge` change the layers in place and keep
+/// it. A function body is in layered normal form if:
+///
+/// 1. it is in PBC normal form (`verifyNormalForm`);
+/// 2. every `pbc.ppr` is a member of a `pbc.layer` directly in the body;
+/// 3. no operation lies between two `pbc.layer` operations in block order;
+/// 4. the members of each layer are non-Clifford rotations that commute in
+///    pairs (`pbc::verifyLayers`).
+///
+/// The layers need not be the fewest layers of the rotations, which
+/// `pbc::computeRotationLayering` computes. Because no other operation lies
+/// between two layers, inlining the layers makes all rotations contiguous,
+/// and a pass can split a layer and move rotations between neighbouring
+/// layers without moving other operations.
+///
+/// Reports the first violation as a diagnostic and does not change the IR:
+/// the diagnostics of `verifyNormalForm`, an error on the first rotation
+/// outside a layer or on the first operation between two layers, or the
+/// diagnostics of `pbc::verifyLayers`. The cost is that of `verifyNormalForm`
+/// plus `O(m² · w/64)` for each layer with `m` members on `w` qubits.
+///
+/// \param root Operation whose nested functions are checked, usually a module
+///             or a function.
+/// \returns Success if every function is in layered normal form.
+[[nodiscard]] LogicalResult verifyLayeredNormalForm(Operation* root);
+
 } // namespace mlir::pbc

@@ -35,6 +35,11 @@ namespace mlir::pbc {
 /// order of the rotations. This is the partition of Litinski's "A Game of
 /// Surface Codes" (arXiv:1808.02892, Sec. 1).
 ///
+/// `computeRotationLayering` computes one of two layerings (`LayeringKind`):
+/// the fixed point of Litinski's greedy algorithm, or the layers that the
+/// `pbc.layer` operations of the function hold. Only `layerOf`, `layers`, and
+/// `layerOps` depend on the kind.
+///
 /// Layer numbers count from 0. Rotation indices refer to `rotations`.
 struct RotationLayering {
   /// The rotations in program order: the rotations directly in the function
@@ -51,50 +56,82 @@ struct RotationLayering {
   /// order. A rotation joins the current layer if it commutes with every
   /// rotation in it, and otherwise starts a new layer.
   SmallVector<unsigned> naiveLayerOf;
-  /// The layer of each rotation at the fixed point of Litinski's greedy
-  /// algorithm: the number of rotations in the longest chain of anticommuting
-  /// rotations that ends at the rotation, minus one.
+  /// The layer of each rotation. At the fixed point of Litinski's greedy
+  /// algorithm, this is the number of rotations in the longest chain of
+  /// anticommuting rotations that ends at the rotation, minus one. In the
+  /// explicit layering, it is the index of the `pbc.layer` of the rotation in
+  /// block order.
   SmallVector<unsigned> layerOf;
-  /// The rotations of each fixed-point layer, in program order.
+  /// The rotations of each layer, in program order. An explicit layer without
+  /// members is empty.
   SmallVector<SmallVector<unsigned>> layers;
+  /// The `pbc.layer` operation of each explicit layer, in block order. Empty
+  /// for the fixed point.
+  SmallVector<LayerOp> layerOps;
   /// The number of naive layers.
   unsigned numNaiveLayers = 0;
   /// The number of wires.
   unsigned numWires = 0;
 };
 
-/// Computes the naive and the fixed-point layering of the rotations of
-/// @p func.
+/// The layering that `computeRotationLayering` computes.
+enum class LayeringKind : uint8_t {
+  /// The fixed point of Litinski's greedy algorithm, which has the fewest
+  /// layers of any layering of the rotations.
+  FixedPoint,
+  /// The layers that the `pbc.layer` operations of the function hold.
+  Explicit,
+};
+
+/// Computes the naive partition and a layering of the rotations of @p func.
 ///
-/// The fixed point of Litinski's greedy algorithm has the fewest layers of
-/// any layering of the given rotations, and it depends only on which pairs
-/// anticommute and on their order, not on the order of commuting rotations.
-/// One pass in program order computes it: the layer of a rotation is one more
-/// than the largest layer of an earlier rotation that anticommutes with it, or
-/// 0 if there is none.
+/// With `LayeringKind::FixedPoint`, the layering is the fixed point of
+/// Litinski's greedy algorithm. It has the fewest layers of any layering of
+/// the given rotations, and it depends only on which pairs anticommute and on
+/// their order, not on the order of commuting rotations. One pass in program
+/// order computes it: the layer of a rotation is one more than the largest
+/// layer of an earlier rotation that anticommutes with it, or 0 if there is
+/// none.
+///
+/// With `LayeringKind::Explicit`, every rotation must be a member of a
+/// `pbc.layer`. The layers are the `pbc.layer` operations in block order,
+/// each with its members in body order, and `layerOps` holds the operations.
+/// The function does not check that the members commute; the result is a
+/// valid layering if the layers pass `pbc::verifyLayers`, as in layered
+/// normal form (`pbc::verifyLayeredNormalForm`). Optimizations that work on
+/// the layers of the IR, such as `pbc-reduce-layers` and `pbc-mcr-merge`,
+/// read this layering.
 ///
 /// Every `pbc.ppr` counts, whatever its angle exponent. Measurements and other
 /// operations do not constrain the layering. The layering is therefore a valid
 /// execution order only if no measurement precedes a rotation on its qubits,
 /// as in PBC normal form (`pbc::verifyNormalForm`).
 ///
-/// The cost is at most `O(Σ_w m_w² · W/64)`, where `m_w` is the number of
-/// rotations with a letter other than I on wire `w` and `W` is the number of
-/// wires.
+/// Both kinds share one scan, which computes the products, the per-wire
+/// lists, and the naive partition. Its cost is at most `O(Σ_w m_w² · W/64)`,
+/// where `m_w` is the number of rotations with a letter other than I on wire
+/// `w` and `W` is the number of wires.
 ///
 /// \returns The layering, which is empty for a declaration. Fails with a
 ///          diagnostic if the body has more than one block, if a rotation is
-///          in a region other than the body or a `pbc.layer` in the body, or
-///          if a wire cannot be tracked (see `WireNumbering`).
+///          in a region other than the body or a `pbc.layer` in the body, if
+///          a wire cannot be tracked (see `WireNumbering`), or, for the
+///          explicit layering, if a rotation is not a member of a
+///          `pbc.layer`.
 [[nodiscard]] FailureOr<RotationLayering>
-computeRotationLayering(func::FuncOp func);
+computeRotationLayering(func::FuncOp func,
+                        LayeringKind kind = LayeringKind::FixedPoint);
 
 /// Returns the groups of rotations that share a layer and an axis.
 ///
 /// Two rotations have the same axis if they have equal letters on equal
-/// wires, ignoring the letter I, their signs, and their angles. Such rotations
-/// can be combined into one rotation by the sum of their angles: they share a
-/// layer exactly when no rotation between them anticommutes with the axis.
+/// wires, ignoring the letter I, their signs, and their angles. Rotations of
+/// one group can be combined into one rotation by the sum of their angles,
+/// because every rotation between them in program order is in the same layer
+/// and commutes with the axis. At the fixed point, two rotations with the same
+/// axis share a layer exactly when no rotation between them anticommutes with
+/// the axis, so the groups are all groups that TMerge can merge. In the
+/// explicit layering, the groups are those within one `pbc.layer`.
 ///
 /// \returns The groups of at least two rotations, ordered by layer and then by
 ///          their first rotation. Each group lists its rotations in program

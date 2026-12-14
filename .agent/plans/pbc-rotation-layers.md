@@ -2,6 +2,9 @@
 
 Status: complete. Validated locally; no hosted CI builds the harness. The items
 under [Limitations and follow-ups](#limitations-and-follow-ups) are open.
+[pbc-layered-optimization.md](pbc-layered-optimization.md) later made the
+`pbc.layer` operations the state of reduction and changed decisions 1, 5, 9, 12,
+and 13; this record describes the result.
 
 ## Outcome and scope
 
@@ -29,12 +32,13 @@ any angle. [References](#references) lists the cited papers.
    of a function when the new order exchanges only commuting rotations.
    `pbc::groupLayer`, `pbc::inlineLayer`, and `pbc::splitLayer` create, remove,
    and split `pbc.layer` operations.
-3. **Reduce and group.** `pbc-reduce-layers` merges rotations with equal axes
-   within a layer and absorbs the Clifford remainders until no merge applies;
-   its output is flat. `pbc-group-layers` moves the rotations into layer order
-   and wraps each layer in a `pbc.layer`. `pbc-inline-layers` flattens layers
-   again. `pbc-simple-setup` runs reduction in the stage `reduced` and grouping
-   in the stage `layers`, after absorption.
+3. **Reduce and group.** `pbc-group-layers` moves the rotations into layer order
+   and wraps each layer in a `pbc.layer`. `pbc-reduce-layers` merges rotations
+   with equal axes within the layers and absorbs the Clifford remainders until
+   no merge applies; it works on the `pbc.layer` operations and its output is
+   grouped ([pbc-layered-optimization.md](pbc-layered-optimization.md)).
+   `pbc-inline-layers` flattens layers again. `pbc-simple-setup` runs grouping
+   in the stage `layers` and reduction in the stage `reduced`, after absorption.
 
 The input is a function in PBC normal form (`pbc::verifyNormalForm`). Grouping
 also needs the dependence condition of decision 8. Out of scope: splitting
@@ -178,16 +182,14 @@ Read on 3 December 2026.
 
 ## Decisions
 
-1. **Optimize flat, group explicitly.** Passes that change rotations work on
-   flat IR, and the analysis computes the layering on demand. `pbc.layer` groups
-   the rotations of one layer for consumers that need explicit layers, such as
-   schedulers, resource estimates, exports, and visualization.
-   `pbc-group-layers` creates layers, and `pbc-inline-layers` removes them.
-   Absorption, merging, and cross-layer rewrites such as MCR change axes and
-   move rotations between layers, which is simple on flat IR and would otherwise
-   require keeping layer bodies consistent. Recomputing the fixed point loses
-   nothing, because it depends only on the rotations. Catalyst splits the work
-   the same way.
+1. **Explicit layers.** `pbc.layer` groups the rotations of one layer.
+   `pbc-group-layers` creates layers, and `pbc-inline-layers` removes them. This
+   record first decided to optimize on flat IR and to group only for consumers,
+   as Catalyst does. [pbc-layered-optimization.md](pbc-layered-optimization.md)
+   replaced that decision: the `pbc.layer` operations are now the state that
+   `pbc-reduce-layers` and `pbc-mcr-merge` change in place, and consumers such
+   as schedulers, resource estimates, exports, and visualization read the same
+   operations.
 
    Rejected: flat IR only, which cannot represent a scheduler's sub-layers or a
    chosen grouping. Rejected: a discardable `pbc.layer = n` attribute on each
@@ -270,8 +272,9 @@ Read on 3 December 2026.
    | -------------------------------------------- | ---------- | ------------------------------------------------------------------------------ | ------- |
    | `qco-to-pbc`                                 | QCO input  | not applicable                                                                 | flat    |
    | `pbc-absorb-clifford-rotations`              | supported  | moves Clifford rotations through the layers                                    | grouped |
-   | `pbc-reduce-layers`                          | supported  | inlines the layers first                                                       | flat    |
-   | `pbc-group-layers`                           | supported  | inlines the layers first and recomputes them                                   | grouped |
+   | `pbc-reduce-layers`                          | groups it  | requires layered normal form; merges within the layers                         | grouped |
+   | `pbc-mcr-merge`                              | groups it  | requires layered normal form; changes the layers of each step                  | grouped |
+   | `pbc-group-layers`                           | supported  | keeps fixed-point layers; otherwise inlines and recomputes them                | grouped |
    | `pbc-inline-layers`                          | no change  | inlines every layer                                                            | flat    |
    | `pbc::verifyNormalForm`                      | supported  | treats a layer like a rotation: no layer after a measurement                   | none    |
    | `pbc::verifyLayers`                          | succeeds   | checks that the members are non-Clifford and commute                           | none    |
@@ -282,6 +285,11 @@ Read on 3 December 2026.
    the layer valid only if it commutes with the later members, as the remainder
    of a merge does. The layers then pass `verifyLayers`, but they need not be
    the fixed point; run `pbc-group-layers` again if it matters.
+
+   `pbc-reduce-layers` and `pbc-mcr-merge` group flat input only if it passes
+   `checkReorderable` (decision 8), and accept grouped input only in layered
+   normal form: every rotation in a layer and no other operation between two
+   layers ([pbc-layered-optimization.md](pbc-layered-optimization.md)).
 
 6. **Shared wire identity and symplectic products.** `WireNumbering` moved from
    `NormalForm.cpp` to `Analysis/Wires.{h,cpp}`. It numbers wires densely in
@@ -340,33 +348,37 @@ Read on 3 December 2026.
      group again, in linear time.
 
 9. **Reduction and grouping are separate passes without options.** A pipeline
-   can merge without grouping, or group rotations that another pass changed.
-   Both passes inline existing layers and check normal form first.
-   - `pbc-reduce-layers` repeats: compute the layering, merge every group
-     (decision 10), absorb the Clifford remainders (decision 11). It stops when
-     an iteration merges nothing; each iteration removes a non-Clifford
-     rotation, so the loop ends. A merge replaces the first member in place and
-     removes the others, so the pass moves no rotation and needs no dependence
-     condition. A register round trip between two members is part of one wire; a
-     merge with a Clifford part is skipped there, because the insert does not
-     end the qubit.
+   can group rotations that another pass changed, or reduce them.
+   [pbc-layered-optimization.md](pbc-layered-optimization.md) defines how
+   reduction works on the layers; the merge rules of decisions 10 and 11 are
+   unchanged.
+   - `pbc-reduce-layers` groups flat input, then merges within the layers of the
+     IR (`mergeWithinLayers`): every group with one axis in a layer (decision
+     10), followed by the absorption of the Clifford remainders (decision 11).
+     When no merge applies, it regroups to the fixed point and stops if that
+     changes nothing. A merge replaces the first member in place and removes the
+     others, so it moves no rotation. A merge with a Clifford part is skipped
+     where an axis qubit does not end after its measurements.
    - `pbc-group-layers` checks the dependence condition, reorders the rotations
-     by layer, keeping block order within a layer, and wraps each layer.
+     by layer, keeping block order within a layer, and wraps each layer
+     (`regroupLayers`). It changes nothing if the layers already are the fixed
+     point.
    - Statistics: `pbc-reduce-layers` counts rotations and fixed-point layers
-     before and after, merges, and skipped merges; `pbc-group-layers` counts
-     naive and fixed-point layers. Together they separate the effect of
-     compaction from that of merging. LLVM counts statistics only with
-     `LLVM_ENABLE_STATS`, which holds for the harness build (`-UNDEBUG` against
-     an LLVM with assertions). `pbc::reduceLayers` returns the counts of one
-     function in every build.
-   - Guarantees: the result of `pbc-reduce-layers` is flat, in normal form, and
-     has no two rotations with equal axes in one layer, except in skipped groups
-     and in groups whose sum needs as many non-Clifford rotations as the group,
-     such as π/8 + π/32. Rotation and layer counts never grow, and measurement
-     outcomes and their probabilities stay the same. The result of
-     `pbc-group-layers` passes `verifyNormalForm` and `verifyLayers`, holds one
-     fixed-point layer in each `pbc.layer`, and keeps the exact unitary. A
-     second run of either pass changes nothing.
+     before and after, merges, skipped merges, and regroupings;
+     `pbc-group-layers` counts naive and fixed-point layers. Together they
+     separate the effect of compaction from that of merging. LLVM counts
+     statistics only with `LLVM_ENABLE_STATS`, which holds for the harness build
+     (`-UNDEBUG` against an LLVM with assertions). `pbc::reduceLayers` returns
+     the counts of one function in every build.
+   - Guarantees: the result of `pbc-reduce-layers` is in layered normal form
+     with one fixed-point layer in each `pbc.layer`, and has no two rotations
+     with equal axes in one layer, except in skipped groups and in groups whose
+     sum needs as many non-Clifford rotations as the group, such as π/8 + π/32.
+     Rotation and layer counts never grow, and measurement outcomes and their
+     probabilities stay the same. The result of `pbc-group-layers` passes
+     `verifyNormalForm` and `verifyLayers`, holds one fixed-point layer in each
+     `pbc.layer`, and keeps the exact unitary. A second run of either pass, and
+     `pbc-group-layers` after `pbc-reduce-layers`, changes nothing.
 
 10. **Merge arithmetic is exact.** The description of `pbc-reduce-layers` in
     `Passes.td` states the rule: the sum `n·π/2^K` of a group, with `n` taken
@@ -402,17 +414,23 @@ Read on 3 December 2026.
 
 12. **The passes change a function only on success.** `transformRotationsOnCopy`
     runs a pass's steps on a clone of each function with rotations or layers and
-    moves the clone's body into the original only when every step succeeds. Both
-    passes need it, because both inline layers before checking their input, and
-    absorption can be blocked after a partial merge, for example by the
-    memory-effect order of the operations that move with a rotation.
+    moves the clone's body into the original only when every step succeeds.
+    `pbc-reduce-layers` needs it, because absorption can be blocked after a
+    partial merge, for example by the memory-effect order of the operations that
+    move with a rotation. Both passes check their input before any change:
+    `pbc-group-layers` through `regroupLayers`, which counts each layer as a
+    rotation on its qubits in the dependence check, and `pbc-reduce-layers`
+    through `ensureLayeredNormalForm`.
 
-13. **Harness stages.** `pbc-simple-setup` runs `pbc-reduce-layers` in the stage
-    `reduced` and `pbc-group-layers` in the stage `layers`. Both print pass
-    statistics and `summarizeLayers` to stderr, so stdout keeps only the IR, and
-    write `reduced-output.pbc.mlir` and `layers-output.pbc.mlir`.
-    `--program=clifford-t` selects a three-qubit Clifford+T program instead of
-    the Bell pair, followed by measurements of all qubits:
+13. **Harness stages.** `pbc-simple-setup` runs `pbc-group-layers` in the stage
+    `layers` and then `pbc-reduce-layers` in the stage `reduced`, on the layers
+    of the stage before
+    ([pbc-layered-optimization.md](pbc-layered-optimization.md), decision 10).
+    Both print pass statistics and `summarizeLayers` to stderr, so stdout keeps
+    only the IR, and write `layers-output.pbc.mlir` and
+    `reduced-output.pbc.mlir`. `--program=clifford-t` selects a three-qubit
+    Clifford+T program instead of the Bell pair, followed by measurements of all
+    qubits:
 
     ```text
     h q[0]; t q[0]; cx q[0], q[1]; t q[0];
@@ -420,13 +438,13 @@ Read on 3 December 2026.
     t q[2]; h q[2]; t q[2];
     ```
 
-    After absorption it has six π/8 rotations. The two T gates on `q[0]` are `X`
-    rotations in one layer, which reduction merges into an absorbed π/4
-    rotation, leaving four. The T-H-T sequences on `q[1]` and `q[2]` need two
-    layers each; through the CNOT, the first rotation of the `q[1]` sequence
-    also acts on `q[0]`. The two sequences are independent, but the naive
-    partition of the program order takes three layers, and grouping packs them
-    into two.
+    After absorption it has six π/8 rotations. The T-H-T sequences on `q[1]` and
+    `q[2]` need two layers each; through the CNOT, the first rotation of the
+    `q[1]` sequence also acts on `q[0]`. The two sequences are independent, but
+    the naive partition of the program order takes three layers, and grouping
+    packs them into two. The two T gates on `q[0]` are `X` rotations in the
+    first layer, which reduction merges into an absorbed π/4 rotation, leaving
+    four rotations in two layers.
 
 ## Validation
 
@@ -443,20 +461,22 @@ Three oracles, each independent of the code it checks:
   fixed-point layers of `computeRotationLayering`.
 
 Every pass result must pass `verifyNormalForm` and `qco::verifyLinearity` and
-stay the same in a second run. Reduction results must be flat; grouping results
-must pass `verifyLayers` and hold one fixed-point layer in each `pbc.layer`. The
-outcome cases run reduction, then grouping, and check both; on the grouped
-result, reduction must give the same IR as `pbc-inline-layers`. Qubits of cases
-with Clifford remainders end with `qco.sink` or in a deallocated register, so
-the merge is not skipped.
+stay the same in a second run. Reduction and grouping results must pass
+`verifyLayeredNormalForm` and hold one fixed-point layer in each `pbc.layer`,
+and `pbc-group-layers` must not change a reduction result. The outcome cases run
+reduction on flat input and on the same program grouped and split into one layer
+per rotation, which must reach the same rotation counts
+([pbc-layered-optimization.md](pbc-layered-optimization.md#validation)). Qubits
+of cases with Clifford remainders end with `qco.sink` or in a deallocated
+register, so the merge is not skipped.
 
 Accepted cases:
 
 1. Workflow: the QCO circuit `h a; t a; cx a, b; t a` with both qubits measured,
-   through `qco-to-pbc`, `normalize-global-phases`, absorption, reduction, and
-   grouping. Both T gates become `X` rotations on `a` and merge; the T count
-   drops from 2 to 0, and the outcome distribution matches the absorbed program
-   and is not deterministic.
+   through `qco-to-pbc`, `normalize-global-phases`, absorption, and reduction.
+   Both T gates become `X` rotations on `a` and merge; the T count drops from 2
+   to 0, and the outcome distribution matches the absorbed program and is not
+   deterministic.
 2. Fig. 6, with and without the `I` letters: naive count 4, layers {1, 3, 5} and
    {2, 4, 6} as two `pbc.layer` operations, unitary kept. This is Litinski's
    published example and the contract for this exact shape.
@@ -472,7 +492,7 @@ Accepted cases:
    pair and turns `X` into `−Y`; round 2 cancels it against `Y`. T count 4 → 0.
 7. Mixed exponents: π/8 + π/16 gives π/4 and −π/16.
 8. Skipped merge: an equal-sign π/8 pair on a returned qubit gives one skipped
-   merge; grouping puts both rotations in one layer.
+   merge, and both rotations stay in one layer.
 9. Grouping: seven rotations on two returned qubits with four naive and three
    fixed-point layers of 3, 2, and 2 members; two `X` rotations that share a
    layer stay unmerged, the unitary is kept, and `pbc-inline-layers` gives layer
@@ -481,9 +501,10 @@ Accepted cases:
     (letters from `I`, `X`, `Y`, `Z`, `k ∈ {3, 4}`, both signs, a third repeated
     products). The analysis must match the literal loop; a random valid order
     and grouping must keep the unitary of the rotation-only variant; reduction
-    and grouping must keep the distribution of the measured variant and not
-    increase the counts. The generator uses `std::mt19937` with `rng() % n`, as
-    the absorption tests do.
+    of the measured variant, flat and split into one layer per rotation, must
+    keep the distribution, end in layered normal form, and not increase the
+    counts. The generator uses `std::mt19937` with `rng() % n`, as the
+    absorption tests do.
 
 Operation cases: custom and generic round trips of `pbc.layer`, including an
 empty layer; the verifier rejects a measurement, a captured qubit, swapped yield
@@ -493,12 +514,13 @@ before measurements and rejects a layer after one and a Clifford member.
 
 Rejected cases expect a diagnostic at `loc("offending")` and IR that
 `areModulesStructurallyEquivalent` finds unchanged: a Clifford rotation after a
-layer that only the copy inlines (both passes); a register round trip between
-two anticommuting rotations and an allocation after a `qco.sink` between
-rotations (grouping rejects both, reduction accepts and keeps them); an order
-for `reorderRotations` that exchanges an anticommuting pair; a split with the
-wrong number of parts; non-contiguous `groupLayer` members; and a rotation
-inside `qco.ctrl` for the analysis.
+layer (both passes); a register round trip between two anticommuting rotations
+and an allocation after a `qco.sink` between rotations (both passes reject them,
+because reduction must group its result); a `qtensor.extract` between two layers
+(reduction rejects it, grouping regroups it); an order for `reorderRotations`
+that exchanges an anticommuting pair; a split with the wrong number of parts;
+non-contiguous `groupLayer` members; and a rotation inside `qco.ctrl` for the
+analysis.
 
 Commands, from the repository root:
 
@@ -506,22 +528,24 @@ Commands, from the repository root:
 cmake --build --preset release --target pbc-harness-unittests pbc-simple-setup
 ctest --preset release -L pbc-harness
 build/release/PBC_Harness/test/pbc-harness-unittests --gtest_filter='*Layer*'
-build/release/PBC_Harness/pbc-simple-setup --program=clifford-t --stage=layers
+build/release/PBC_Harness/pbc-simple-setup --program=clifford-t --stage=reduced
 ```
 
 `pbc-simple-setup` deletes the previous contents of `PBC_Harness/outputs` before
 it writes new files.
 
-Latest local result (3 December 2026, `release` preset with Clang 23 and LLVM
-23.1 with assertions): all harness tests pass, and every stage of
-`pbc-simple-setup` runs for both programs; the `clifford-t` program gives the
-counts of decision 13. Deliberate errors in the sign of the non-adjacent form,
-the `−I` factor, the candidate skip of the analysis, and the anticommutation
-check of `reorderRotations` each made a test fail. `clang-tidy` with
-`mlir/.clang-tidy` reports nothing in the new and changed code, the hand-checked
-source gates pass, and `uvx prek run --files` passes on the changed files (see
-the harness lint notes in [pbc-dialect.md](pbc-dialect.md#validation)). The only
-remaining `clang-tidy` findings are in untouched helpers of `simple_setup.cpp`.
+Historical result (3 December 2026, `release` preset with Clang 23 and LLVM 23.1
+with assertions): all harness tests pass, and every stage of `pbc-simple-setup`
+runs for both programs; the `clifford-t` program gives the counts of decision
+13. Deliberate errors in the sign of the non-adjacent form, the `−I` factor, the
+candidate skip of the analysis, and the anticommutation check of
+`reorderRotations` each made a test fail. `clang-tidy` with `mlir/.clang-tidy`
+reports nothing in the new and changed code, the hand-checked source gates pass,
+and `uvx prek run --files` passes on the changed files (see the harness lint
+notes in [pbc-dialect.md](pbc-dialect.md#validation)). The only remaining
+`clang-tidy` findings are in untouched helpers of `simple_setup.cpp`.
+[pbc-layered-optimization.md](pbc-layered-optimization.md#validation) records
+the validation of the passes in their current form.
 
 ## Limitations and follow-ups
 
@@ -533,21 +557,19 @@ Design limitations:
   per-merge fallback needs the movability check of the absorption step
   (`advanceCliffordRotation`) before the merge, or a retry without the blocked
   group.
-- Qubit reuse: an allocation after a sink between rotations blocks grouping.
-  Letting `qco.alloc` move before the `qco.sink` of another qubit would remove
-  this, at the cost of a higher peak qubit count.
+- Qubit reuse: an allocation after a sink between rotations blocks grouping, and
+  therefore also reduction and MCR merging, which group their result. Letting
+  `qco.alloc` move before the `qco.sink` of another qubit would remove this, at
+  the cost of a higher peak qubit count.
 - A non-Clifford rotation whose letters are all `I` is a global phase and stays
   in layer 1. The canonicalization listed in `pbc-dialect.md` would replace it
   with `qco.gphase`.
 
 Extensions:
 
-- Merges in grouped IR: with layer-aware absorption, a merge could create its
-  Clifford remainder in the layer body and absorb it there, without inlining.
 - Hardware-aware splitting, for example RELIQ's port model and list scheduling,
-  on top of `splitLayer`.
-- MCR rewrites on flat IR, after `pbc-inline-layers` and before reduction and
-  grouping.
+  on top of `splitLayer`. A later reduction or MCR pass regroups when it is
+  stuck and undoes such a split, so a pipeline must split after them.
 - Measurement layers and classically conditioned rotations, for example the
   magic-state circuit of Fig. 7, need classical dependence edges in the
   layering.
@@ -555,9 +577,6 @@ Extensions:
 
 Test gaps:
 
-- No test covers a merge group whose members are separated by a register round
-  trip. Reduction must skip such a group when its sum has a Clifford part and
-  merge it otherwise, for example +π/8 − π/8 that cancel (decision 9).
 - The random programs do not assert that each seed merges. If the generator
   changes so that no group forms, the merge path stops being exercised without a
   failure. An assertion on `numMerges` across the seeds would catch it.

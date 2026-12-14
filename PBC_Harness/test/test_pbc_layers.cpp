@@ -295,6 +295,127 @@ TEST_F(LayerTest, GroupLayersPassGroupsLitinskiFig6) {
   ::mqt::test::expectFullUnitaryEqual(*original, *moduleOp, 4);
 }
 
+// Fig. 6 split into one layer per rotation: the explicit layering lists the
+// six layers in block order, which is not the fixed point. regroupLayers
+// restores the two fixed-point layers and keeps the unitary, and a second call
+// changes nothing.
+TEST_F(LayerTest, ExplicitLayeringReadsLayersAndRegroupRestoresFixedPoint) {
+  auto moduleOp = parseValid(FIG6_WITH_IDENTITY_LETTERS);
+  auto original = parseValid(FIG6_WITH_IDENTITY_LETTERS);
+  ASSERT_TRUE(moduleOp);
+  ASSERT_TRUE(original);
+  IRRewriter rewriter(&context);
+  for (LayerOp layer : groupByLayer(*moduleOp)) {
+    ASSERT_TRUE(succeeded(splitLayer(layer, {0, 1, 2}, rewriter)));
+  }
+  func::FuncOp main = getMain(*moduleOp);
+  EXPECT_TRUE(succeeded(verifyLayeredNormalForm(main)));
+
+  auto explicitLayering = computeRotationLayering(main, LayeringKind::Explicit);
+  ASSERT_TRUE(succeeded(explicitLayering));
+  EXPECT_EQ(explicitLayering->layerOf,
+            (SmallVector<unsigned>{0, 1, 2, 3, 4, 5}));
+  EXPECT_EQ(explicitLayering->layers,
+            (SmallVector<SmallVector<unsigned>>{{0}, {1}, {2}, {3}, {4}, {5}}));
+  EXPECT_EQ(explicitLayering->layerOps,
+            llvm::to_vector(main.getBody().front().getOps<LayerOp>()));
+  // The rotations follow the layers in block order: 1, 3, 5, then 2, 4, 6.
+  // The naive partition of this order is the fixed point.
+  EXPECT_EQ(explicitLayering->naiveLayerOf,
+            (SmallVector<unsigned>{0, 0, 0, 1, 1, 1}));
+  auto fixedPoint = computeRotationLayering(main);
+  ASSERT_TRUE(succeeded(fixedPoint));
+  EXPECT_EQ(fixedPoint->rotations, explicitLayering->rotations);
+  EXPECT_EQ(fixedPoint->layerOf, (SmallVector<unsigned>{0, 0, 0, 1, 1, 1}));
+  EXPECT_TRUE(fixedPoint->layerOps.empty());
+
+  auto changed = regroupLayers(main, rewriter);
+  ASSERT_TRUE(succeeded(changed));
+  EXPECT_TRUE(*changed);
+  EXPECT_TRUE(succeeded(verify(*moduleOp)));
+  EXPECT_TRUE(succeeded(verifyLayeredNormalForm(*moduleOp)));
+  auto regrouped = computeRotationLayering(main, LayeringKind::Explicit);
+  ASSERT_TRUE(succeeded(regrouped));
+  EXPECT_EQ(regrouped->layerOf, (SmallVector<unsigned>{0, 0, 0, 1, 1, 1}));
+  ::mqt::test::expectFullUnitaryEqual(*original, *moduleOp, 4);
+
+  OwningOpRef<ModuleOp> before = moduleOp->clone();
+  auto again = regroupLayers(main, rewriter);
+  ASSERT_TRUE(succeeded(again));
+  EXPECT_FALSE(*again);
+  EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *before));
+}
+
+// Layered normal form requires every rotation in a layer and no operation
+// between two layers. The explicit layering also rejects a rotation outside a
+// layer.
+TEST_F(LayerTest, LayeredNormalFormRequiresConsecutiveLayers) {
+  auto accepted = parseValid(R"mlir(
+    func.func @main() -> (i1, i1) {
+      %a = qco.alloc : !qco.qubit
+      %b = qco.alloc : !qco.qubit
+      %a1 = pbc.layer (%x = %a) {
+        %x1 = pbc.ppr Z pi_8 %x : !qco.qubit
+        pbc.yield %x1 : !qco.qubit
+      } : {!qco.qubit} -> {!qco.qubit}
+      %a2, %b1 = pbc.layer (%x = %a1, %y = %b) {
+        %x1, %y1 = pbc.ppr XX pi_8 %x, %y : !qco.qubit, !qco.qubit
+        pbc.yield %x1, %y1 : !qco.qubit, !qco.qubit
+      } : {!qco.qubit, !qco.qubit} -> {!qco.qubit, !qco.qubit}
+      %a3, %m0 = pbc.ppm Z %a2 : !qco.qubit
+      %b2, %m1 = pbc.ppm Z %b1 : !qco.qubit
+      qco.sink %a3 : !qco.qubit
+      qco.sink %b2 : !qco.qubit
+      return %m0, %m1 : i1, i1
+    })mlir");
+  ASSERT_TRUE(accepted);
+  EXPECT_TRUE(succeeded(verifyLayeredNormalForm(*accepted)));
+
+  auto flatRotation = parseValid(R"mlir(
+    func.func @main() -> i1 {
+      %a = qco.alloc : !qco.qubit
+      %a1 = pbc.layer (%x = %a) {
+        %x1 = pbc.ppr Z pi_8 %x : !qco.qubit
+        pbc.yield %x1 : !qco.qubit
+      } : {!qco.qubit} -> {!qco.qubit}
+      %a2 = pbc.ppr X pi_8 %a1 : !qco.qubit loc("offending")
+      %a3, %m = pbc.ppm Z %a2 : !qco.qubit
+      qco.sink %a3 : !qco.qubit
+      return %m : i1
+    })mlir");
+  ASSERT_TRUE(flatRotation);
+  EXPECT_TRUE(succeeded(verifyNormalForm(*flatRotation)));
+  expectRejected(*flatRotation,
+                 [&] { return verifyLayeredNormalForm(*flatRotation); });
+  expectRejected(*flatRotation, [&] {
+    return failure(failed(computeRotationLayering(getMain(*flatRotation),
+                                                  LayeringKind::Explicit)));
+  });
+
+  auto operationBetween = parseValid(R"mlir(
+    func.func @main() -> (i1, i1) {
+      %a = qco.alloc : !qco.qubit
+      %a1 = pbc.layer (%x = %a) {
+        %x1 = pbc.ppr Z pi_8 %x : !qco.qubit
+        pbc.yield %x1 : !qco.qubit
+      } : {!qco.qubit} -> {!qco.qubit}
+      %b = qco.alloc : !qco.qubit loc("offending")
+      %a2, %b1 = pbc.layer (%x = %a1, %y = %b) {
+        %x1, %y1 = pbc.ppr XX pi_8 %x, %y : !qco.qubit, !qco.qubit
+        pbc.yield %x1, %y1 : !qco.qubit, !qco.qubit
+      } : {!qco.qubit, !qco.qubit} -> {!qco.qubit, !qco.qubit}
+      %a3, %m0 = pbc.ppm Z %a2 : !qco.qubit
+      %b2, %m1 = pbc.ppm Z %b1 : !qco.qubit
+      qco.sink %a3 : !qco.qubit
+      qco.sink %b2 : !qco.qubit
+      return %m0, %m1 : i1, i1
+    })mlir");
+  ASSERT_TRUE(operationBetween);
+  EXPECT_TRUE(succeeded(verifyNormalForm(*operationBetween)));
+  expectRejected(*operationBetween,
+                 [&] { return verifyLayeredNormalForm(*operationBetween); });
+}
+
 // Equal letters on equal wires form one axis, ignoring I, the sign, and the
 // angle. An anticommuting rotation between two rotations separates them.
 TEST_F(LayerTest, FindsMergeGroupsWithinLayers) {

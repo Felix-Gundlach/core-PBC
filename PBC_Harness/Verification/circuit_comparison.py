@@ -19,9 +19,9 @@ Both must accept. If QCEC cannot run, for example because ``uv`` is missing or
 cannot install QCEC, the verdict reports this and Qiskit decides alone.
 
 A circuit that measures a qubit before a later operation on it has no unitary
-part, so the comparison does not apply to it. The ``absorbed``, ``reduced``,
-and ``layers`` stages of the harness are such circuits: they keep the outcome
-distribution of the program, not its unitary.
+part, so the comparison does not apply to it. The ``absorbed``, ``layers``,
+``reduced``, and ``mcr`` stages of the harness are such circuits: they keep the
+outcome distribution of the program, not its unitary.
 
 Run the importing script with ``python -m`` from the repository root, so that
 ``PBC_Harness`` is importable.

@@ -60,12 +60,18 @@ struct AngleSum {
 /// member, at its position: the non-Clifford rotations first, then the
 /// Clifford rotation. The function removes the other members. The result
 /// applies the same unitary, including global phase, if `sum.negates` is
-/// false, and if every rotation between two members commutes with their axis,
-/// which is the condition of `pbc::findMergeGroups`. The caller must absorb
-/// the Clifford rotation.
+/// false, and if every rotation between two members in program order commutes
+/// with their axis, which is the condition of `pbc::findMergeGroups`. The
+/// caller must absorb the Clifford rotation.
 ///
-/// \param members At least two rotations with one axis, directly in one block.
-///                Usually they are in program order.
+/// The members can be in different blocks: each is directly in the body of a
+/// function or of a `pbc.layer` there. If the first member is in a layer, the
+/// rotations of the sum stay in that layer. They have the axis of a member, so
+/// they commute with the other members, as the absorption of a Clifford
+/// rotation in a layer requires (`pbc::advanceCliffordRotation`).
+///
+/// \param members At least two rotations with one axis. Usually they are in
+///                program order.
 /// \param sum The value of `sumAngles(members)`.
 /// \param rewriter The rewriter that makes and reports every change.
 /// \returns The Clifford rotation of the sum, or null if there is none.
@@ -84,13 +90,17 @@ struct LayerReductionCounts {
   size_t numRotationsAfter = 0;
   /// The number of fixed-point layers of the input.
   size_t numLayersBefore = 0;
-  /// The number of fixed-point layers of the output.
+  /// The number of `pbc.layer` operations of the output, which equals the
+  /// number of its fixed-point layers.
   size_t numLayersAfter = 0;
   /// The number of merged groups of rotations with equal axes.
   size_t numMerges = 0;
   /// The number of groups in the output that the pass did not merge, because
   /// the Clifford rotation of their sum cannot be absorbed.
   size_t numSkippedMerges = 0;
+  /// The number of regroupings to the fixed-point layering that changed the
+  /// IR, including the grouping of flat input.
+  size_t numRegroups = 0;
 };
 
 /// Reduces the layers of @p func, as `pbc-reduce-layers` does.
@@ -102,27 +112,36 @@ struct LayerReductionCounts {
 /// \returns The counts, or failure with a diagnostic and without a change.
 [[nodiscard]] FailureOr<LayerReductionCounts> reduceLayers(func::FuncOp func);
 
-/// Merges the rotations of @p func in place until no merge applies, as
-/// `pbc-reduce-layers` does after its input checks.
+/// Merges the rotations with equal axes within each layer of @p func in
+/// place, until no merge applies.
 ///
-/// Each round computes the layering, merges each group of rotations with
-/// equal axes in one layer whose sum has fewer non-Clifford rotations, and
-/// absorbs the Clifford rotations of the sums. A group whose Clifford rotation
-/// cannot reach the end of its qubits stays and counts as skipped.
+/// Each round reads the layers of the IR
+/// (`computeRotationLayering(func, LayeringKind::Explicit)`), merges each
+/// group of `findMergeGroups` whose sum has fewer non-Clifford rotations
+/// (`mergeRotationGroup`), and absorbs the Clifford rotations of the sums
+/// (`absorbCliffordRotations`). A group whose Clifford rotation cannot reach
+/// the end of its qubits (`pbc::reachesQubitEnd`) stays and counts as skipped.
+/// After the last merge, the function removes the empty layers and the wires
+/// on which no member acts (`pruneLayers`), and an odd number of factors `−I`
+/// becomes one `qco.gphase(π)` at the start of the body.
 ///
-/// Unlike `reduceLayers`, the function works without a copy and does not
-/// check its input. A caller that changes @p func in other ways can use it
-/// between its own steps.
+/// The result stays in layered normal form, but the layers need not be the
+/// fixed point: a merge can empty a layer or let a later rotation commute with
+/// a whole earlier layer, and absorption conjugates later rotations. The
+/// function does not regroup; `pbc-reduce-layers` and `pbc-mcr-merge` call
+/// `regroupLayers` when no merge applies. It does not check its input.
 ///
-/// \param func A function with one block, in PBC normal form
-///             (`pbc::verifyNormalForm`), and without `pbc.layer`.
+/// \param func A function in layered normal form
+///             (`pbc::verifyLayeredNormalForm`).
 /// \param rewriter The rewriter that makes and reports every change.
-/// \param counts Set to the counts of this call.
+/// \param counts Gets the merges of this call added to `numMerges`, and the
+///               groups that its last round skipped in `numSkippedMerges`.
+///               The other counts do not change.
 /// \returns Failure, after a partial rewrite, with a diagnostic if
 ///          `computeRotationLayering` fails or if the absorption of a merge
 ///          is blocked.
-[[nodiscard]] LogicalResult reduceLayersInPlace(func::FuncOp func,
-                                                RewriterBase& rewriter,
-                                                LayerReductionCounts& counts);
+[[nodiscard]] LogicalResult mergeWithinLayers(func::FuncOp func,
+                                              RewriterBase& rewriter,
+                                              LayerReductionCounts& counts);
 
 } // namespace mlir::pbc

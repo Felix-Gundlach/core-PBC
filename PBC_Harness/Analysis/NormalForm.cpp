@@ -15,6 +15,7 @@
 #include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
 #include "mqt/Dialect/QTensor/IR/QTensorOps.h"
 
+#include "Analysis/Layering.h"
 #include "Analysis/Wires.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
@@ -198,4 +199,46 @@ LogicalResult mlir::pbc::verifyNormalForm(Operation* root) {
                                        : WalkResult::advance();
   });
   return failure(result.wasInterrupted());
+}
+
+/// Checks rules 2 and 3 of layered normal form for @p func, which is in
+/// normal form.
+static LogicalResult verifyConsecutiveLayers(func::FuncOp func) {
+  if (func.isDeclaration()) {
+    return success();
+  }
+  LayerOp previous;
+  for (Operation& op : func.getBody().front()) {
+    if (auto rotation = dyn_cast<PPROp>(op)) {
+      return rotation.emitOpError(
+          "must be a member of a pbc.layer in layered normal form");
+    }
+    auto layer = dyn_cast<LayerOp>(op);
+    if (!layer) {
+      continue;
+    }
+    if (previous && previous->getNextNode() != layer.getOperation()) {
+      auto diagnostic = previous->getNextNode()->emitOpError(
+          "lies between two pbc.layer operations; in layered normal form, "
+          "the layers are consecutive");
+      diagnostic.attachNote(layer.getLoc()) << "next layer here";
+      return diagnostic;
+    }
+    previous = layer;
+  }
+  return success();
+}
+
+LogicalResult mlir::pbc::verifyLayeredNormalForm(Operation* root) {
+  if (failed(verifyNormalForm(root))) {
+    return failure();
+  }
+  const auto result = root->walk([](func::FuncOp func) {
+    return failed(verifyConsecutiveLayers(func)) ? WalkResult::interrupt()
+                                                 : WalkResult::advance();
+  });
+  if (result.wasInterrupted()) {
+    return failure();
+  }
+  return verifyLayers(root);
 }

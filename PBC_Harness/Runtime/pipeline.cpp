@@ -64,14 +64,18 @@ void addStagePasses(PassManager& pm, Stage stage, bool simplify) {
   case Stage::Absorbed:
     pm.addPass(pbc::createAbsorbCliffordRotations());
     break;
-  case Stage::Reduced:
+  case Stage::Layers:
     // The statistics go to stderr after the run.
+    // pm.enableStatistics();
+    pm.addPass(pbc::createGroupLayers());
+    break;
+  case Stage::Reduced:
     // pm.enableStatistics();
     pm.addPass(pbc::createReduceLayers());
     break;
-  case Stage::Layers:
+  case Stage::MCR:
     // pm.enableStatistics();
-    pm.addPass(pbc::createGroupLayers());
+    pm.addPass(pbc::createMergeWithMCR());
     break;
   }
 

@@ -113,23 +113,46 @@ def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
     Codes" (arXiv:1808.02892, Sec. 1): when two π/8 rotations share a layer,
     they combine into a π/4 rotation, which the measurements absorb, so the T
     count drops. The number of layers never grows and can drop.
-    `pbc-group-layers` then groups the rotations into `pbc.layer` operations.
 
-    A layer is a set of pairwise commuting rotations, as
-    `pbc::computeRotationLayering` defines it: the fixed point of Litinski's
-    greedy algorithm, where the layer of a rotation is the length of the
-    longest chain of anticommuting rotations that ends at it. Two rotations
+    The pass works on the `pbc.layer` operations of a function, which hold its
+    layers. A layer is a set of pairwise commuting rotations. Two rotations
     have the same axis if they have equal letters on equal wires, ignoring the
-    letter I. They share a layer exactly when no rotation between them
-    anticommutes with the axis (`pbc::findMergeGroups`).
+    letter I. Rotations with the same axis in one layer can merge, because
+    every rotation between them commutes with the axis
+    (`pbc::findMergeGroups`).
 
-    The input is a function in PBC normal form (`pbc::verifyNormalForm`),
-    with or without `pbc.layer`. The pass inlines the layers, so its result
-    is flat. It then repeats these steps until no merge applies: it computes
-    the layering, merges each group of rotations with equal axes in one
-    layer, and absorbs the Clifford rotations of the merges as
-    `pbc-absorb-clifford-rotations` does. Each merge removes at least one
-    non-Clifford rotation, so the loop ends.
+    The input is a function in layered normal form
+    (`pbc::verifyLayeredNormalForm`), as `pbc-group-layers` produces it: every
+    rotation is a member of a `pbc.layer`, no other operation lies between two
+    layers, and the members of each layer are non-Clifford rotations that
+    commute in pairs. The layers need not be the fixed point. The pass also
+    accepts a flat function in PBC normal form (`pbc::verifyNormalForm`) that
+    passes `pbc::checkReorderable`, and groups it first as `pbc-group-layers`
+    does.
+
+    The pass then repeats these steps:
+
+    1. It merges within the layers of the IR until no merge applies
+       (`pbc::mergeWithinLayers`): it merges each group of rotations with the
+       same axis in one layer, absorbs the Clifford rotations of the merges as
+       `pbc-absorb-clifford-rotations` does, and removes the empty layers and
+       the wires on which no member acts.
+    2. It stops if the layers are the fixed point of Litinski's greedy
+       algorithm (`pbc::computeRotationLayering`), where the layer of a
+       rotation is the length of the longest chain of anticommuting rotations
+       that ends at it. Otherwise it regroups the rotations into the
+       fixed-point layers (`pbc::regroupLayers`).
+
+    A merge changes only its own layer and the layers that the absorption of
+    its Clifford rotation passes. Between two regroupings, the layers need not
+    be the fixed point: a merge can empty a layer or let a later rotation
+    commute with a whole earlier layer, and absorption conjugates the later
+    rotations. The pass regroups only when no merge applies. Each merge removes
+    at least one non-Clifford rotation, and each regrouping that changes the IR
+    follows a merge, except for the grouping of flat input, so the loop ends.
+    At the fixed point, two rotations with the same axis share a layer exactly
+    when no rotation between them anticommutes with the axis, so the result
+    allows no further merge.
 
     A merge replaces a group with the sum of its angles,
     `n·π/2^K = Σ s_i·π/2^(k_i)`, where `K` is the largest exponent and `n`
@@ -154,25 +177,30 @@ def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
     example when the function returns the qubit, the pass skips the group and
     counts it in `num-skipped-merges`.
 
-    On success, the result is flat and in normal form. No two rotations with
-    equal axes share a layer, except in groups that the pass skips or whose
-    sum needs as many non-Clifford rotations as the group, such as
-    π/8 + π/32. The numbers of rotations and layers do not grow. A second run
-    gives the same IR. The pass keeps the measurement outcomes and their
-    probabilities. Without merges that have a Clifford rotation, it keeps the
-    unitary, including global phase.
+    On success, the result is in layered normal form, and each `pbc.layer`
+    holds one fixed-point layer, so `pbc-group-layers` afterwards changes
+    nothing. No two rotations with equal axes share a layer, except in groups
+    that the pass skips or whose sum needs as many non-Clifford rotations as
+    the group, such as π/8 + π/32. The numbers of rotations and fixed-point
+    layers do not grow. A second run gives the same IR. The pass keeps the
+    measurement outcomes and their probabilities. Without merges that have a
+    Clifford rotation, it keeps the unitary, including global phase.
 
-    The pass fails with a diagnostic if a function with rotations or layers is
-    not in normal form, and if the absorption of a merge is blocked, for
-    example because operations with memory effects would change their order.
-    It works on a copy of each function and changes a function only if every
-    step succeeds.
+    The pass fails with a diagnostic for other input: a function with
+    rotations or layers that is not in normal form, a flat function that fails
+    `pbc::checkReorderable`, for example because a rotation depends on another
+    rotation through a register, or layers with another operation between
+    them. It also fails if the absorption of a merge is blocked, for example
+    because operations with memory effects would change their order. It works
+    on a copy of each function and changes a function only if every step
+    succeeds.
 
     The statistics sum over all functions. They count only in builds with
     `LLVM_ENABLE_STATS`, which requires that `NDEBUG` is undefined or that
-    `LLVM_FORCE_ENABLE_STATS` is set. `pbc::reduceLayers` in
-    `Transforms/ReduceLayers.h` returns the counts of one function in every
-    build.
+    `LLVM_FORCE_ENABLE_STATS` is set. `num-regroups` counts the regroupings
+    that changed the IR, including the grouping of flat input.
+    `pbc::reduceLayers` in `Transforms/ReduceLayers.h` returns the counts of
+    one function in every build.
   }];
 
   let statistics =
@@ -187,6 +215,9 @@ def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
        Statistic<"numMerges", "num-merges", "Number of merged groups">,
        Statistic<"numSkippedMerges", "num-skipped-merges",
                  "Number of groups whose Clifford rotation cannot be absorbed">,
+       Statistic<"numRegroups", "num-regroups",
+                 "Number of regroupings to the fixed-point layering that "
+                 "changed the IR">,
   ];
 
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::pbc::PBCDialect",
@@ -217,23 +248,41 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
     with one axis merge into a π/4 rotation or cancel, so each step removes
     at least two π/8 rotations.
 
-    Layers are the fixed-point layers of `pbc::computeRotationLayering`, as
-    in `pbc-reduce-layers`. The windows of the two rewrites come from
+    The pass works on the `pbc.layer` operations of a function, as
+    `pbc-reduce-layers` does. The windows of the two rewrites come from
     adjacent layers, and all their rotations are π/8 rotations:
 
     - StandardMCR: `A` and `B` are in layer l, and `C` and `D` in layer l+1.
     - EndpointMCR: layer l contains exactly `A` and `B`, `C` is in layer l-1,
       and `D` is in layer l+1.
 
-    `pbc::matchMCRMergeStep` defines which merges a window enables. The pass
-    repeats these steps:
+    Members of a layer commute and the layers execute in order, so every
+    valid layering, not only the fixed point, can make such a window
+    contiguous. `pbc::matchMCRMergeStep` defines which merges a window
+    enables. The pass repeats these steps:
 
-    1. It merges as `pbc-reduce-layers` does, until no merge applies.
-    2. It computes the layering and searches for the first step in a fixed
-       order (`pbc::findMCRMergeStep`): for l = 0, 1, …, first the
+    1. It merges within the layers as `pbc-reduce-layers` does, until no
+       merge applies (`pbc::mergeWithinLayers`).
+    2. It reads the layers of the IR and searches for the first step in a
+       fixed order (`pbc::findMCRMergeStep`): for l = 0, 1, …, first the
        StandardMCR windows of layers l and l+1, then the EndpointMCR windows
-       with middle layer l+1.
-    3. It stops if there is no step, and otherwise applies the step.
+       with middle layer l+1. If there is a step, it applies the step
+       (`pbc::applyMCRMergeStep`) and starts again.
+    3. Otherwise it stops if the layers are the fixed point of
+       `pbc::computeRotationLayering`, and else regroups the rotations into the
+       fixed-point layers (`pbc::regroupLayers`) and starts again.
+
+    A step splits the layers of its window so that the window is contiguous,
+    applies the rewrite, and puts the result into layers without changing the
+    order of the rotations: the longest prefix that commutes with the layer
+    before the result joins that layer, the longest such suffix joins the
+    layer after it, and the other non-Clifford rotations form new layers of
+    pairwise commuting rotations. Then it merges and absorbs, which can empty
+    layers and conjugates later rotations. The step changes only the layers
+    that it touches, and they stay valid, but they need not be the fixed
+    point. The pass regroups only when neither a merge nor a step applies, so
+    it uses the layers that the steps create as long as they allow progress,
+    and it stops only when the fixed point allows neither.
 
     Plain merging after each step finds merges that the absorption creates.
     For `T` π/8 rotations in the input, there are at most `T/2` steps. The
@@ -246,31 +295,36 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
     `endpoint`, for example `rewrites=standard`. Without the option, the pass
     uses both. Another value is an error.
 
-    The input is a flat function in PBC normal form
-    (`pbc::verifyNormalForm`), without `pbc.layer`, that passes
-    `pbc::checkReorderable`. Run `pbc-inline-layers` first, or use the output
-    of `pbc-reduce-layers`. Every qubit must end in the function after its
-    measurements, at `qco.sink`, `qco.reset`, or in a register that the
-    program deallocates, as `pbc-absorb-clifford-rotations` defines it.
-    Programs that `qco-to-pbc` converts from QC programs meet this condition.
+    The input is that of `pbc-reduce-layers`: a function in layered normal
+    form (`pbc::verifyLayeredNormalForm`), such as the output of
+    `pbc-group-layers` or `pbc-reduce-layers`, or a flat function in PBC
+    normal form (`pbc::verifyNormalForm`) that passes
+    `pbc::checkReorderable`, which the pass groups first. Every qubit must end
+    in the function after its measurements, at `qco.sink`, `qco.reset`, or in
+    a register that the program deallocates, as
+    `pbc-absorb-clifford-rotations` defines it. Programs that `qco-to-pbc`
+    converts from QC programs meet this condition.
 
-    On success, the result is flat and in normal form. The number of π/8
-    rotations does not grow; each step lowers it by at least two. The pass
-    keeps the measurement outcomes and their probabilities. It does not keep
-    the unitary when it absorbs a Clifford rotation. The number of layers can
-    grow, because the steps target the T count. Run `pbc-group-layers`
-    afterwards for the fixed-point layering.
+    On success, the result is in layered normal form, and each `pbc.layer`
+    holds one fixed-point layer, so `pbc-group-layers` afterwards changes
+    nothing. The number of π/8 rotations does not grow; each step lowers it
+    by at least two. The pass keeps the measurement outcomes and their
+    probabilities. It does not keep the unitary when it absorbs a Clifford
+    rotation. The number of fixed-point layers can grow, because the steps
+    target the T count.
 
     The pass fails with a diagnostic and without a change to the function if
-    the input checks fail. It works in place, without a copy. If a Clifford
-    rotation of a step cannot be absorbed, for example because the function
-    returns its qubit, the pass reports the diagnostics of the absorption and
-    fails. The function then keeps its outcome distribution, but it is
-    partially rewritten and not in normal form.
+    the input checks fail, for example for layers with another operation
+    between them. It works in place, without a copy. If a Clifford rotation of
+    a step cannot be absorbed, for example because the function returns its
+    qubit, the pass reports the diagnostics of the absorption and fails. The
+    function then keeps its outcome distribution, but it is partially
+    rewritten and not in normal form.
 
     The statistics sum over all functions and count only in builds with
-    `LLVM_ENABLE_STATS`. `pbc::mergeWithMCR` in `Transforms/MCRMerge.h`
-    returns the counts of one function in every build.
+    `LLVM_ENABLE_STATS`. `num-regroups` counts the regroupings that changed
+    the IR, including the grouping of flat input. `pbc::mergeWithMCR` in
+    `Transforms/MCRMerge.h` returns the counts of one function in every build.
   }];
 
   let options = [ListOption<
@@ -297,6 +351,9 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
                               "Number of merges that the steps enabled">,
                     Statistic<"numPlainMerges", "num-plain-merges",
                               "Number of merged groups of the plain merging">,
+                    Statistic<"numRegroups", "num-regroups",
+                              "Number of regroupings to the fixed-point "
+                              "layering that changed the IR">,
   ];
 
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::pbc::PBCDialect",
@@ -319,28 +376,37 @@ def GroupLayers : Pass<"pbc-group-layers", "mlir::ModuleOp"> {
     length of the longest chain of anticommuting rotations that ends at it. No
     other layering of the same rotations has fewer layers. Litinski's naive
     partition of the input order can have more layers; the statistics report
-    both counts. The pass does not change any rotation; `pbc-reduce-layers`
-    merges them before.
+    both counts. The pass does not change any rotation.
+
+    The layers are the working representation of the layer optimizations:
+    `pbc-reduce-layers` and `pbc-mcr-merge` merge and move rotations within
+    and between the `pbc.layer` operations in place, and regroup them with
+    the code of this pass (`pbc::regroupLayers`) when no merge or step
+    applies. Consumers such as schedulers, resource estimates, and exports
+    read the same operations.
 
     The input is a function in PBC normal form (`pbc::verifyNormalForm`),
-    with or without `pbc.layer`. The pass inlines the existing layers and
-    recomputes them, so a split of a layer is undone. It keeps the order of
-    the rotations within a layer and moves the other operations between the
-    rotations before or after all rotations (`pbc::reorderRotations`).
+    with or without `pbc.layer`. If its layers already hold the fixed point,
+    with every rotation in a layer, no other operation between two layers, and
+    no empty layer, the pass changes nothing. Otherwise it inlines the
+    existing layers and recomputes them, so a split of a layer is undone. It
+    keeps the order of the rotations within a layer and moves the other
+    operations between the rotations before or after all rotations
+    (`pbc::reorderRotations`).
 
-    On success, the result is in normal form and passes `pbc::verifyLayers`.
-    Each `pbc.layer` holds one layer, in layer order, and every rotation in a
-    layer after the first anticommutes with some rotation in the layer before
-    it. The pass keeps the unitary, including global phase. A second run gives
-    the same IR. `pbc-inline-layers` afterwards gives the rotations flat in
-    layer order.
+    On success, the result is in layered normal form
+    (`pbc::verifyLayeredNormalForm`). Each `pbc.layer` holds one layer, in
+    layer order, and every rotation in a layer after the first anticommutes
+    with some rotation in the layer before it. The pass keeps the unitary,
+    including global phase. A second run gives the same IR.
+    `pbc-inline-layers` afterwards gives the rotations flat in layer order.
 
     The pass fails with a diagnostic if a function with rotations or layers is
-    not in normal form or fails the condition of `pbc::checkReorderable`: no
-    rotation may depend on another rotation through an operation that is not a
-    rotation, and reordering must not exchange two operations with memory
-    effects. It works on a copy of each function and changes a function only
-    if every step succeeds.
+    not in normal form or fails the condition of `pbc::checkReorderable`,
+    with each layer counted as a rotation on its qubits: no rotation may
+    depend on another rotation through an operation that is not a rotation,
+    and reordering must not exchange two operations with memory effects. It works on a copy of each
+    function and changes a function only if every step succeeds.
 
     The statistics sum over all functions and count only in builds with
     `LLVM_ENABLE_STATS`. `pbc::summarizeLayers` returns the counts of one
@@ -364,8 +430,9 @@ def InlineLayers : Pass<"pbc-inline-layers", "mlir::ModuleOp"> {
   let description = [{
     Replaces every `pbc.layer` with its members, in body order, at the
     position of the layer. The result applies the same unitary. Consumers
-    that do not support layers, such as `pbc-to-qco`, need this flat form,
-    and `pbc-group-layers` groups the rotations again.
+    that do not support layers, such as `pbc-to-qco`, need this flat form.
+    `pbc-group-layers` groups the rotations again, and `pbc-reduce-layers`
+    and `pbc-mcr-merge` group flat input before they work on its layers.
   }];
 
   let dependentDialects = ["mlir::pbc::PBCDialect"];

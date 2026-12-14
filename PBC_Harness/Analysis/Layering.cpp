@@ -49,7 +49,9 @@ static PauliString productOf(PPROp rotation, WireNumbering& wires) {
 }
 
 /// Collects the rotations of @p func in program order with their products.
-static LogicalResult collectRotations(func::FuncOp func,
+///
+/// For the explicit layering, also fills `layerOf`, `layers`, and `layerOps`.
+static LogicalResult collectRotations(func::FuncOp func, LayeringKind kind,
                                       RotationLayering& layering) {
   if (!func.getBody().hasOneBlock()) {
     return func.emitOpError(
@@ -79,8 +81,14 @@ static LogicalResult collectRotations(func::FuncOp func,
     layering.products.push_back(productOf(rotation, wires));
     return wires.visit(rotation);
   };
+  const bool explicitLayers = kind == LayeringKind::Explicit;
   for (Operation& op : func.getBody().front()) {
     if (auto rotation = dyn_cast<PPROp>(op)) {
+      if (explicitLayers) {
+        return rotation.emitOpError(
+            "is not a member of a pbc.layer, but the explicit layering "
+            "requires every rotation in a pbc.layer");
+      }
       if (failed(add(rotation))) {
         return failure();
       }
@@ -89,11 +97,23 @@ static LogicalResult collectRotations(func::FuncOp func,
     if (failed(wires.visit(&op))) {
       return failure();
     }
-    if (auto layer = dyn_cast<LayerOp>(op)) {
-      for (PPROp member : layer.getMembers()) {
-        if (failed(add(member))) {
-          return failure();
-        }
+    auto layer = dyn_cast<LayerOp>(op);
+    if (!layer) {
+      continue;
+    }
+    if (explicitLayers) {
+      layering.layerOps.push_back(layer);
+      layering.layers.emplace_back();
+    }
+    for (PPROp member : layer.getMembers()) {
+      if (explicitLayers) {
+        const auto index = static_cast<unsigned>(layering.rotations.size());
+        layering.layerOf.push_back(
+            static_cast<unsigned>(layering.layerOps.size() - 1));
+        layering.layers.back().push_back(index);
+      }
+      if (failed(add(member))) {
+        return failure();
       }
     }
   }
@@ -105,18 +125,22 @@ static LogicalResult collectRotations(func::FuncOp func,
 }
 
 FailureOr<RotationLayering>
-mlir::pbc::computeRotationLayering(func::FuncOp func) {
+mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
   RotationLayering layering;
   if (func.isDeclaration()) {
     return layering;
   }
-  if (failed(collectRotations(func, layering))) {
+  if (failed(collectRotations(func, kind, layering))) {
     return failure();
   }
 
+  // The explicit layering is complete; the scan computes the other fields.
+  const bool fixedPoint = kind == LayeringKind::FixedPoint;
   const auto numRotations = static_cast<unsigned>(layering.rotations.size());
   layering.rotationsOnWire.resize(layering.numWires);
-  layering.layerOf.resize(numRotations);
+  if (fixedPoint) {
+    layering.layerOf.resize(numRotations);
+  }
   layering.naiveLayerOf.resize(numRotations);
   // The last rotation j whose candidates included rotation i.
   SmallVector<unsigned> visitedBy(numRotations,
@@ -140,7 +164,8 @@ mlir::pbc::computeRotationLayering(func::FuncOp func) {
         // The largest layer only grows, so a candidate that cannot raise it
         // now never can.
         const bool mayRaise =
-            !largestLayer || layering.layerOf[i] > *largestLayer;
+            fixedPoint &&
+            (!largestLayer || layering.layerOf[i] > *largestLayer);
         const bool mayLeave =
             !leavesNaiveLayer && layering.naiveLayerOf[i] == naiveLayer;
         if ((mayRaise || mayLeave) &&
@@ -152,7 +177,6 @@ mlir::pbc::computeRotationLayering(func::FuncOp func) {
         }
       }
     }
-    layering.layerOf[j] = largestLayer ? *largestLayer + 1 : 0;
     if (leavesNaiveLayer) {
       ++naiveLayer;
     }
@@ -160,6 +184,10 @@ mlir::pbc::computeRotationLayering(func::FuncOp func) {
     for (const unsigned wire : support) {
       layering.rotationsOnWire[wire].push_back(j);
     }
+    if (!fixedPoint) {
+      continue;
+    }
+    layering.layerOf[j] = largestLayer ? *largestLayer + 1 : 0;
     if (layering.layerOf[j] >= layering.layers.size()) {
       layering.layers.resize(layering.layerOf[j] + 1);
     }
