@@ -71,11 +71,12 @@ it under `gdb` with `--simplify --emit=stdout,file,dot`, and then run the task
   (`--program=bell --stage=layers`), so `outputs` then contains the `.mlir` file
   and the `.png` graph of each of the six stages.
 - `pbc-simple-setup (pick program)` asks for the program (Bell pair, Clifford+T,
-  or an OpenQASM file), then for a file in `inputs` (default
-  `example-synthesized.qasm`), and then for the last stage. It passes them as
-  `--program`, `--input`, and `--stage`. VS Code cannot skip a prompt, so the
-  file prompt also appears for the built-in programs, and the harness then
-  ignores the file.
+  or an OpenQASM file), then for the name of a file in `inputs` without `.qasm`
+  (default `example`), and then for the last stage. It passes them as
+  `--program`, `--input=<name>-synthesized.qasm`, and `--stage`, so the harness
+  reads the Clifford+T version of the file that `synthesize_clifford_t.py` wrote
+  before the launch. VS Code cannot skip a prompt, so the file prompt also
+  appears for the built-in programs, and the harness then ignores the file.
 
 The task converts each `.dot` file in `outputs` to a `.png` with `dot` and then
 deletes the `.dot` file. If `dot` fails, the `.dot` file remains.

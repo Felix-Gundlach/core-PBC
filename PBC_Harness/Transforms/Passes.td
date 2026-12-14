@@ -193,6 +193,116 @@ def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
                            "mlir::qco::QCODialect"];
 }
 
+def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
+  let summary = "Merge π/8 rotations after exchanges by the multi-product "
+                "commutation relation";
+  let description = [{
+    Lowers the number of π/8 rotations of each function with the
+    multi-product commutation relation (MCR) of Mori, Hakoshima, and Fujii
+    ("Nontrivial multi-product commutation relation toward reducing T-count
+    in sequential Pauli-based computation", arXiv:2509.20052). Two pairs of
+    commuting π/8 rotations can exchange places as blocks, although each
+    rotation of one pair anticommutes with each rotation of the other. The
+    rewrites StandardMCR and EndpointMCR (`pbc::applyStandardMCR` and
+    `pbc::applyEndpointMCR`) make this exchange, in one of two sign cases with
+    a split of one rotation into a π/4 rotation and a π/8 rotation. An
+    exchange alone does not lower the T count. It pays off when it brings a
+    rotation next to another rotation with the same axis, so that the two
+    merge.
+
+    One MCR merge step applies one rewrite, merges each pair of rotations
+    that the rewrite brings together, and absorbs the Clifford rotations of
+    the split and of the merges, as `pbc-absorb-clifford-rotations` does. A
+    step applies only if it enables at least one merge. Two π/8 rotations
+    with one axis merge into a π/4 rotation or cancel, so each step removes
+    at least two π/8 rotations.
+
+    Layers are the fixed-point layers of `pbc::computeRotationLayering`, as
+    in `pbc-reduce-layers`. The windows of the two rewrites come from
+    adjacent layers, and all their rotations are π/8 rotations:
+
+    - StandardMCR: `A` and `B` are in layer l, and `C` and `D` in layer l+1.
+    - EndpointMCR: layer l contains exactly `A` and `B`, `C` is in layer l-1,
+      and `D` is in layer l+1.
+
+    `pbc::matchMCRMergeStep` defines which merges a window enables. The pass
+    repeats these steps:
+
+    1. It merges as `pbc-reduce-layers` does, until no merge applies.
+    2. It computes the layering and searches for the first step in a fixed
+       order (`pbc::findMCRMergeStep`): for l = 0, 1, …, first the
+       StandardMCR windows of layers l and l+1, then the EndpointMCR windows
+       with middle layer l+1.
+    3. It stops if there is no step, and otherwise applies the step.
+
+    Plain merging after each step finds merges that the absorption creates.
+    For `T` π/8 rotations in the input, there are at most `T/2` steps. The
+    search does not find windows whose merges appear only after several
+    exchanges. It does not use the sweep schedule or the identity padding of
+    the paper, so the results can differ from those of the paper's MCR
+    compiler.
+
+    The option `rewrites` selects the rewrites, as a list of `standard` and
+    `endpoint`, for example `rewrites=standard`. Without the option, the pass
+    uses both. Another value is an error.
+
+    The input is a flat function in PBC normal form
+    (`pbc::verifyNormalForm`), without `pbc.layer`, that passes
+    `pbc::checkReorderable`. Run `pbc-inline-layers` first, or use the output
+    of `pbc-reduce-layers`. Every qubit must end in the function after its
+    measurements, at `qco.sink`, `qco.reset`, or in a register that the
+    program deallocates, as `pbc-absorb-clifford-rotations` defines it.
+    Programs that `qco-to-pbc` converts from QC programs meet this condition.
+
+    On success, the result is flat and in normal form. The number of π/8
+    rotations does not grow; each step lowers it by at least two. The pass
+    keeps the measurement outcomes and their probabilities. It does not keep
+    the unitary when it absorbs a Clifford rotation. The number of layers can
+    grow, because the steps target the T count. Run `pbc-group-layers`
+    afterwards for the fixed-point layering.
+
+    The pass fails with a diagnostic and without a change to the function if
+    the input checks fail. It works in place, without a copy. If a Clifford
+    rotation of a step cannot be absorbed, for example because the function
+    returns its qubit, the pass reports the diagnostics of the absorption and
+    fails. The function then keeps its outcome distribution, but it is
+    partially rewritten and not in normal form.
+
+    The statistics sum over all functions and count only in builds with
+    `LLVM_ENABLE_STATS`. `pbc::mergeWithMCR` in `Transforms/MCRMerge.h`
+    returns the counts of one function in every build.
+  }];
+
+  let options = [ListOption<
+                     "rewrites", "rewrites", "std::string",
+                     "The rewrites to use: standard, endpoint, or both (the "
+                     "default)">,
+  ];
+
+  let statistics = [Statistic<"numRotationsBefore", "num-rotations-before",
+                              "Number of rotations in the input">,
+                    Statistic<"numRotationsAfter", "num-rotations-after",
+                              "Number of rotations in the output">,
+                    Statistic<"numLayersBefore", "num-layers-before",
+                              "Number of fixed-point layers of the input">,
+                    Statistic<"numLayersAfter", "num-layers-after",
+                              "Number of fixed-point layers of the output">,
+                    Statistic<"numStandardSteps", "num-standard-steps",
+                              "Number of steps with StandardMCR">,
+                    Statistic<"numEndpointSteps", "num-endpoint-steps",
+                              "Number of steps with EndpointMCR">,
+                    Statistic<"numSplits", "num-splits",
+                              "Number of steps that split a rotation">,
+                    Statistic<"numStepMerges", "num-step-merges",
+                              "Number of merges that the steps enabled">,
+                    Statistic<"numPlainMerges", "num-plain-merges",
+                              "Number of merged groups of the plain merging">,
+  ];
+
+  let dependentDialects = ["mlir::arith::ArithDialect", "mlir::pbc::PBCDialect",
+                           "mlir::qco::QCODialect"];
+}
+
 def GroupLayers : Pass<"pbc-group-layers", "mlir::ModuleOp"> {
   let summary = "Group the rotations into the fewest layers";
   let description = [{

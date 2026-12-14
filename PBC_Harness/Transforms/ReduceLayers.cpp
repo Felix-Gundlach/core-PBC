@@ -53,35 +53,12 @@ namespace mlir::pbc {
 // Merge arithmetic
 //===----------------------------------------------------------------------===//
 
-namespace {
-
-/// The sign and angle exponent of a rotation `P_{±π/2^k}`.
-struct Angle {
-  Sign sign;
-  uint64_t exponent;
-};
-
-/// The sum of the angles of a group, written with the fewest non-Clifford
-/// rotations.
-struct AngleSum {
-  /// The non-Clifford rotations, with decreasing exponents.
-  SmallVector<Angle> nonClifford;
-  /// The π/4 or π/2 rotation, if any.
-  std::optional<Angle> clifford;
-  /// True if the sum has the factor `P_π = −I`.
-  bool negates = false;
-};
-
-} // namespace
-
-/// Returns the sum of the angles of @p members.
-///
-/// The sum is `n·π/2^K` with the largest exponent `K`, at least 2, and
-/// `n = Σ s_i·2^(K − k_i)` modulo `2^(K+1)`. For `k = K, …, 3`, an odd `n`
-/// gives the rotation `d·π/2^k` with `d = 2 − (n mod 4)`, which is the
-/// non-adjacent form of `n`, cut off at `k = 3`. The rest is `m·π/4` with
-/// `0 ≤ m ≤ 8`.
-static AngleSum sumAngles(ArrayRef<PPROp> members) {
+// The sum is `n·π/2^K` with the largest exponent `K`, at least 2, and
+// `n = Σ s_i·2^(K − k_i)` modulo `2^(K+1)`. For `k = K, …, 3`, an odd `n`
+// gives the rotation `d·π/2^k` with `d = 2 − (n mod 4)`, which is the
+// non-adjacent form of `n`, cut off at `k = 3`. The rest is `m·π/4` with
+// `0 ≤ m ≤ 8`.
+AngleSum sumAngles(ArrayRef<PPROp> members) {
   uint64_t largest = 2;
   for (PPROp member : members) {
     largest = std::max(largest, member.getAngleExponent());
@@ -153,18 +130,16 @@ static bool canAbsorbOnQubits(PPROp rotation) {
       });
 }
 
-/// Replaces @p members with the rotations of @p sum on the qubits and letters
-/// of the first member.
-///
-/// \returns The Clifford rotation of the sum, or null if there is none.
-static PPROp mergeGroup(ArrayRef<PPROp> members, const AngleSum& sum,
-                        RewriterBase& rewriter) {
+PPROp mergeRotationGroup(ArrayRef<PPROp> members, const AngleSum& sum,
+                         RewriterBase& rewriter) {
+  assert(members.size() >= 2 && "a merge needs two rotations");
   PPROp first = members.front();
   const Location loc = rewriter.getFusedLoc(llvm::map_to_vector(
       members, [](PPROp member) { return member.getLoc(); }));
   SmallVector<Pauli> letters =
       llvm::to_vector(first.getPaulis().getAsValueRange<PauliAttr, Pauli>());
   SmallVector<Value> qubits(first.getQubitsIn());
+  const OpBuilder::InsertionGuard guard(rewriter);
   rewriter.setInsertionPoint(first);
   auto emit = [&](Angle angle) {
     auto rotation = PPROp::create(rewriter, loc, qubits, letters, angle.sign,
@@ -188,15 +163,18 @@ static PPROp mergeGroup(ArrayRef<PPROp> members, const AngleSum& sum,
   return clifford;
 }
 
-/// Merges groups with equal axes and absorbs the Clifford rotations of the
-/// sums until no merge applies.
-static LogicalResult mergeRotations(func::FuncOp func, RewriterBase& rewriter,
-                                    LayerReductionCounts& counts) {
+LogicalResult reduceLayersInPlace(func::FuncOp func, RewriterBase& rewriter,
+                                  LayerReductionCounts& counts) {
+  counts = LayerReductionCounts();
   bool negates = false;
-  while (true) {
+  for (bool first = true;; first = false) {
     auto layering = computeRotationLayering(func);
     if (failed(layering)) {
       return failure();
+    }
+    if (first) {
+      counts.numRotationsBefore = layering->rotations.size();
+      counts.numLayersBefore = layering->layers.size();
     }
     // Decide every merge before any change: a merge does not change where
     // the qubits of another group end.
@@ -225,15 +203,12 @@ static LogicalResult mergeRotations(func::FuncOp func, RewriterBase& rewriter,
     SmallVector<PPROp> cliffords;
     for (const auto& [members, sum] : merges) {
       negates = negates != sum.negates;
-      if (PPROp clifford = mergeGroup(members, sum, rewriter)) {
+      if (PPROp clifford = mergeRotationGroup(members, sum, rewriter)) {
         cliffords.push_back(clifford);
       }
     }
     counts.numMerges += merges.size();
-    llvm::sort(cliffords, [](PPROp a, PPROp b) {
-      return a->isBeforeInBlock(b.getOperation());
-    });
-    if (failed(absorbCliffordRotations(cliffords))) {
+    if (failed(absorbCliffordRotations(cliffords, rewriter))) {
       return failure();
     }
   }
@@ -256,13 +231,7 @@ static LogicalResult reduce(func::FuncOp func, LayerReductionCounts& counts) {
   if (failed(verifyNormalForm(func))) {
     return failure();
   }
-  auto layering = computeRotationLayering(func);
-  if (failed(layering)) {
-    return failure();
-  }
-  counts.numRotationsBefore = layering->rotations.size();
-  counts.numLayersBefore = layering->layers.size();
-  if (failed(mergeRotations(func, rewriter, counts))) {
+  if (failed(reduceLayersInPlace(func, rewriter, counts))) {
     return failure();
   }
   assert(succeeded(verifyNormalForm(func)) && "the result is in normal form");

@@ -12,28 +12,102 @@
 
 #include "IR/PBCOps.h"
 
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
 namespace mlir::pbc {
 
+/// Moves the Clifford rotation @p rotation one step toward the end of its
+/// qubits, or removes it.
+///
+/// The description of `pbc-absorb-clifford-rotations` in
+/// `Transforms/Passes.td` defines the rewrite, also through `pbc.layer`. One
+/// step does the first of these actions that applies:
+///
+/// 1. It drops the qubits with the letter `I`, and removes the rotation if
+///    all its letters are `I`.
+/// 2. It removes the rotation if all its qubits end.
+/// 3. It moves the rotation out of its layer if all its results go to
+///    `pbc.yield`.
+/// 4. It moves the rotation into the next `pbc.layer`, or past the next
+///    Pauli product measurement or non-Clifford rotation, together with the
+///    operations that depend on the rotation.
+///
+/// Every action replaces @p rotation, so its handle is not valid after a
+/// successful step. A step also replaces only operations after the rotation
+/// and the layers that it enters or leaves, whose bodies move without a copy.
+/// The operations before the rotation, also in its layer body, therefore keep
+/// their handles. A Clifford rotation never moves past another one: a later
+/// Clifford rotation on one of its qubits blocks it.
+///
+/// The IR must be linear (`qco::verifyLinearity`). A rotation in a layer body
+/// must commute with every later member of its layer, as the Clifford
+/// rotation of a merge does. Otherwise the layer can stop commuting, which
+/// `pbc::verifyLayers` reports.
+///
+/// \param rotation A Pauli or Clifford rotation (`k ≤ 2`).
+/// \param rewriter The rewriter that makes and reports every change.
+/// \returns The rotation that continues, or null if the step removed the
+///          rotation. Failure, without a change and without a diagnostic, if
+///          @p rotation is not a Pauli or Clifford rotation directly in the
+///          body of a `func.func` or of a `pbc.layer` there, or if an
+///          operation blocks it.
+[[nodiscard]] FailureOr<PPROp> advanceCliffordRotation(PPROp rotation,
+                                                       RewriterBase& rewriter);
+
+/// Moves the Clifford rotation @p rotation to the end of its qubits and
+/// removes it.
+///
+/// Calls `advanceCliffordRotation` until the step removes the rotation. Each
+/// step moves the rotation later in program order or removes it, so the loop
+/// ends. Absorb a later Clifford rotation on a shared qubit first, because it
+/// blocks @p rotation.
+///
+/// \param rotation A Pauli or Clifford rotation (`k ≤ 2`) directly in the
+///                 body of a `func.func` or of a `pbc.layer` there.
+/// \param rewriter The rewriter that makes and reports every change.
+/// \returns Failure if @p rotation is not such a rotation, with an error on
+///          it and no change. Failure if an operation blocks the rotation,
+///          with an error on the rotation and a note at its first blocking
+///          user if there is one. The rotation then stays where it is
+///          blocked, and the earlier steps stay applied.
+[[nodiscard]] LogicalResult absorbCliffordRotation(PPROp rotation,
+                                                   RewriterBase& rewriter);
+
 /// Moves the Clifford rotations @p seeds to the end of their qubits and
 /// removes them, as `pbc-absorb-clifford-rotations` does.
 ///
-/// The description of `pbc-absorb-clifford-rotations` in
-/// `Transforms/Passes.td` defines the rewrite, also through `pbc.layer`. Each
-/// seed must be a Pauli or Clifford rotation (`k ≤ 2`) directly in the body of
-/// a `func.func` or of a `pbc.layer` there, and the IR must be linear
-/// (`qco::verifyLinearity`). A seed in a layer body must commute with every
-/// later member of its layer, as the Clifford rotation of a merge does.
-/// Otherwise the layer can stop commuting, which `pbc::verifyLayers` reports.
+/// Sorts the seeds of each function into program order: by the position in
+/// the function body of the seed or of its layer, then by the position in
+/// the layer body. Then calls `absorbCliffordRotation` from the last seed to
+/// the first, so that a later seed never blocks an earlier one. The result
+/// does not depend on the order of @p seeds. After a seed that cannot be
+/// absorbed, the function continues with the next seed.
 ///
-/// \returns Failure, after a partial rewrite, if a Pauli or Clifford rotation
-///          remains in a function that contained a seed, also in a layer
-///          body, with an error on each such rotation and a note at its first
-///          blocking user.
-[[nodiscard]] LogicalResult absorbCliffordRotations(ArrayRef<PPROp> seeds);
+/// The conditions of `advanceCliffordRotation` apply to each seed.
+///
+/// \param seeds Pauli or Clifford rotations (`k ≤ 2`), each directly in the
+///              body of a `func.func` or of a `pbc.layer` there.
+/// \param rewriter The rewriter that makes and reports every change.
+/// \returns Failure, after a partial rewrite, if a seed remains, with the
+///          diagnostics of `absorbCliffordRotation` for each seed that
+///          remains.
+[[nodiscard]] LogicalResult absorbCliffordRotations(ArrayRef<PPROp> seeds,
+                                                    RewriterBase& rewriter);
+
+/// Adds the pattern that does one `advanceCliffordRotation` step to
+/// @p patterns.
+///
+/// The pattern matches a `pbc.ppr` for which the step succeeds. Use it to
+/// absorb Clifford rotations in a pass that applies its own patterns. The
+/// greedy pattern driver adds new operations to its worklist only in its
+/// scope. By default, `applyOpPatternsGreedily` sets the scope to the closest
+/// region that contains all its operations. If that region is a layer body,
+/// set the scope to the function body (`GreedyRewriteConfig::setScope`), or a
+/// rotation that leaves the layer stops there.
+void populateAbsorbCliffordRotationPatterns(RewritePatternSet& patterns);
 
 /// Returns true if @p qubit reaches the end of its qubit through Pauli product
 /// measurements, non-Clifford rotations, and layers only.

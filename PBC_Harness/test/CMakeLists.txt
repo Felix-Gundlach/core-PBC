@@ -15,6 +15,7 @@ add_executable(
   test_pbc_ir.cpp
   test_pbc_layer_reduction.cpp
   test_pbc_layers.cpp
+  test_pbc_mcr.cpp
   test_pbc_normal_form.cpp
   test_pbc_to_qco.cpp
   test_qco_to_pbc.cpp)
@@ -39,7 +40,8 @@ target_link_libraries(
     MLIRQCOUtils
     MLIRQTensorDialect
     MLIRSCFDialect
-    MLIRSupportMQT)
+    MLIRSupportMQT
+    MLIRTransformUtils)
 mqt_mlir_configure_unittest_target(${pbc_test_target} REQUIRES_EH)
 
 add_test(

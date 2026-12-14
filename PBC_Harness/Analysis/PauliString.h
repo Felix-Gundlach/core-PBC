@@ -16,6 +16,7 @@
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstddef>
+#include <optional>
 
 namespace mlir::pbc {
 
@@ -36,6 +37,16 @@ public:
   ///
   /// The product grows if @p wire is not below its size.
   void multiply(unsigned wire, Pauli letter);
+
+  /// Multiplies @p rhs into the product from the right and returns the phase.
+  ///
+  /// Let `P` be the product before the call and `Q` the product after it.
+  /// The function returns the exponent `e` in {0, 1, 2, 3} with
+  /// `P·rhs = i^e·Q`. Each wire on which the letters anticommute adds `i` for
+  /// the letter pairs XY, YZ, and ZX and `−i` for YX, ZY, and XZ, because
+  /// `XY = iZ`. The product grows if @p rhs has more wires. The cost is
+  /// linear in the number of 64-bit words of @p rhs.
+  unsigned multiplyWithPhase(const PauliString& rhs);
 
   /// Returns the letter on @p wire. Wires beyond the size have the letter I.
   [[nodiscard]] Pauli getLetter(unsigned wire) const;
@@ -65,5 +76,29 @@ private:
   llvm::BitVector x_;
   llvm::BitVector z_;
 };
+
+/// Tests the multi-product commutation relation (MCR) for four Pauli
+/// products and returns its sign.
+///
+/// Mori, Hakoshima, and Fujii (arXiv:2509.20052, Definition 2 and
+/// Theorem 2) show that two pairs of π/8 rotations, `A`, `B` and `C`, `D`,
+/// can exchange places as blocks if `A` and `B` commute, `C` anticommutes
+/// with `A` and `B`, and `D = −ABC` for the signed axes. This function tests
+/// the unsigned products: @p c must anticommute with @p a and @p b, @p a and
+/// @p b must have different axes, and `abc` must be `±d`. If `abc` is not
+/// Hermitian, which is the case exactly when @p a and @p b anticommute, the
+/// relation does not hold.
+///
+/// For rotations with the signs `s_A`, `s_B`, `s_C`, and `s_D` and the
+/// returned sign `s`, the signed axes satisfy `D = σ·ABC` with
+/// `σ = s_D·s·s_A·s_B·s_C`. The relation does not depend on the order of
+/// @p c and @p d. The products may have different sizes.
+///
+/// \returns The sign `s` with `d = s·abc`, or `std::nullopt` if the relation
+///          does not hold up to this sign.
+[[nodiscard]] std::optional<Sign> getMultiProductSign(const PauliString& a,
+                                                      const PauliString& b,
+                                                      const PauliString& c,
+                                                      const PauliString& d);
 
 } // namespace mlir::pbc

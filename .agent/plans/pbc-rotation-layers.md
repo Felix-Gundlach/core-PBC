@@ -39,11 +39,12 @@ any angle. [References](#references) lists the cited papers.
 The input is a function in PBC normal form (`pbc::verifyNormalForm`). Grouping
 also needs the dependence condition of decision 8. Out of scope: splitting
 layers for hardware limits, multi-product commutation rewrites, and other
-consumers of layers, which the representation supports (decision 4); moving
-Clifford rotations past `pbc.layer` (layer-aware absorption); measurements and
-classically conditioned operations inside layers (decision 2); functions with
-more than one block; rotations in other regions; Python bindings; and pages in
-`docs/`.
+consumers of layers, which the representation supports (decision 4);
+measurements and classically conditioned operations inside layers (decision 2);
+functions with more than one block; rotations in other regions; Python bindings;
+and pages in `docs/`. Absorption through `pbc.layer` came later, in
+[pbc-layer-aware-absorption.md](pbc-layer-aware-absorption.md); decisions 2 to 5
+describe its effect on layers.
 
 | Path                                                         | Contents                                                                                     |
 | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
@@ -53,7 +54,7 @@ more than one block; rotations in other regions; Python bindings; and pages in
 | `PBC_Harness/Analysis/NormalForm.{h,cpp}`                    | Uses `WireNumbering`; accepts `pbc.layer`                                                    |
 | `PBC_Harness/IR/PBCOps.td`, `IR/PBCOps.cpp`                  | `pbc.layer`, `pbc.yield`, and the rotation matrix that `pbc.ppr` and `pbc.layer` share       |
 | `PBC_Harness/Transforms/RotationMotion.{h,cpp}`              | Reordering, grouping, inlining, splitting, and `transformRotationsOnCopy`                    |
-| `PBC_Harness/Transforms/CliffordAbsorption.h`                | `absorbCliffordRotations` and `reachesQubitEnd`, exported from `AbsorbCliffordRotations.cpp` |
+| `PBC_Harness/Transforms/CliffordAbsorption.h`                | The absorption step and functions, and `reachesQubitEnd`                                     |
 | `PBC_Harness/Transforms/ReduceLayers.{h,cpp}`                | `pbc-reduce-layers` and `pbc::reduceLayers`                                                  |
 | `PBC_Harness/Transforms/GroupLayers.cpp`                     | `pbc-group-layers`                                                                           |
 | `PBC_Harness/Transforms/InlineLayers.cpp`                    | `pbc-inline-layers`                                                                          |
@@ -195,8 +196,10 @@ Read on 3 December 2026.
 2. **A layer contains only non-Clifford rotations** (`pbc.ppr` with any `k ≥ 3`,
    Sec. 6.1). For Clifford+T input, a layer is a T layer, and each member
    consumes one magic state (Fig. 7). Clifford rotations stay outside:
-   absorption removes them. Measurements stay outside: in normal form they
-   follow all rotations, and their classical outcomes create dependences that
+   absorption removes them. `pbc::verifyLayers` checks this rule, and the
+   verifier does not, because absorption moves Clifford rotations through layer
+   bodies (decision 3). Measurements stay outside: in normal form they follow
+   all rotations, and their classical outcomes create dependences that
    commutation does not capture. Catalyst allows PPMs in layers; a measurement
    layer can be added later. Classically conditioned rotations would need
    dependence edges in the layering; the dependence condition of decision 8
@@ -226,11 +229,13 @@ Read on 3 December 2026.
    - Semantics: the product of the member rotations. The members must commute
      pairwise, so passes may reorder, merge, or split them freely. An empty body
      is the identity.
-   - The verifier checks only structure, in linear time: members are `pbc.ppr`
-     with `k ≥ 3`, block argument `i` flows through the members to operand `i`
-     of `pbc.yield`, and each qubit value has one use. It does not check
-     commutation, as `scf.parallel` does not check independence; the pairwise
-     check costs `O(m²·w/64)` and lives in `pbc::verifyLayers`.
+   - The verifier checks only structure, in linear time: members are `pbc.ppr`,
+     block argument `i` flows through the members to operand `i` of `pbc.yield`,
+     and each qubit value has one use. It does not check commutation, as
+     `scf.parallel` does not check independence; the pairwise check costs
+     `O(m²·w/64)` and lives in `pbc::verifyLayers`. The verifier also allows
+     Clifford members (`k ≤ 2`), which exist only while Clifford absorption
+     moves them through the body; `pbc::verifyLayers` rejects them.
    - `getUnitaryMatrix` multiplies the member matrices with the builder that
      `PPROp::getUnitaryMatrix` uses. `qco::composeBodyMatrix` supports only one-
      and two-qubit embeddings and full-width operations. The matrix is dense, so
@@ -253,26 +258,30 @@ Read on 3 December 2026.
      A port-limited scheduler such as RELIQ splits layers this way; the number
      of layer operations is then the scheduled depth, while `summarizeLayers`
      still reports the logical depth.
-   - `verifyLayers` reports the first anticommuting pair of each layer, with an
-     error on the later member and a note at the earlier one. Passes that create
-     layers assert it, so the check runs only with assertions. Catalyst's GF(2)
-     basis lowers the cost to `O(m·w²/64)` if larger layers need it.
+   - `verifyLayers` reports the first Clifford member of each layer, and the
+     first anticommuting pair, with an error on the later member and a note at
+     the earlier one. Passes that create layers assert it, so the check runs
+     only with assertions. Catalyst's GF(2) basis lowers the cost to
+     `O(m·w²/64)` if larger layers need it.
 
 5. **Which passes keep, drop, or require layers.**
 
    | Pass or check                                | Flat input | Grouped input                                                                  | Output  |
    | -------------------------------------------- | ---------- | ------------------------------------------------------------------------------ | ------- |
    | `qco-to-pbc`                                 | QCO input  | not applicable                                                                 | flat    |
-   | `pbc-absorb-clifford-rotations`              | supported  | fails before any change if a function with Clifford rotations contains a layer | flat    |
+   | `pbc-absorb-clifford-rotations`              | supported  | moves Clifford rotations through the layers                                    | grouped |
    | `pbc-reduce-layers`                          | supported  | inlines the layers first                                                       | flat    |
    | `pbc-group-layers`                           | supported  | inlines the layers first and recomputes them                                   | grouped |
    | `pbc-inline-layers`                          | no change  | inlines every layer                                                            | flat    |
    | `pbc::verifyNormalForm`                      | supported  | treats a layer like a rotation: no layer after a measurement                   | none    |
-   | `pbc::verifyLayers`                          | succeeds   | checks commutation                                                             | none    |
+   | `pbc::verifyLayers`                          | succeeds   | checks that the members are non-Clifford and commute                           | none    |
    | `computeRotationLayering`, `summarizeLayers` | supported  | reads members in body order at the position of their layer                     | none    |
 
-   Without the absorption pre-check, absorption would stop at a layer as a
-   blocking user, after a partial rewrite.
+   Absorption conjugates every member that a Clifford rotation passes, so the
+   members still commute. A Clifford rotation that starts in a layer body keeps
+   the layer valid only if it commutes with the later members, as the remainder
+   of a merge does. The layers then pass `verifyLayers`, but they need not be
+   the fixed point; run `pbc-group-layers` again if it matters.
 
 6. **Shared wire identity and symplectic products.** `WireNumbering` moved from
    `NormalForm.cpp` to `Analysis/Wires.{h,cpp}`. It numbers wires densely in
@@ -378,17 +387,18 @@ Read on 3 December 2026.
 
 11. **Clifford remainders are absorbed; merges that cannot be absorbed are
     skipped.** `absorbCliffordRotations` (`Transforms/CliffordAbsorption.h`)
-    holds the layer pre-check of decision 5, the greedy driver, and the check
-    for remaining Clifford rotations; the absorption pass calls it too. A merge
-    with a Clifford part applies only if every wire of the axis ends in the
-    function after its measurements (`pbc::reachesQubitEnd`): at `qco.sink`,
-    `qco.reset`, or in a deallocated register. Otherwise the pass skips and
-    counts it, for example when the function returns the qubit. The pass decides
-    every merge of an iteration before it changes the IR, because a merge does
-    not move the end of another group's wire. It passes the remainders to the
-    driver in block order. Because a Clifford rotation never moves past another
-    one, two remainders on a shared wire are both absorbed only because the
-    driver's worklist handles the last seed first.
+    absorbs the remainders with the pass's rewriter; the absorption pass calls
+    it too. A merge with a Clifford part applies only if every wire of the axis
+    ends in the function after its measurements (`pbc::reachesQubitEnd`): at
+    `qco.sink`, `qco.reset`, or in a deallocated register. Otherwise the pass
+    skips and counts it, for example when the function returns the qubit. The
+    pass decides every merge of an iteration before it changes the IR, because a
+    merge does not move the end of another group's wire. A Clifford rotation
+    never moves past another one, so `absorbCliffordRotations` sorts the
+    remainders into program order and absorbs them from the last to the first.
+    Two remainders on a shared wire are therefore both absorbed, in any order in
+    which the pass passes them
+    ([pbc-absorption-steps.md](pbc-absorption-steps.md)).
 
 12. **The passes change a function only on success.** `transformRotationsOnCopy`
     runs a pass's steps on a clone of each function with rotations or layers and
@@ -476,20 +486,19 @@ Accepted cases:
     the absorption tests do.
 
 Operation cases: custom and generic round trips of `pbc.layer`, including an
-empty layer; the verifier rejects a Clifford member, a measurement, a captured
-qubit, swapped yield operands, a value used twice, and mismatched types;
-`verifyLayers` rejects anticommuting members; `verifyNormalForm` accepts layers
-before measurements and rejects a layer after one.
+empty layer; the verifier rejects a measurement, a captured qubit, swapped yield
+operands, a value used twice, and mismatched types; `verifyLayers` rejects
+anticommuting members and a Clifford member; `verifyNormalForm` accepts layers
+before measurements and rejects a layer after one and a Clifford member.
 
 Rejected cases expect a diagnostic at `loc("offending")` and IR that
 `areModulesStructurallyEquivalent` finds unchanged: a Clifford rotation after a
 layer that only the copy inlines (both passes); a register round trip between
 two anticommuting rotations and an allocation after a `qco.sink` between
 rotations (grouping rejects both, reduction accepts and keeps them); an order
-for `reorderRotations` that exchanges an anticommuting pair; absorption on a
-function with a layer and a Clifford rotation; a split with the wrong number of
-parts; non-contiguous `groupLayer` members; and a rotation inside `qco.ctrl` for
-the analysis.
+for `reorderRotations` that exchanges an anticommuting pair; a split with the
+wrong number of parts; non-contiguous `groupLayer` members; and a rotation
+inside `qco.ctrl` for the analysis.
 
 Commands, from the repository root:
 
@@ -521,13 +530,9 @@ Design limitations:
 - When an operation with memory effects blocks the absorption of a merge, for
   example a `qco.alloc` between the sink of one qubit and the next measurement
   of another, reduction fails for the whole function and keeps it unchanged. A
-  per-merge fallback needs the movability check of the absorption pattern before
-  the merge, or a retry without the blocked group.
-- Two Clifford remainders on a shared wire are absorbed only because the greedy
-  driver handles the last seed first (decision 11). If that order changes,
-  reduction fails safely instead of merging. Absorbing the seeds one at a time
-  from the last, or letting a remainder move past a later one that commutes with
-  it, would remove the dependence on the driver.
+  per-merge fallback needs the movability check of the absorption step
+  (`advanceCliffordRotation`) before the merge, or a retry without the blocked
+  group.
 - Qubit reuse: an allocation after a sink between rotations blocks grouping.
   Letting `qco.alloc` move before the `qco.sink` of another qubit would remove
   this, at the cost of a higher peak qubit count.
@@ -537,9 +542,8 @@ Design limitations:
 
 Extensions:
 
-- Layer-aware absorption: conjugate every member when a Clifford rotation passes
-  a layer. Members stay commuting, so merges in grouped IR would need no
-  inlining.
+- Merges in grouped IR: with layer-aware absorption, a merge could create its
+  Clifford remainder in the layer body and absorb it there, without inlining.
 - Hardware-aware splitting, for example RELIQ's port model and list scheduling,
   on top of `splitLayer`.
 - MCR rewrites on flat IR, after `pbc-inline-layers` and before reduction and

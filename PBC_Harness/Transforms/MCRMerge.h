@@ -1,0 +1,211 @@
+/*
+ * Copyright (c) 2023 - 2026 Chair for Design Automation, TUM
+ * Copyright (c) 2025 - 2026 Munich Quantum Software Company GmbH
+ * All rights reserved.
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Licensed under the MIT License
+ */
+
+/// @file MCRMerge.h
+/// Declares the MCR merge step, which exchanges two pairs of π/8 rotations by
+/// the multi-product commutation relation (MCR) when the exchange lets
+/// rotations with equal axes merge, and the strategy of `pbc-mcr-merge`.
+///
+/// The rewrites StandardMCR and EndpointMCR (`MultiProductCommutation.h`)
+/// keep the number of π/8 rotations. They pay off when they bring a rotation
+/// next to another rotation with the same axis, so that the two merge into a
+/// π/4 rotation or cancel. One MCR merge step applies one rewrite, merges each
+/// pair of rotations that the rewrite brings together, and absorbs the
+/// Clifford rotations that the rewrite and the merges create. A step applies
+/// only if it enables at least one merge, so it removes at least two π/8
+/// rotations. The functions that match and apply one step are public, so that
+/// a caller can choose the steps in another way than `mergeWithMCR`.
+///
+/// Layers are the fixed-point layers of `pbc::computeRotationLayering`, which
+/// equal the T layers of Mori, Hakoshima, and Fujii (arXiv:2509.20052,
+/// Definition 1). `MultiProductCommutation.h` describes the notation.
+
+#pragma once
+
+#include "Analysis/Layering.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
+
+#include "llvm/ADT/SmallVector.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <utility>
+
+namespace mlir::pbc {
+
+/// The rewrite of an MCR merge step.
+enum class MCRRewrite : uint8_t {
+  /// StandardMCR (`applyStandardMCR`) on two adjacent layers.
+  Standard,
+  /// EndpointMCR (`applyEndpointMCR`) around a layer with two rotations.
+  Endpoint,
+};
+
+/// One MCR merge step that `matchMCRMergeStep` or `findMCRMergeStep` found.
+///
+/// The indices refer to the `RotationLayering` that the step was found in.
+struct MCRMergeStep {
+  /// The rewrite.
+  MCRRewrite rewrite;
+  /// The four rotations, as indices into `RotationLayering::rotations`, in
+  /// the parameter order of `applyStandardMCR` (`A, B, C, D`) or
+  /// `applyEndpointMCR` (`C, A, B, D`).
+  std::array<unsigned, 4> window;
+  /// True if the rewrite splits a rotation into a Clifford rotation and the
+  /// rest, the π/8 rotation with the opposite sign.
+  bool splits;
+  /// For each merge that the step enables: the position in `window` of the
+  /// rotation, which for a split rotation is its rest, and the index of its
+  /// partner. Each pair consists of two π/8 rotations with one axis.
+  SmallVector<std::pair<unsigned, unsigned>, 4> merges;
+};
+
+/// The rewrites that `findMCRMergeStep` and `mergeWithMCR` use.
+struct MCRMergeOptions {
+  /// Use StandardMCR.
+  bool standard = true;
+  /// Use EndpointMCR.
+  bool endpoint = true;
+};
+
+/// The counts of one `mergeWithMCR` call.
+///
+/// These are the statistics of `pbc-mcr-merge` for one function. Pass
+/// statistics count only in builds with `LLVM_ENABLE_STATS`, so tests and
+/// tools read the counts here.
+struct MCRMergeCounts {
+  /// The number of rotations in the input.
+  size_t numRotationsBefore = 0;
+  /// The number of rotations in the output.
+  size_t numRotationsAfter = 0;
+  /// The number of fixed-point layers of the input.
+  size_t numLayersBefore = 0;
+  /// The number of fixed-point layers of the output.
+  size_t numLayersAfter = 0;
+  /// The number of steps with StandardMCR.
+  size_t numStandardSteps = 0;
+  /// The number of steps with EndpointMCR.
+  size_t numEndpointSteps = 0;
+  /// The number of steps that split a rotation.
+  size_t numSplits = 0;
+  /// The number of merges that the steps enabled.
+  size_t numStepMerges = 0;
+  /// The number of merged groups of the plain merging of `pbc-reduce-layers`
+  /// before the first step and after each step.
+  size_t numPlainMerges = 0;
+};
+
+/// Checks whether the rotations @p window form an MCR merge step.
+///
+/// The window must be one of these, with every rotation a π/8 rotation
+/// (angle exponent `k = 3`):
+///
+/// - StandardMCR: `A` and `B` are in layer ℓ, and `C` and `D` in layer ℓ+1.
+/// - EndpointMCR: layer ℓ contains exactly `A` and `B`, `C` is in layer ℓ−1,
+///   and `D` is in layer ℓ+1.
+///
+/// The relation must hold (`getMultiProductSign`), and the signs select the
+/// direct case or the split case of the rewrite. The step executes this order
+/// of all rotations: the layers in order, each in program order, except that
+/// the window is contiguous. StandardMCR puts `A, B` at the end of layer ℓ and
+/// `C, D` at the start of layer ℓ+1. EndpointMCR puts `C` at the end of layer
+/// ℓ−1 and `D` at the start of layer ℓ+1. In this order, with the window
+/// replaced by the result of the rewrite, the function scans in both
+/// directions from each π/8 rotation `R` of the result. A scan stops at the
+/// first rotation that anticommutes with `R`, which can be the Clifford
+/// rotation of a split. The first rotation with the axis of `R` before that
+/// point is a partner if it is a π/8 rotation. Every partner is outside the
+/// window, and it could not merge with `R` before the rewrite.
+///
+/// The cost is `O(n·W/64)` for `n` rotations on `W` wires. The IR does not
+/// change.
+///
+/// \param layering The layering of a function in PBC normal form.
+/// \param rewrite The rewrite.
+/// \param window Indices into `layering.rotations`, in the parameter order of
+///               `applyStandardMCR` or `applyEndpointMCR`.
+/// \returns The step, or `std::nullopt` if the window does not match or
+///          enables no merge.
+[[nodiscard]] std::optional<MCRMergeStep>
+matchMCRMergeStep(const RotationLayering& layering, MCRRewrite rewrite,
+                  std::array<unsigned, 4> window);
+
+/// Returns the first MCR merge step of @p layering in a fixed search order.
+///
+/// For ℓ = 0, 1, …, the search tries the StandardMCR windows of layers ℓ and
+/// ℓ+1, then the EndpointMCR windows with middle layer ℓ+1. For StandardMCR,
+/// the pairs `A, B` of layer ℓ come in lexicographic order of their positions
+/// in the layer, and `C` runs over layer ℓ+1 in order. `D` is the first π/8
+/// rotation of layer ℓ+1 after `C` with the axis of `ABC`. For EndpointMCR,
+/// `A` and `B` are the two rotations of the middle layer, `C` runs over layer
+/// ℓ, and `D` is the first π/8 rotation of layer ℓ+2 with the axis of `ABC`.
+/// The first window that `matchMCRMergeStep` accepts wins.
+///
+/// The cost is `O(Σ_ℓ m_ℓ²·m_{ℓ+1}·W/64)` for the relation tests, where `m_ℓ`
+/// is the size of layer ℓ and `W` the number of wires, plus `O(n·W/64)` for
+/// each window that satisfies the relation.
+///
+/// \param layering The layering of a function in PBC normal form.
+/// \param options The rewrites to try. The search skips the windows of the
+///                other rewrite.
+/// \returns The step, or `std::nullopt` if no window enables a merge.
+[[nodiscard]] std::optional<MCRMergeStep>
+findMCRMergeStep(const RotationLayering& layering,
+                 const MCRMergeOptions& options);
+
+/// Applies the MCR merge step @p step to @p func.
+///
+/// The step executes the order of `matchMCRMergeStep` with
+/// `pbc::reorderRotations`, applies the rewrite to the window, which is then
+/// contiguous, merges each rotation of `step.merges` with its partner
+/// (`mergeRotationGroup`), and absorbs the Clifford rotation of a split and
+/// the Clifford rotations of the merges (`absorbCliffordRotations`). Each
+/// merge removes two π/8 rotations. The step keeps the measurement outcomes
+/// and their probabilities. It does not add a global phase.
+///
+/// \param func A function in PBC normal form without `pbc.layer` that passes
+///             `pbc::checkReorderable`.
+/// \param layering The layering of @p func, without a change to @p func since
+///                 it was computed.
+/// \param step A step that `matchMCRMergeStep` or `findMCRMergeStep`
+///             returned for @p layering.
+/// \param rewriter The rewriter that makes and reports every change.
+/// \returns Failure, with a diagnostic, if a Clifford rotation cannot be
+///          absorbed, for example because @p func returns its qubit. The
+///          function is then changed and not in normal form, but it keeps the
+///          outcome distribution. Failure under the conditions above
+///          indicates a defect in the caller or in this function.
+[[nodiscard]] LogicalResult applyMCRMergeStep(func::FuncOp func,
+                                              const RotationLayering& layering,
+                                              const MCRMergeStep& step,
+                                              RewriterBase& rewriter);
+
+/// Lowers the number of π/8 rotations of @p func with MCR merge steps, as
+/// `pbc-mcr-merge` does.
+///
+/// The description of `pbc-mcr-merge` in `Transforms/Passes.td` defines the
+/// strategy, its input, and its failures. A function without rotations does
+/// not change.
+///
+/// \param func The function, which the call changes in place.
+/// \param options The rewrites to use.
+/// \returns The counts, or failure with a diagnostic. If an input check
+///          fails, @p func does not change. If an absorption fails, @p func is
+///          partially rewritten.
+[[nodiscard]] FailureOr<MCRMergeCounts>
+mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options = {});
+
+} // namespace mlir::pbc

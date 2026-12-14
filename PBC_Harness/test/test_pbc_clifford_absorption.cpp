@@ -46,8 +46,10 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -138,11 +140,14 @@ protected:
   /// every other rotation, every measurement, and every layer, pass
   /// `pbc::verifyLayers`, and have the outcome distribution of the input.
   ///
+  /// \param absorb Absorbs the rotations; by default the pass.
   /// \returns The distribution of the result.
-  static std::optional<Distribution> expectAbsorbed(ModuleOp moduleOp) {
+  static std::optional<Distribution>
+  expectAbsorbed(ModuleOp moduleOp,
+                 function_ref<LogicalResult(ModuleOp)> absorb = runAbsorption) {
     auto expected = simulateOutcomes(moduleOp);
     const auto before = countOperations(moduleOp);
-    EXPECT_TRUE(succeeded(runAbsorption(moduleOp)));
+    EXPECT_TRUE(succeeded(absorb(moduleOp)));
     EXPECT_TRUE(succeeded(verify(moduleOp)));
     EXPECT_TRUE(succeeded(qco::verifyLinearity(moduleOp)));
     const auto after = countOperations(moduleOp);
@@ -588,8 +593,151 @@ TEST_F(CliffordAbsorptionTest, RandomProgramsKeepOutcomeDistribution) {
 }
 
 //===----------------------------------------------------------------------===//
+// Library functions
+//===----------------------------------------------------------------------===//
+
+} // namespace
+
+/// Returns the Pauli and Clifford rotations of @p moduleOp in program order.
+static SmallVector<PPROp> collectCliffordRotations(ModuleOp moduleOp) {
+  SmallVector<PPROp> rotations;
+  moduleOp.walk([&](PPROp rotation) {
+    if (rotation.isClifford()) {
+      rotations.push_back(rotation);
+    }
+  });
+  return rotations;
+}
+
+namespace {
+
+// absorbCliffordRotation removes one rotation and leaves the earlier one,
+// which the later one blocks, where it is.
+TEST_F(CliffordAbsorptionTest, AbsorbsOneRotation) {
+  auto moduleOp = parseValid(R"mlir(
+    func.func @main() -> (i1, i1) {
+      %a = qco.alloc : !qco.qubit
+      %b = qco.alloc : !qco.qubit
+      %a0 = pbc.ppr Y pi_8 %a : !qco.qubit
+      %b0 = pbc.ppr X pi_8 %b : !qco.qubit
+      %a1, %b1 = pbc.ppr XZ pi_4 %a0, %b0 : !qco.qubit, !qco.qubit
+      %a2 = pbc.ppr Z pi_8 %a1 : !qco.qubit
+      %a3 = pbc.ppr Y pi_4 %a2 : !qco.qubit
+      %a4, %m0 = pbc.ppm X %a3 : !qco.qubit
+      %b2, %m1 = pbc.ppm Y %b1 : !qco.qubit
+      qco.sink %a4 : !qco.qubit
+      qco.sink %b2 : !qco.qubit
+      return %m0, %m1 : i1, i1
+    })mlir");
+  ASSERT_TRUE(moduleOp);
+  auto expected = simulateOutcomes(*moduleOp);
+  ASSERT_TRUE(expected);
+  auto rotations = collectCliffordRotations(*moduleOp);
+  ASSERT_EQ(rotations.size(), 2U);
+  PPROp earlier = rotations[0];
+  IRRewriter rewriter(&context);
+
+  ASSERT_TRUE(succeeded(pbc::absorbCliffordRotation(rotations[1], rewriter)));
+  ASSERT_TRUE(succeeded(verify(*moduleOp)));
+  EXPECT_EQ(collectCliffordRotations(*moduleOp), SmallVector<PPROp>({earlier}));
+  auto afterOne = simulateOutcomes(*moduleOp);
+  ASSERT_TRUE(afterOne);
+  expectSameDistribution(*expected, *afterOne);
+
+  ASSERT_TRUE(succeeded(pbc::absorbCliffordRotation(earlier, rewriter)));
+  ASSERT_TRUE(succeeded(verify(*moduleOp)));
+  EXPECT_TRUE(succeeded(pbc::verifyNormalForm(*moduleOp)));
+  auto afterBoth = simulateOutcomes(*moduleOp);
+  ASSERT_TRUE(afterBoth);
+  expectSameDistribution(*expected, *afterBoth);
+}
+
+// absorbCliffordRotations sorts the seeds itself, so the order in which the
+// caller passes them does not change the result.
+TEST_F(CliffordAbsorptionTest, SeedOrderDoesNotChangeResult) {
+  for (uint32_t seed = 0; seed < 40; ++seed) {
+    for (const bool layered : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "seed " << seed << (layered ? ", layered" : ""));
+      std::array<OwningOpRef<ModuleOp>, 2> modules;
+      for (auto& moduleOp : modules) {
+        std::mt19937 rng(seed);
+        moduleOp = buildRandomProgram(&context, rng);
+        if (layered) {
+          groupCommutingRuns(moduleOp->lookupSymbol<func::FuncOp>("main"));
+        }
+      }
+      SmallVector<PPROp> inOrder = collectCliffordRotations(*modules[0]);
+      SmallVector<PPROp> reversed =
+          llvm::to_vector(llvm::reverse(collectCliffordRotations(*modules[1])));
+      IRRewriter rewriter(&context);
+      ASSERT_TRUE(succeeded(pbc::absorbCliffordRotations(inOrder, rewriter)));
+      ASSERT_TRUE(succeeded(pbc::absorbCliffordRotations(reversed, rewriter)));
+      EXPECT_TRUE(areModulesStructurallyEquivalent(*modules[0], *modules[1]));
+    }
+  }
+}
+
+// A pass that applies its own patterns can absorb the rotations with the
+// pattern of populateAbsorbCliffordRotationPatterns.
+TEST_F(CliffordAbsorptionTest, PatternKeepsOutcomeDistribution) {
+  auto absorbWithPatterns = [](ModuleOp moduleOp) {
+    RewritePatternSet patterns(moduleOp.getContext());
+    pbc::populateAbsorbCliffordRotationPatterns(patterns);
+    return applyPatternsGreedily(moduleOp, std::move(patterns));
+  };
+  for (uint32_t seed = 0; seed < 40; ++seed) {
+    for (const bool layered : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "seed " << seed << (layered ? ", layered" : ""));
+      std::mt19937 rng(seed);
+      auto moduleOp = buildRandomProgram(&context, rng);
+      if (layered) {
+        groupCommutingRuns(moduleOp->lookupSymbol<func::FuncOp>("main"));
+      }
+      expectAbsorbed(*moduleOp, absorbWithPatterns);
+    }
+  }
+}
+
+//===----------------------------------------------------------------------===//
 // Unsupported input
 //===----------------------------------------------------------------------===//
+
+// A blocked rotation stays, with an error on it and a note at the user that
+// blocks it.
+TEST_F(CliffordAbsorptionTest, ReportsBlockedRotation) {
+  auto moduleOp = parseValid(R"mlir(
+    func.func @main(%q: !qco.qubit) -> !qco.qubit {
+      %q1 = pbc.ppr X pi_4 %q : !qco.qubit loc("offending")
+      return %q1 : !qco.qubit loc("blocker")
+    })mlir");
+  ASSERT_TRUE(moduleOp);
+  auto rotations = collectCliffordRotations(*moduleOp);
+  ASSERT_EQ(rotations.size(), 1U);
+
+  auto hasName = [](Location loc, StringRef name) {
+    auto nameLoc = dyn_cast<NameLoc>(loc);
+    return nameLoc && nameLoc.getName() == name;
+  };
+  size_t numErrors = 0;
+  bool noteAtBlocker = false;
+  ScopedDiagnosticHandler handler(&context, [&](Diagnostic& diagnostic) {
+    if (diagnostic.getSeverity() == DiagnosticSeverity::Error &&
+        hasName(diagnostic.getLocation(), "offending")) {
+      ++numErrors;
+      for (const Diagnostic& note : diagnostic.getNotes()) {
+        noteAtBlocker |= hasName(note.getLocation(), "blocker");
+      }
+    }
+    return success();
+  });
+  IRRewriter rewriter(&context);
+  EXPECT_TRUE(failed(pbc::absorbCliffordRotation(rotations[0], rewriter)));
+  EXPECT_EQ(numErrors, 1U);
+  EXPECT_TRUE(noteAtBlocker);
+  EXPECT_EQ(collectCliffordRotations(*moduleOp).size(), 1U);
+}
 
 struct RejectionCase {
   const char* name;

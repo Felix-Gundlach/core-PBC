@@ -13,8 +13,13 @@ add_public_tablegen_target(PBCHarnessTransformsIncGen)
 add_library(
   PBCHarnessTransforms
   STATIC
-    AbsorbCliffordRotations.cpp GroupLayers.cpp InlineLayers.cpp ReduceLayers.cpp RotationMotion.cpp
-)
+    AbsorbCliffordRotations.cpp
+    GroupLayers.cpp
+    InlineLayers.cpp
+    MCRMerge.cpp
+    MultiProductCommutation.cpp
+    ReduceLayers.cpp
+    RotationMotion.cpp)
 add_dependencies(PBCHarnessTransforms PBCHarnessTransformsIncGen)
 target_link_libraries(
   PBCHarnessTransforms
@@ -28,6 +33,5 @@ target_link_libraries(
     MLIRMQTUtils
     MLIRQCOUtils
     MLIRQTensorDialect
-    MLIRSideEffectInterfaces
-    MLIRTransformUtils)
+    MLIRSideEffectInterfaces)
 mqt_mlir_target_use_project_options(PBCHarnessTransforms)

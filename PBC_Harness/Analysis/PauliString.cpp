@@ -21,6 +21,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 using namespace mlir;
 using namespace mlir::pbc;
@@ -43,6 +44,33 @@ void PauliString::multiply(unsigned wire, Pauli letter) {
     z_.flip(wire);
     break;
   }
+}
+
+unsigned PauliString::multiplyWithPhase(const PauliString& rhs) {
+  if (rhs.size() > size()) {
+    resize(rhs.size());
+  }
+  // Each anticommuting wire adds i or −i = i³, so the exponent is the number
+  // of anticommuting wires plus twice the number of wires with −i. On an
+  // anticommuting wire, the pairs YX, ZY, and XZ are exactly those for which
+  // x₁ ⊕ z₁ ⊕ x₂ ⊕ z₂ ⊕ x₁·z₂ is 1. The words of this product beyond those of
+  // rhs meet the letter I and add nothing.
+  ArrayRef<uintptr_t> x1 = x_.getData();
+  ArrayRef<uintptr_t> z1 = z_.getData();
+  ArrayRef<uintptr_t> x2 = rhs.x_.getData();
+  ArrayRef<uintptr_t> z2 = rhs.z_.getData();
+  unsigned exponent = 0;
+  for (size_t i = 0; i < x2.size(); ++i) {
+    const uintptr_t x1z2 = x1[i] & z2[i];
+    const uintptr_t anticommuting = x1z2 ^ (z1[i] & x2[i]);
+    const uintptr_t minusI =
+        anticommuting & (x1[i] ^ z1[i] ^ x2[i] ^ z2[i] ^ x1z2);
+    exponent += static_cast<unsigned>(std::popcount(anticommuting)) +
+                (2 * static_cast<unsigned>(std::popcount(minusI)));
+  }
+  x_ ^= rhs.x_;
+  z_ ^= rhs.z_;
+  return exponent & 3U;
 }
 
 Pauli PauliString::getLetter(unsigned wire) const {
@@ -99,4 +127,35 @@ void PauliString::resize(unsigned numWires) {
          "removed wires must have the letter I");
   x_.resize(numWires);
   z_.resize(numWires);
+}
+
+std::optional<Sign> mlir::pbc::getMultiProductSign(const PauliString& a,
+                                                   const PauliString& b,
+                                                   const PauliString& c,
+                                                   const PauliString& d) {
+  if (!c.anticommutes(a) || !c.anticommutes(b)) {
+    return std::nullopt;
+  }
+  PauliString product = a;
+  unsigned exponent = product.multiplyWithPhase(b);
+  if (product.getWeight() == 0) {
+    // a and b have the same axis, so abc = ±c.
+    return std::nullopt;
+  }
+  exponent += product.multiplyWithPhase(c);
+  // c commutes with ab, so the exponent is odd exactly when a and b
+  // anticommute. Then abc is not Hermitian.
+  if (exponent % 2 == 1) {
+    return std::nullopt;
+  }
+  // Wires beyond the size of a product have the letter I.
+  PauliString axis = d;
+  const unsigned numWires = std::max(product.size(), axis.size());
+  product.resize(numWires);
+  axis.resize(numWires);
+  if (product != axis) {
+    return std::nullopt;
+  }
+  // abc = i^e·d with an even e, so d = i^e·abc.
+  return exponent % 4 == 0 ? Sign::Plus : Sign::Minus;
 }
