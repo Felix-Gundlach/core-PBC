@@ -38,11 +38,12 @@ can choose the steps in another way.
 | `PBC_Harness/Transforms/Passes.td`            | The description of `pbc-mcr-merge` (def `MergeWithMCR`), the reference for its behavior, input, and failures                      |
 | `PBC_Harness/test/test_pbc_mcr.cpp`           | The tests of the step and the pass (fixture `MCRMergeTest`), after the tests of the rewrites (`MCRRewriteTest`)                   |
 
-`pbc-simple-setup` runs the pass in its last stage, `mcr`, after `reduced`. Out
-of scope: the paper's sweep schedule, identity padding, steps that pay off only
-after several exchanges, rotations with `k ≠ 3`, and functions that return
-qubits (decision 6). The [follow-ups](#limitations-and-follow-ups) describe
-these.
+`pbc-simple-setup` runs the pass in its last stage, `mcr`, after `reduced`.
+[pbc-mcr-padding.md](pbc-mcr-padding.md) later added identity padding as a third
+kind of step (`rewrites=padded`, off by default). Out of scope: the paper's
+sweep schedule, steps that pay off only after several exchanges, rotations with
+`k ≠ 3`, and functions that return qubits (decision 6). The
+[follow-ups](#limitations-and-follow-ups) describe these.
 
 ## Background
 
@@ -442,11 +443,12 @@ harness lint notes in
   functions. It needs the authors' guards (see
   [Background](#the-papers-mcr-compiler-and-the-authors-code)).
 - **Identity padding** (Sec. III.3; `attempt_mcr_retry` in the authors' code):
-  insert `ABC_{π/8}` and `ABC_{−π/8}` to create StandardMCR windows. It needs a
-  rule that keeps a result only if the T count drops.
-- **Larger middle layers for EndpointMCR.** The exchange stays valid if every
-  other member of the middle layer commutes with `C` or with `D`, so that it can
-  move out of the window.
+  padded steps, see [pbc-mcr-padding.md](pbc-mcr-padding.md). Padding that pays
+  off only in later steps is open there.
+- **Larger middle layers for EndpointMCR.** Padded steps cover them: an
+  EndpointMCR window is a padded window whose pad merges with `D`, and the
+  middle layer of a padded window can have any size, see
+  [pbc-mcr-padding.md](pbc-mcr-padding.md#endpointmcr-is-a-padded-standardmcr).
 - **Other angles.** The direct exchanges hold for any angle shared within each
   pair, and the merge arithmetic of `pbc-reduce-layers` handles mixed exponents.
   Partners with `k ≠ 3` then need the check that the sum has fewer non-Clifford

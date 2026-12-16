@@ -33,8 +33,9 @@ failures.
 
 Out of scope: the search for rotations to rewrite, merging, absorption, a pass,
 and a harness stage (all in [pbc-mcr-merge.md](pbc-mcr-merge.md) or later). Also
-out of scope: identity padding (Sec. III.3) and splits of rotations other than
-π/8 rotations.
+out of scope: identity padding (Sec. III.3), which
+[pbc-mcr-padding.md](pbc-mcr-padding.md) adds, and splits of rotations other
+than π/8 rotations.
 
 ## Background
 
@@ -147,7 +148,8 @@ identities, and the direct exchanges with the exponents 3 and 4 (see
    Supported rotations: every rotation has `k ≥ 3`, and the rotations of each
    pair (`A`, `B` and `C`, `D`) share an angle exponent. A split also needs
    `k = 3` for the split rotation. The split stays private until a second caller
-   needs it, for example identity padding.
+   needs it. Identity padding does not: it always chooses the direct case
+   ([pbc-mcr-padding.md](pbc-mcr-padding.md)).
 
 4. **New operations replace the window.** The function creates the new rotations
    before the window, then replaces the old ones from the last to the first in
@@ -264,8 +266,8 @@ harness notes of [pbc-dialect.md](pbc-dialect.md#validation).
 - **Splits of other angles.** `P_{π/2^k} = P_{π/2^(k−1)}·P_{−π/2^k}` holds for
   every `k`, but for `k > 3` the extra rotation is not a Clifford rotation, so
   the split does not help the T count.
-- **Identity padding** (Sec. III.3) inserts `ABC_{π/8}` and `ABC_{−π/8}`. It
-  would make the split public.
+- **Identity padding** (Sec. III.3): `applyPaddedStandardMCR`, see
+  [pbc-mcr-padding.md](pbc-mcr-padding.md).
 - **Linearity is a precondition.** The functions assume linear IR and do not
   check it. On IR where a value has several uses, the local wire numbering
   treats the uses as different wires, and the result is wrong.

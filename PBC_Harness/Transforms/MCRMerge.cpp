@@ -30,17 +30,18 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -56,10 +57,6 @@ namespace mlir::pbc {
 
 /// The angle exponent of a π/8 rotation.
 static constexpr uint64_t MCR_PI_8_EXPONENT = 3;
-
-/// Marks a scan item that is a rotation of the result of a rewrite.
-static constexpr unsigned NO_MCR_ROTATION =
-    std::numeric_limits<unsigned>::max();
 
 /// Returns the angle exponent of rotation @p index of @p layering.
 static uint64_t getMCRExponent(const RotationLayering& layering,
@@ -78,7 +75,7 @@ struct MCRScanItem {
   /// The angle exponent of the rotation.
   uint64_t exponent;
   /// The index into `RotationLayering::rotations`, or `NO_MCR_ROTATION` for a
-  /// rotation of the result.
+  /// rotation of the result of the rewrite.
   unsigned rotation;
 };
 
@@ -86,61 +83,107 @@ struct MCRScanItem {
 struct MCRStepOrder {
   /// Indices into `RotationLayering::rotations`.
   SmallVector<unsigned> rotations;
-  /// The position of the first window rotation in `rotations`. The four
-  /// window rotations follow there in parameter order.
+  /// The position of the first window rotation in `rotations`. The window
+  /// rotations follow there in parameter order.
   size_t windowStart = 0;
 };
 
 } // namespace
 
-/// Returns the window positions of the π/8 rotations of the result of
-/// @p rewrite, in the order of `MultiProductRewrite::rotations`.
-///
-/// In both rewrites, the split rotation is at window position 0, and the
-/// Clifford rotation of a split comes first.
-static std::array<unsigned, 4> getMCRResultOrder(MCRRewrite rewrite) {
-  // StandardMCR: A, B, C, D become C, D, A, B.
-  if (rewrite == MCRRewrite::Standard) {
-    return {2, 3, 0, 1};
-  }
-  // EndpointMCR: C, A, B, D become D, A, B, C.
-  return {3, 1, 2, 0};
+/// Returns the rotations of @p window, without the unused position of a
+/// padded step.
+static ArrayRef<unsigned> getMCRWindow(MCRRewrite rewrite,
+                                       const std::array<unsigned, 4>& window) {
+  return ArrayRef(window).take_front(rewrite == MCRRewrite::Padded ? 3 : 4);
 }
 
-/// Returns true if @p window has four distinct π/8 rotations in the layers
-/// that @p rewrite requires.
+/// Returns true if the pad of the padded window @p window goes before the
+/// window, that is, if `S` is in the layer before `P` and `Q`.
+static bool padsMCRWindowBefore(const RotationLayering& layering,
+                                const std::array<unsigned, 4>& window) {
+  return layering.layerOf[window[0]] != layering.layerOf[window[1]];
+}
+
+/// Returns the window positions of the non-Clifford rotations of the result
+/// of @p rewrite, in the order of `MultiProductRewrite::rotations` or
+/// `PaddedMultiProductRewrite::rotations`.
+///
+/// In StandardMCR and EndpointMCR, the split rotation is at window position
+/// 0, and the Clifford rotation of a split comes first. In a padded step,
+/// position 3 is the pad `X` and position 4 the compensation `Y`.
+///
+/// \param padsBefore For a padded step, true if `S` is the first window
+///                   rotation (`padsMCRWindowBefore`).
+static ArrayRef<unsigned> getMCRResultOrder(MCRRewrite rewrite,
+                                            bool padsBefore) {
+  // StandardMCR: A, B, C, D become C, D, A, B.
+  static constexpr std::array<unsigned, 4> STANDARD = {2, 3, 0, 1};
+  // EndpointMCR: C, A, B, D become D, A, B, C.
+  static constexpr std::array<unsigned, 4> ENDPOINT = {3, 1, 2, 0};
+  // Padded before: S, P, Q become Y, P, Q, X, S.
+  static constexpr std::array<unsigned, 5> PADDED_BEFORE = {4, 1, 2, 3, 0};
+  // Padded after: P, Q, S become S, X, P, Q, Y.
+  static constexpr std::array<unsigned, 5> PADDED_AFTER = {2, 3, 0, 1, 4};
+  switch (rewrite) {
+  case MCRRewrite::Standard:
+    return STANDARD;
+  case MCRRewrite::Endpoint:
+    return ENDPOINT;
+  case MCRRewrite::Padded:
+    return padsBefore ? ArrayRef<unsigned>(PADDED_BEFORE)
+                      : ArrayRef<unsigned>(PADDED_AFTER);
+  }
+  llvm_unreachable("unknown MCR rewrite");
+}
+
+/// Returns true if @p window has distinct π/8 rotations in the layers that
+/// @p rewrite requires.
 static bool hasMCRWindowLayers(const RotationLayering& layering,
                                MCRRewrite rewrite,
-                               std::array<unsigned, 4> window) {
-  for (auto [position, index] : llvm::enumerate(window)) {
+                               const std::array<unsigned, 4>& window) {
+  if (rewrite == MCRRewrite::Padded && window[3] != NO_MCR_ROTATION) {
+    return false;
+  }
+  ArrayRef<unsigned> rotations = getMCRWindow(rewrite, window);
+  for (auto [position, index] : llvm::enumerate(rotations)) {
     if (index >= layering.rotations.size() ||
         getMCRExponent(layering, index) != MCR_PI_8_EXPONENT ||
-        llvm::is_contained(ArrayRef(window).take_front(position), index)) {
+        llvm::is_contained(rotations.take_front(position), index)) {
       return false;
     }
   }
   auto layerAt = [&](unsigned position) {
     return layering.layerOf[window[position]];
   };
-  if (rewrite == MCRRewrite::Standard) {
+  switch (rewrite) {
+  case MCRRewrite::Standard:
     // A and B in layer ℓ, C and D in layer ℓ+1.
     return layerAt(0) == layerAt(1) && layerAt(2) == layerAt(3) &&
            layerAt(2) == layerAt(0) + 1;
+  case MCRRewrite::Endpoint:
+    // C in layer ℓ−1, exactly A and B in layer ℓ, D in layer ℓ+1.
+    return layerAt(1) == layerAt(2) && layerAt(0) + 1 == layerAt(1) &&
+           layerAt(3) == layerAt(1) + 1 &&
+           layering.layers[layerAt(1)].size() == 2;
+  case MCRRewrite::Padded:
+    // S in layer ℓ and P, Q in layer ℓ+1, or P, Q in layer ℓ and S in layer
+    // ℓ+1.
+    return (layerAt(1) == layerAt(2) && layerAt(1) == layerAt(0) + 1) ||
+           (layerAt(0) == layerAt(1) && layerAt(2) == layerAt(0) + 1);
   }
-  // C in layer ℓ−1, exactly A and B in layer ℓ, D in layer ℓ+1.
-  return layerAt(1) == layerAt(2) && layerAt(0) + 1 == layerAt(1) &&
-         layerAt(3) == layerAt(1) + 1 &&
-         layering.layers[layerAt(1)].size() == 2;
+  llvm_unreachable("unknown MCR rewrite");
 }
 
-/// Tests the relation for @p window and selects the case of @p rewrite.
+/// Tests the relation for @p window and selects the case of @p rewrite, which
+/// is StandardMCR or EndpointMCR.
 ///
 /// \returns True if the rewrite splits a rotation, false if it exchanges the
 ///          rotations directly, or `std::nullopt` if the relation does not
 ///          hold.
 static std::optional<bool> getMCRSplit(const RotationLayering& layering,
                                        MCRRewrite rewrite,
-                                       std::array<unsigned, 4> window) {
+                                       const std::array<unsigned, 4>& window) {
+  assert(rewrite != MCRRewrite::Padded && "a padded step does not split");
   // The window in the order A, B, C, D.
   const std::array<unsigned, 4> roles =
       rewrite == MCRRewrite::Standard
@@ -162,6 +205,26 @@ static std::optional<bool> getMCRSplit(const RotationLayering& layering,
   return rewrite == MCRRewrite::Standard ? !negative : negative;
 }
 
+/// Returns the axis of the pad and the compensation of the padded window
+/// @p window, the product `SPQ` without its sign.
+///
+/// \returns The axis, or `std::nullopt` if `P` and `Q` have the same axis or
+///          anticommute, or if `S` does not anticommute with both.
+static std::optional<PauliString>
+getMCRPadAxis(const RotationLayering& layering,
+              const std::array<unsigned, 4>& window) {
+  const bool padsBefore = padsMCRWindowBefore(layering, window);
+  const unsigned s = padsBefore ? window[0] : window[2];
+  const unsigned p = padsBefore ? window[1] : window[0];
+  const unsigned q = padsBefore ? window[2] : window[1];
+  std::optional<SignedPauliString> axis = getMultiProductAxis(
+      layering.products[p], layering.products[q], layering.products[s]);
+  if (!axis) {
+    return std::nullopt;
+  }
+  return std::move(axis->product);
+}
+
 /// Returns the order of all rotations in which @p window is contiguous.
 ///
 /// The layers follow in order, each in program order. The window starts after
@@ -170,7 +233,7 @@ static std::optional<bool> getMCRSplit(const RotationLayering& layering,
 /// therefore move only before the other rotations of that layer, which
 /// commute with them.
 static MCRStepOrder buildMCRStepOrder(const RotationLayering& layering,
-                                      std::array<unsigned, 4> window) {
+                                      ArrayRef<unsigned> window) {
   MCRStepOrder order;
   order.rotations.reserve(layering.rotations.size());
   const unsigned windowLayer = layering.layerOf[window.front()];
@@ -224,16 +287,30 @@ std::optional<MCRMergeStep> matchMCRMergeStep(const RotationLayering& layering,
   if (!hasMCRWindowLayers(layering, rewrite, window)) {
     return std::nullopt;
   }
-  const std::optional<bool> splits = getMCRSplit(layering, rewrite, window);
-  if (!splits) {
-    return std::nullopt;
+  bool splits = false;
+  bool padsBefore = false;
+  // The axis of the pad and the compensation of a padded step.
+  std::optional<PauliString> padAxis;
+  if (rewrite == MCRRewrite::Padded) {
+    padAxis = getMCRPadAxis(layering, window);
+    if (!padAxis) {
+      return std::nullopt;
+    }
+    padsBefore = padsMCRWindowBefore(layering, window);
+  } else {
+    const std::optional<bool> split = getMCRSplit(layering, rewrite, window);
+    if (!split) {
+      return std::nullopt;
+    }
+    splits = *split;
   }
 
   // The order of the step with the window replaced by the result of the
   // rewrite.
-  const MCRStepOrder order = buildMCRStepOrder(layering, window);
+  ArrayRef<unsigned> windowRotations = getMCRWindow(rewrite, window);
+  const MCRStepOrder order = buildMCRStepOrder(layering, windowRotations);
   SmallVector<MCRScanItem> items;
-  items.reserve(order.rotations.size() + 1);
+  items.reserve(order.rotations.size() + 2);
   auto addRotation = [&](unsigned index) {
     items.push_back({
         .product = &layering.products[index],
@@ -241,9 +318,12 @@ std::optional<MCRMergeStep> matchMCRMergeStep(const RotationLayering& layering,
         .rotation = index,
     });
   };
+  // Positions beyond the window rotations are the pad and the compensation.
   auto addResult = [&](unsigned position, uint64_t exponent) {
     items.push_back({
-        .product = &layering.products[window[position]],
+        .product = position < windowRotations.size()
+                       ? &layering.products[windowRotations[position]]
+                       : &*padAxis,
         .exponent = exponent,
         .rotation = NO_MCR_ROTATION,
     });
@@ -252,39 +332,53 @@ std::optional<MCRMergeStep> matchMCRMergeStep(const RotationLayering& layering,
        ArrayRef(order.rotations).take_front(order.windowStart)) {
     addRotation(index);
   }
-  if (*splits) {
+  if (splits) {
     addResult(0, /*exponent=*/2);
   }
   const size_t resultStart = items.size();
-  const std::array<unsigned, 4> resultOrder = getMCRResultOrder(rewrite);
+  ArrayRef<unsigned> resultOrder = getMCRResultOrder(rewrite, padsBefore);
   for (const unsigned position : resultOrder) {
     addResult(position, MCR_PI_8_EXPONENT);
   }
   for (const unsigned index :
-       ArrayRef(order.rotations).drop_front(order.windowStart + 4)) {
+       ArrayRef(order.rotations)
+           .drop_front(order.windowStart + windowRotations.size())) {
     addRotation(index);
   }
 
-  // Scan in both directions from each π/8 rotation of the result. A scan
-  // toward the other pair stops at a rotation of that pair, in the window. In
-  // the split case of StandardMCR, the Clifford rotation of A also stops the
-  // scans from C and D. So only scans away from the other pair can find
-  // partners, and before the rewrite, these scans stopped in the window.
+  // Scan in both directions from each non-Clifford rotation of the result. A
+  // scan toward the other pair stops at a rotation of that pair, in the
+  // window. In the split case of StandardMCR, the Clifford rotation of A
+  // also stops the scans from C and D. So only scans away from the other pair
+  // can find partners, and before the rewrite, these scans stopped in the
+  // window. In a padded step, `X` and `Y` anticommute with `P` and `Q`, so
+  // only the scans from `Y` away from the window, from `X` past `S`, and from
+  // `S` away from `P` and `Q` can find partners.
   MCRMergeStep step{
       .rewrite = rewrite,
       .window = window,
-      .splits = *splits,
+      .splits = splits,
       .merges = {},
   };
   for (auto [offset, position] : llvm::enumerate(resultOrder)) {
     for (const bool forward : {false, true}) {
       if (const auto partner =
               findMCRPartner(items, resultStart + offset, forward)) {
+        // Only `X` and `Y` share an axis, and their scans that can find a
+        // partner go in opposite directions.
+        assert(llvm::none_of(step.merges,
+                             [&](const auto& merge) {
+                               return merge.second == *partner;
+                             }) &&
+               "each partner merges with one rotation of the result");
         step.merges.emplace_back(position, *partner);
       }
     }
   }
-  if (step.merges.empty()) {
+  // The pad and the compensation add two π/8 rotations, so a padded step
+  // needs two merges to remove two π/8 rotations.
+  const size_t minMerges = rewrite == MCRRewrite::Padded ? 2 : 1;
+  if (step.merges.size() < minMerges) {
     return std::nullopt;
   }
   return step;
@@ -328,6 +422,65 @@ findMCRFourthRotation(const DenseMap<MCRAxis, SmallVector<unsigned, 1>>& byAxis,
     return std::nullopt;
   }
   return *d;
+}
+
+/// Returns the first padded MCR merge step of @p layering in the search
+/// order of `findMCRMergeStep`.
+static std::optional<MCRMergeStep>
+findPaddedMCRMergeStep(const RotationLayering& layering) {
+  const auto& layers = layering.layers;
+  auto isPi8 = [&](unsigned index) {
+    return getMCRExponent(layering, index) == MCR_PI_8_EXPONENT;
+  };
+  // S must anticommute with P and Q.
+  auto anticommutes = [&](unsigned s, unsigned other) {
+    return layering.products[s].anticommutes(layering.products[other]);
+  };
+  for (size_t level = 0; level + 1 < layers.size(); ++level) {
+    ArrayRef<unsigned> first = layers[level];
+    ArrayRef<unsigned> second = layers[level + 1];
+    // S in layer ℓ, P and Q in layer ℓ+1.
+    for (const unsigned s : first) {
+      if (!isPi8(s)) {
+        continue;
+      }
+      for (size_t i = 0; i < second.size(); ++i) {
+        const unsigned p = second[i];
+        if (!isPi8(p) || !anticommutes(s, p)) {
+          continue;
+        }
+        for (const unsigned q : second.drop_front(i + 1)) {
+          if (!isPi8(q) || !anticommutes(s, q)) {
+            continue;
+          }
+          if (auto step = matchMCRMergeStep(layering, MCRRewrite::Padded,
+                                            {s, p, q, NO_MCR_ROTATION})) {
+            return step;
+          }
+        }
+      }
+    }
+    // P and Q in layer ℓ, S in layer ℓ+1.
+    for (size_t i = 0; i < first.size(); ++i) {
+      for (size_t j = i + 1; j < first.size(); ++j) {
+        const unsigned p = first[i];
+        const unsigned q = first[j];
+        if (!isPi8(p) || !isPi8(q)) {
+          continue;
+        }
+        for (const unsigned s : second) {
+          if (!isPi8(s) || !anticommutes(s, p) || !anticommutes(s, q)) {
+            continue;
+          }
+          if (auto step = matchMCRMergeStep(layering, MCRRewrite::Padded,
+                                            {p, q, s, NO_MCR_ROTATION})) {
+            return step;
+          }
+        }
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 std::optional<MCRMergeStep> findMCRMergeStep(const RotationLayering& layering,
@@ -404,6 +557,9 @@ std::optional<MCRMergeStep> findMCRMergeStep(const RotationLayering& layering,
       }
     }
   }
+  if (options.padded) {
+    return findPaddedMCRMergeStep(layering);
+  }
   return std::nullopt;
 }
 
@@ -420,12 +576,13 @@ std::optional<MCRMergeStep> findMCRMergeStep(const RotationLayering& layering,
 /// rotations are then contiguous. The rotations keep their handles.
 static void exposeMCRWindow(const RotationLayering& layering,
                             const MCRMergeStep& step, RewriterBase& rewriter) {
-  const unsigned firstLayer = layering.layerOf[step.window.front()];
-  const unsigned lastLayer = layering.layerOf[step.window.back()];
+  ArrayRef<unsigned> window = getMCRWindow(step.rewrite, step.window);
+  const unsigned firstLayer = layering.layerOf[window.front()];
+  const unsigned lastLayer = layering.layerOf[window.back()];
   for (unsigned layer = firstLayer; layer <= lastLayer; ++layer) {
     // The window rotations of this layer, in parameter order.
     SmallVector<unsigned, 2> windowMembers;
-    for (const unsigned index : step.window) {
+    for (const unsigned index : window) {
       if (layering.layerOf[index] == layer) {
         windowMembers.push_back(index);
       }
@@ -447,7 +604,7 @@ static void exposeMCRWindow(const RotationLayering& layering,
         splitLayer(layering.layerOps[layer], partOf, rewriter);
     assert(succeeded(parts) && "the split names a part for each member");
   }
-  for (const unsigned index : step.window) {
+  for (const unsigned index : window) {
     inlineLayer(cast<LayerOp>(layering.rotations[index]->getParentOp()),
                 rewriter);
   }
@@ -572,35 +729,65 @@ LogicalResult applyMCRMergeStep(func::FuncOp func,
   assert(layering.layerOps.size() == layering.layers.size() &&
          "the layering is the explicit layering of the function");
   exposeMCRWindow(layering, step, rewriter);
-  const std::array<PPROp, 4> window = {
-      layering.rotations[step.window[0]],
-      layering.rotations[step.window[1]],
-      layering.rotations[step.window[2]],
-      layering.rotations[step.window[3]],
-  };
-  const FailureOr<MultiProductRewrite> result =
-      step.rewrite == MCRRewrite::Standard
-          ? applyStandardMCR(window[0], window[1], window[2], window[3],
-                             rewriter)
-          : applyEndpointMCR(window[0], window[1], window[2], window[3],
-                             rewriter);
-  if (failed(result)) {
-    return failure();
+  ArrayRef<unsigned> windowIndices = getMCRWindow(step.rewrite, step.window);
+  const SmallVector<PPROp, 4> window = llvm::map_to_vector(
+      windowIndices, [&](unsigned index) { return layering.rotations[index]; });
+  // The non-Clifford rotations of the result in their new order, and the
+  // Clifford rotation of a split.
+  SmallVector<PPROp, 5> resultRotations;
+  PPROp clifford;
+  // The axis of the pad and the compensation of a padded step.
+  std::optional<PauliString> padAxis;
+  bool padsBefore = false;
+  switch (step.rewrite) {
+  case MCRRewrite::Standard:
+  case MCRRewrite::Endpoint: {
+    const FailureOr<MultiProductRewrite> result =
+        step.rewrite == MCRRewrite::Standard
+            ? applyStandardMCR(window[0], window[1], window[2], window[3],
+                               rewriter)
+            : applyEndpointMCR(window[0], window[1], window[2], window[3],
+                               rewriter);
+    if (failed(result)) {
+      return failure();
+    }
+    resultRotations.append(result->rotations.begin(), result->rotations.end());
+    clifford = result->clifford;
+    break;
   }
-  assert(bool(result->clifford) == step.splits &&
+  case MCRRewrite::Padded: {
+    padAxis = getMCRPadAxis(layering, step.window);
+    assert(padAxis && "the step matches a padded window");
+    padsBefore = padsMCRWindowBefore(layering, step.window);
+    const FailureOr<PaddedMultiProductRewrite> result =
+        applyPaddedStandardMCR(window[0], window[1], window[2], rewriter);
+    if (failed(result)) {
+      return failure();
+    }
+    resultRotations.append(result->rotations.begin(), result->rotations.end());
+    break;
+  }
+  }
+  assert(bool(clifford) == step.splits &&
          "the rewrite selects the case of the match");
 
   // The rewrite keeps the axes of the window rotations and changes only
-  // signs. The split rotation is at window position 0.
+  // signs. The split rotation is at window position 0. The pad and the
+  // compensation have the axis `padAxis`.
+  auto productAt = [&](unsigned position) {
+    return position < windowIndices.size()
+               ? &layering.products[windowIndices[position]]
+               : &*padAxis;
+  };
   SmallVector<MCRRunRotation, 5> run;
-  if (result->clifford != nullptr) {
-    run.push_back({result->clifford, &layering.products[step.window[0]]});
+  if (clifford != nullptr) {
+    run.push_back({clifford, productAt(0)});
   }
-  std::array<PPROp, 4> newRotationAt;
-  for (auto [position, rotation] :
-       llvm::zip_equal(getMCRResultOrder(step.rewrite), result->rotations)) {
+  SmallVector<PPROp, 5> newRotationAt(resultRotations.size());
+  for (auto [position, rotation] : llvm::zip_equal(
+           getMCRResultOrder(step.rewrite, padsBefore), resultRotations)) {
     newRotationAt[position] = rotation;
-    run.push_back({rotation, &layering.products[step.window[position]]});
+    run.push_back({rotation, productAt(position)});
   }
   placeMCRRun(run, layering, rewriter);
 
@@ -608,11 +795,12 @@ LogicalResult applyMCRMergeStep(func::FuncOp func,
   // rotation with the same axis, so every rotation between the members of
   // another pair still commutes with that pair's axis. The rotations of the
   // layers up to that of the first window rotation precede the window, and
-  // the others follow it.
-  const unsigned windowLayer = layering.layerOf[step.window.front()];
+  // the others follow it. This holds for the partners of the pad and the
+  // compensation too, because every partner is a rotation of the layering.
+  const unsigned windowLayer = layering.layerOf[windowIndices.front()];
   SmallVector<PPROp> cliffords;
-  if (result->clifford != nullptr) {
-    cliffords.push_back(result->clifford);
+  if (clifford != nullptr) {
+    cliffords.push_back(clifford);
   }
   for (const auto& [position, partnerIndex] : step.merges) {
     PPROp rotation = newRotationAt[position];
@@ -625,8 +813,8 @@ LogicalResult applyMCRMergeStep(func::FuncOp func,
     // Two π/8 rotations sum to ±π/4 or to nothing.
     assert(sum.nonClifford.empty() && !sum.negates &&
            "two pi_8 rotations merge into a Clifford rotation or cancel");
-    if (PPROp clifford = mergeRotationGroup(members, sum, rewriter)) {
-      cliffords.push_back(clifford);
+    if (PPROp remainder = mergeRotationGroup(members, sum, rewriter)) {
+      cliffords.push_back(remainder);
     }
   }
   // The function absorbs the last Clifford rotation first. In the split case
@@ -665,6 +853,30 @@ FailureOr<MCRMergeCounts> mergeWithMCR(func::FuncOp func,
   counts.numRotationsBefore = before->rotations.size();
   counts.numLayersBefore = before->layers.size();
 
+  // Padded steps come last, so they are not part of the first search.
+  MCRMergeOptions unpadded = options;
+  unpadded.padded = false;
+  auto applyStep = [&](const RotationLayering& layering,
+                       const MCRMergeStep& step) {
+    if (failed(applyMCRMergeStep(func, layering, step, rewriter))) {
+      return failure();
+    }
+    switch (step.rewrite) {
+    case MCRRewrite::Standard:
+      ++counts.numStandardSteps;
+      break;
+    case MCRRewrite::Endpoint:
+      ++counts.numEndpointSteps;
+      break;
+    case MCRRewrite::Padded:
+      ++counts.numPaddedSteps;
+      break;
+    }
+    counts.numSplits += step.splits ? 1 : 0;
+    counts.numStepMerges += step.merges.size();
+    return success();
+  };
+
   // Each merge removes a non-Clifford rotation, each step removes at least
   // two π/8 rotations, and a regroup that changes the IR follows a merge or a
   // step, except for the first one. So the loop ends.
@@ -679,28 +891,41 @@ FailureOr<MCRMergeCounts> mergeWithMCR(func::FuncOp func,
       return failure();
     }
     if (const std::optional<MCRMergeStep> step =
-            findMCRMergeStep(*layering, options)) {
-      if (failed(applyMCRMergeStep(func, *layering, *step, rewriter))) {
+            findMCRMergeStep(*layering, unpadded)) {
+      if (failed(applyStep(*layering, *step))) {
         return failure();
       }
-      ++(step->rewrite == MCRRewrite::Standard ? counts.numStandardSteps
-                                               : counts.numEndpointSteps);
-      counts.numSplits += step->splits ? 1 : 0;
-      counts.numStepMerges += step->merges.size();
       continue;
     }
-    // No merge and no step applies to the layers of the IR. Stop if they are
-    // the fixed point, and otherwise search the fixed point.
+    // No merge and no unpadded step applies to the layers of the IR. If they
+    // are not the fixed point, search the fixed point.
     auto regrouped = regroupLayers(func, rewriter);
     if (failed(regrouped)) {
       return failure();
     }
-    if (!*regrouped) {
-      counts.numRotationsAfter = layering->rotations.size();
-      counts.numLayersAfter = layering->layers.size();
-      break;
+    if (*regrouped) {
+      ++counts.numRegroups;
+      continue;
     }
-    ++counts.numRegroups;
+    // The layers are the fixed point, and `layering` is still valid. Padded
+    // steps are the last choice.
+    if (options.padded) {
+      const MCRMergeOptions paddedOnly = {
+          .standard = false,
+          .endpoint = false,
+          .padded = true,
+      };
+      if (const std::optional<MCRMergeStep> step =
+              findMCRMergeStep(*layering, paddedOnly)) {
+        if (failed(applyStep(*layering, *step))) {
+          return failure();
+        }
+        continue;
+      }
+    }
+    counts.numRotationsAfter = layering->rotations.size();
+    counts.numLayersAfter = layering->layers.size();
+    break;
   }
   assert(succeeded(verifyLayeredNormalForm(func)) &&
          "the result is in layered normal form");
@@ -728,10 +953,12 @@ protected:
         options.standard = true;
       } else if (rewrite == "endpoint") {
         options.endpoint = true;
+      } else if (rewrite == "padded") {
+        options.padded = true;
       } else {
         getOperation().emitError("pbc-mcr-merge has no rewrite '")
             << rewrite
-            << "'; the option rewrites accepts standard and endpoint";
+            << "'; the option rewrites accepts standard, endpoint, and padded";
         signalPassFailure();
         return;
       }
@@ -751,6 +978,7 @@ protected:
       numLayersAfter += counts->numLayersAfter;
       numStandardSteps += counts->numStandardSteps;
       numEndpointSteps += counts->numEndpointSteps;
+      numPaddedSteps += counts->numPaddedSteps;
       numSplits += counts->numSplits;
       numStepMerges += counts->numStepMerges;
       numPlainMerges += counts->numPlainMerges;

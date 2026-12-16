@@ -77,6 +77,34 @@ private:
   llvm::BitVector z_;
 };
 
+/// A Pauli product with a sign.
+struct SignedPauliString {
+  PauliString product;
+  Sign sign = Sign::Plus;
+};
+
+/// Returns the product `abc` of three Pauli products for which the
+/// multi-product commutation relation (MCR) can hold.
+///
+/// Theorem 2 of Mori, Hakoshima, and Fujii (arXiv:2509.20052) constructs the
+/// fourth rotation of the relation. Let `A` and `B` commute and have different
+/// axes, and let `C` anticommute with both. Then `A, B` and `C, D` satisfy the
+/// relation exactly when `D = −ABC` for the signed axes. With
+/// `abc = sign·product` for the returned values, the signed axis of `D` is
+/// therefore `−s_A·s_B·s_C·sign·product` for rotations with the signs `s_A`,
+/// `s_B`, and `s_C`. A rotation with the opposite sign also satisfies the
+/// relation, but StandardMCR then splits a rotation
+/// (`MultiProductCommutation.h`). The products may have different sizes. The
+/// cost is linear in the number of 64-bit words of the products.
+///
+/// \returns The unsigned product of @p a, @p b, and @p c and its sign, or
+///          `std::nullopt` if @p c does not anticommute with @p a and @p b,
+///          if @p a and @p b have the same axis, or if @p a and @p b
+///          anticommute. In the last case, `abc` is not Hermitian.
+[[nodiscard]] std::optional<SignedPauliString>
+getMultiProductAxis(const PauliString& a, const PauliString& b,
+                    const PauliString& c);
+
 /// Tests the multi-product commutation relation (MCR) for four Pauli
 /// products and returns its sign.
 ///

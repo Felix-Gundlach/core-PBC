@@ -259,7 +259,20 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
     Members of a layer commute and the layers execute in order, so every
     valid layering, not only the fixed point, can make such a window
     contiguous. `pbc::matchMCRMergeStep` defines which merges a window
-    enables. The pass repeats these steps:
+    enables.
+
+    A padded step creates a StandardMCR window from three rotations, as
+    Section III.3 of the paper does: `S` in layer l and a pair `P`, `Q` in
+    layer l+1, or the pair in layer l and `S` in layer l+1. `P` and `Q`
+    must commute and have different axes, and `S` must anticommute with
+    both. The step inserts the identity `Y·X` with the axis of `SPQ` next to
+    the window and exchanges `X, S` with `P, Q`, or `P, Q` with `S, X`
+    (`pbc::applyPaddedStandardMCR`). The sign of `X` makes the exchange
+    direct, without a split. `Y` stays next to the window. The identity adds
+    two π/8 rotations, so a padded step applies only if it enables at least
+    two merges.
+
+    The pass repeats these steps:
 
     1. It merges within the layers as `pbc-reduce-layers` does, until no
        merge applies (`pbc::mergeWithinLayers`).
@@ -268,9 +281,14 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
        StandardMCR windows of layers l and l+1, then the EndpointMCR windows
        with middle layer l+1. If there is a step, it applies the step
        (`pbc::applyMCRMergeStep`) and starts again.
-    3. Otherwise it stops if the layers are the fixed point of
-       `pbc::computeRotationLayering`, and else regroups the rotations into the
+    3. Otherwise, if the layers are not the fixed point of
+       `pbc::computeRotationLayering`, it regroups the rotations into the
        fixed-point layers (`pbc::regroupLayers`) and starts again.
+    4. Otherwise, if padded steps are enabled, it searches the fixed-point
+       layers for the first padded step: for l = 0, 1, …, first the windows
+       with `S` in layer l, then those with `S` in layer l+1. If there is a
+       step, it applies the step and starts again.
+    5. Otherwise it stops.
 
     A step splits the layers of its window so that the window is contiguous,
     applies the rewrite, and puts the result into layers without changing the
@@ -287,13 +305,16 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
     Plain merging after each step finds merges that the absorption creates.
     For `T` π/8 rotations in the input, there are at most `T/2` steps. The
     search does not find windows whose merges appear only after several
-    exchanges. It does not use the sweep schedule or the identity padding of
-    the paper, so the results can differ from those of the paper's MCR
-    compiler.
+    exchanges, and it does not keep a padded identity that enables no merge at
+    once. It does not use the sweep schedule of the paper, so the results can
+    differ from those of the paper's MCR compiler.
 
-    The option `rewrites` selects the rewrites, as a list of `standard` and
-    `endpoint`, for example `rewrites=standard`. Without the option, the pass
-    uses both. Another value is an error.
+    The option `rewrites` selects the rewrites, as a list of `standard`,
+    `endpoint`, and `padded`, for example `rewrites=standard,padded`. Without
+    the option, the pass uses `standard` and `endpoint`; the paper also makes
+    padding optional. Another value is an error. Padded steps come only after
+    every other choice, so a program that the pass lowers without `padded`
+    takes the same steps with it before the first padded step.
 
     The input is that of `pbc-reduce-layers`: a function in layered normal
     form (`pbc::verifyLayeredNormalForm`), such as the output of
@@ -329,8 +350,8 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
 
   let options = [ListOption<
                      "rewrites", "rewrites", "std::string",
-                     "The rewrites to use: standard, endpoint, or both (the "
-                     "default)">,
+                     "The rewrites to use: standard, endpoint, padded, or a "
+                     "list of them (default: standard,endpoint)">,
   ];
 
   let statistics = [Statistic<"numRotationsBefore", "num-rotations-before",
@@ -345,6 +366,8 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
                               "Number of steps with StandardMCR">,
                     Statistic<"numEndpointSteps", "num-endpoint-steps",
                               "Number of steps with EndpointMCR">,
+                    Statistic<"numPaddedSteps", "num-padded-steps",
+                              "Number of padded steps">,
                     Statistic<"numSplits", "num-splits",
                               "Number of steps that split a rotation">,
                     Statistic<"numStepMerges", "num-step-merges",

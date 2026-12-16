@@ -700,6 +700,276 @@ TEST_F(MCRRewriteTest, RejectsInvalidWindows) {
 } // namespace
 
 //===----------------------------------------------------------------------===//
+// Padded StandardMCR
+//===----------------------------------------------------------------------===//
+
+/// Applies `applyPaddedStandardMCR` to the rotations of `@main` at @p window
+/// in block order.
+static FailureOr<PaddedMultiProductRewrite>
+applyPaddedMCRToWindow(ModuleOp moduleOp, const std::array<size_t, 3>& window,
+                       RewriterBase& rewriter) {
+  SmallVector<PPROp> rotations = getMCRRotations(moduleOp);
+  return applyPaddedStandardMCR(rotations[window[0]], rotations[window[1]],
+                                rotations[window[2]], rewriter);
+}
+
+/// Applies `applyPaddedStandardMCR` to @p window of @p moduleOp and expects
+/// success, five contiguous rotations without a Clifford rotation, valid
+/// linear IR, and the unitary of @p original.
+static FailureOr<PaddedMultiProductRewrite>
+expectPaddedUnitaryKept(ModuleOp moduleOp, ModuleOp original,
+                        const std::array<size_t, 3>& window,
+                        unsigned numQubits) {
+  IRRewriter rewriter(moduleOp.getContext());
+  auto result = applyPaddedMCRToWindow(moduleOp, window, rewriter);
+  EXPECT_TRUE(succeeded(result));
+  if (failed(result)) {
+    return failure();
+  }
+  for (size_t i = 1; i < result->rotations.size(); ++i) {
+    PPROp rotation = result->rotations[i];
+    EXPECT_EQ(result->rotations[i - 1]->getNextNode(), rotation.getOperation());
+  }
+  EXPECT_TRUE(llvm::none_of(getMCRRotations(moduleOp), [](PPROp rotation) {
+    return rotation.isClifford();
+  }));
+  EXPECT_TRUE(succeeded(verify(moduleOp)));
+  EXPECT_TRUE(succeeded(qco::verifyLinearity(moduleOp)));
+  ::mqt::test::expectFullUnitaryEqual(original, moduleOp, numQubits);
+  return result;
+}
+
+namespace {
+
+// The pair XX, YY of Fig. 6 with S = XY before and after it. Here
+// PQS = −YX, so the pad X is `YX pi_8` and the compensation Y is
+// `YX -pi_8`. The result has the documented order, keeps the unitary, and
+// gives the pad and the compensation the location of S.
+TEST_F(MCRRewriteTest, RewritesPaddedFig6Windows) {
+  struct PaddedCase {
+    const char* name;
+    SmallVector<MCRTestRotation> window;
+    /// The rotations in block order after the rewrite.
+    SmallVector<std::string> expected;
+    /// The location names of the result rotations.
+    SmallVector<std::string> locations;
+  };
+  const SmallVector<PaddedCase, 2> cases = {
+      {
+          .name = "pad before the window",
+          .window =
+              {
+                  makeMCRRotation("XY", Sign::Plus, 3, "S"),
+                  makeMCRRotation("XX", Sign::Plus, 3, "P"),
+                  makeMCRRotation("YY", Sign::Plus, 3, "Q"),
+              },
+          .expected = {"YX -pi_8", "XX pi_8", "YY pi_8", "YX pi_8", "XY pi_8"},
+          .locations = {"S", "P", "Q", "S", "S"},
+      },
+      {
+          .name = "pad after the window",
+          .window =
+              {
+                  makeMCRRotation("XX", Sign::Plus, 3, "P"),
+                  makeMCRRotation("YY", Sign::Plus, 3, "Q"),
+                  makeMCRRotation("XY", Sign::Plus, 3, "S"),
+              },
+          .expected = {"XY pi_8", "YX pi_8", "XX pi_8", "YY pi_8", "YX -pi_8"},
+          .locations = {"S", "S", "P", "Q", "S"},
+      },
+  };
+
+  for (const PaddedCase& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    auto moduleOp = buildMCRProgram(&context, 2, testCase.window);
+    ASSERT_TRUE(succeeded(verify(*moduleOp)));
+    OwningOpRef<ModuleOp> original = moduleOp->clone();
+    auto result = expectPaddedUnitaryKept(*moduleOp, *original, {0, 1, 2}, 2);
+    ASSERT_TRUE(succeeded(result));
+    EXPECT_EQ(
+        llvm::map_to_vector(getMCRRotations(*moduleOp), describeMCRRotation),
+        testCase.expected);
+    EXPECT_EQ(llvm::map_to_vector(result->rotations,
+                                  [](PPROp rotation) {
+                                    return getMCRLocationName(
+                                        rotation.getLoc());
+                                  }),
+              testCase.locations);
+  }
+}
+
+// Random windows on three qubits, with S before or after the pair, random
+// signs, exponents, operand orders, and rotations before and after the window.
+// Every result keeps the unitary without a split, and the pad and the
+// compensation have one axis, opposite signs, and the exponent of S.
+TEST_F(MCRRewriteTest, RewritesRandomPaddedWindows) {
+  std::array<unsigned, 2> counts{};
+  for (uint32_t seed = 0; seed < 40; ++seed) {
+    std::mt19937 rng(seed);
+    for (const bool padsBefore : {true, false}) {
+      SCOPED_TRACE(testing::Message()
+                   << "seed " << seed << ", pad before " << padsBefore);
+      // P = a and Q = b commute, and S = c anticommutes with both.
+      const MCRRandomRelation relation = makeRandomMCRRelation(rng);
+      const uint64_t exponentPQ = 3 + (rng() % 2);
+      const uint64_t exponentS = 3 + (rng() % 2);
+      MCRTestRotation rotationP = makeRandomMCRRotation(
+          relation.a, makeMCRSign(rng() % 2 == 1), exponentPQ, rng);
+      MCRTestRotation rotationQ = makeRandomMCRRotation(
+          relation.b, makeMCRSign(rng() % 2 == 1), exponentPQ, rng);
+      MCRTestRotation rotationS = makeRandomMCRRotation(
+          relation.c, makeMCRSign(rng() % 2 == 1), exponentS, rng);
+
+      SmallVector<MCRTestRotation> rotations;
+      auto addFiller = [&] {
+        rotations.push_back(makeRandomMCRRotation(makeRandomMCRProduct(rng),
+                                                  makeMCRSign(rng() % 2 == 1),
+                                                  3 + (rng() % 2), rng));
+      };
+      const size_t numBefore = rng() % 3;
+      for (size_t i = 0; i < numBefore; ++i) {
+        addFiller();
+      }
+      if (padsBefore) {
+        rotations.append({rotationS, rotationP, rotationQ});
+      } else {
+        rotations.append({rotationP, rotationQ, rotationS});
+      }
+      const size_t numAfter = rng() % 3;
+      for (size_t i = 0; i < numAfter; ++i) {
+        addFiller();
+      }
+
+      auto moduleOp = buildMCRProgram(&context, MCR_NUM_QUBITS, rotations);
+      ASSERT_TRUE(succeeded(verify(*moduleOp)));
+      OwningOpRef<ModuleOp> original = moduleOp->clone();
+      auto result = expectPaddedUnitaryKept(
+          *moduleOp, *original, {numBefore, numBefore + 1, numBefore + 2},
+          MCR_NUM_QUBITS);
+      ASSERT_TRUE(succeeded(result));
+      EXPECT_EQ(getMCRRotations(*moduleOp).size(), rotations.size() + 2);
+      // Y, P, Q, X, S or S, X, P, Q, Y.
+      PPROp pad = result->rotations[padsBefore ? 3 : 1];
+      PPROp compensation = result->rotations[padsBefore ? 0 : 4];
+      EXPECT_EQ(pad.getPaulis(), compensation.getPaulis());
+      EXPECT_NE(pad.getSign(), compensation.getSign());
+      EXPECT_EQ(pad.getAngleExponent(), exponentS);
+      EXPECT_EQ(compensation.getAngleExponent(), exponentS);
+      ++counts[padsBefore ? 0 : 1];
+    }
+  }
+  EXPECT_GT(counts[0], 0U);
+  EXPECT_GT(counts[1], 0U);
+}
+
+// Windows that break a condition of the padded rewrite. Each program names the
+// rotation of the expected error with `loc("offending")`, and the IR stays
+// unchanged.
+TEST_F(MCRRewriteTest, RejectsInvalidPaddedWindows) {
+  struct RejectedPaddedCase {
+    const char* name;
+    SmallVector<MCRTestRotation> rotations;
+    std::array<size_t, 3> window;
+  };
+  const SmallVector<RejectedPaddedCase, 7> cases = {
+      {
+          .name = "no rotation anticommutes with both others",
+          .rotations =
+              {
+                  makeMCRRotation("XY", Sign::Plus, 3, "offending"),
+                  makeMCRRotation("XX"),
+                  makeMCRRotation("ZZ"),
+              },
+          .window = {0, 1, 2},
+      },
+      {
+          .name = "the pair anticommutes",
+          .rotations =
+              {
+                  makeMCRRotation("XI"),
+                  makeMCRRotation("YI"),
+                  makeMCRRotation("ZI", Sign::Plus, 3, "offending"),
+              },
+          .window = {0, 1, 2},
+      },
+      {
+          .name = "the pair has one axis",
+          .rotations =
+              {
+                  makeMCRRotation("XY"),
+                  makeMCRRotation("XX"),
+                  makeMCRRotation("XX", Sign::Minus, 3, "offending"),
+              },
+          .window = {0, 1, 2},
+      },
+      {
+          .name = "rotation between window rotations",
+          .rotations =
+              {
+                  makeMCRRotation("XY"),
+                  makeMCRRotation("ZZ"),
+                  makeMCRRotation("XX", Sign::Plus, 3, "offending"),
+                  makeMCRRotation("YY"),
+              },
+          .window = {0, 2, 3},
+      },
+      {
+          .name = "Clifford rotation",
+          .rotations =
+              {
+                  makeMCRRotation("XY", Sign::Plus, 2, "offending"),
+                  makeMCRRotation("XX"),
+                  makeMCRRotation("YY"),
+              },
+          .window = {0, 1, 2},
+      },
+      {
+          .name = "exponents of the pair differ, pad before",
+          .rotations =
+              {
+                  makeMCRRotation("XY"),
+                  makeMCRRotation("XX"),
+                  makeMCRRotation("YY", Sign::Plus, 4, "offending"),
+              },
+          .window = {0, 1, 2},
+      },
+      {
+          .name = "exponents of the pair differ, pad after",
+          .rotations =
+              {
+                  makeMCRRotation("XX"),
+                  makeMCRRotation("YY", Sign::Plus, 4, "offending"),
+                  makeMCRRotation("XY"),
+              },
+          .window = {0, 1, 2},
+      },
+  };
+
+  for (const RejectedPaddedCase& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    auto moduleOp = buildMCRProgram(&context, 2, testCase.rotations);
+    ASSERT_TRUE(succeeded(verify(*moduleOp)));
+    OwningOpRef<ModuleOp> original = moduleOp->clone();
+    std::string diagnostics;
+    bool onOffendingOp = false;
+    ScopedDiagnosticHandler handler(&context, [&](Diagnostic& diagnostic) {
+      diagnostics += diagnostic.str() + "\n";
+      if (auto name = dyn_cast<NameLoc>(diagnostic.getLocation())) {
+        onOffendingOp |= name.getName() == "offending";
+      }
+      return success();
+    });
+    IRRewriter rewriter(&context);
+    EXPECT_TRUE(
+        failed(applyPaddedMCRToWindow(*moduleOp, testCase.window, rewriter)));
+    EXPECT_TRUE(onOffendingOp) << diagnostics;
+    EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *original));
+  }
+}
+
+} // namespace
+
+//===----------------------------------------------------------------------===//
 // MCR merge steps
 //===----------------------------------------------------------------------===//
 
@@ -763,19 +1033,68 @@ static SmallVector<MCRTestRotation> makeMCRIdentityAfterRotation() {
   return rotations;
 }
 
-static MCRMergeOptions makeMCRMergeOptions(bool standard, bool endpoint) {
+/// A program on three qubits that only a padded step can lower, all `+π/8`:
+/// `YYY, IXX, IIX, XII, IIY, IXY, YII, IXX`, with the letter of qubit 0
+/// first.
+///
+/// The fixed-point layers are `{YYY, IXX} {IIX, XII} {IIY, IXY, YII} {IXX}`.
+/// No StandardMCR window satisfies the relation, and the middle layers have
+/// more than two rotations, so EndpointMCR does not apply either. The two
+/// `IXX` cannot merge, because `IIY` and `IXY` anticommute with them. The
+/// padded window `S = IIX`, `P, Q = IIY, IXY` pads with `±IXX`: the
+/// compensation merges with the first `IXX`, and the pad with the last one.
+static SmallVector<MCRTestRotation> makeMCRPaddingRotations() {
+  return llvm::map_to_vector(
+      ArrayRef<StringRef>{
+          "YYY",
+          "IXX",
+          "IIX",
+          "XII",
+          "IIY",
+          "IXY",
+          "YII",
+          "IXX",
+      },
+      [](StringRef letters) { return makeMCRRotation(letters); });
+}
+
+static MCRMergeOptions makeMCRMergeOptions(bool standard, bool endpoint,
+                                           bool padded = false) {
   MCRMergeOptions options;
   options.standard = standard;
   options.endpoint = endpoint;
+  options.padded = padded;
   return options;
 }
 
-/// The three settings of the option `rewrites`: each rewrite alone, and both.
-static constexpr std::array<std::pair<bool, bool>, 3> MCR_REWRITE_SETTINGS = {
-    std::pair{true, false},
-    std::pair{false, true},
-    std::pair{true, true},
+/// The settings of the option `rewrites` for the tests over many programs:
+/// each rewrite alone, StandardMCR and EndpointMCR, and all three.
+static constexpr std::array<std::array<bool, 3>, 5> MCR_REWRITE_SETTINGS = {
+    std::array{true, false, false}, std::array{false, true, false},
+    std::array{false, false, true}, std::array{true, true, false},
+    std::array{true, true, true},
 };
+
+/// Returns the options of a setting of `MCR_REWRITE_SETTINGS`.
+static MCRMergeOptions makeMCRMergeOptions(const std::array<bool, 3>& setting) {
+  return makeMCRMergeOptions(setting[0], setting[1], setting[2]);
+}
+
+/// Returns @p options as the value of the option `rewrites`.
+static std::string describeMCRMergeOptions(const MCRMergeOptions& options) {
+  std::string text;
+  for (auto [enabled, name] : {
+           std::pair{options.standard, "standard"},
+           std::pair{options.endpoint, "endpoint"},
+           std::pair{options.padded, "padded"},
+       }) {
+    if (enabled) {
+      text += text.empty() ? "" : ",";
+      text += name;
+    }
+  }
+  return text;
+}
 
 /// Groups `@main` into its fixed-point layers with `pbc-group-layers`.
 static void groupMCRLayers(ModuleOp moduleOp) {
@@ -938,10 +1257,14 @@ protected:
       if (!options.endpoint) {
         EXPECT_EQ(counts->numEndpointSteps, 0U);
       }
-      // Each step removes at least two π/8 rotations.
-      const size_t numSteps =
-          counts->numStandardSteps + counts->numEndpointSteps;
-      EXPECT_GE(counts->numStepMerges, numSteps);
+      if (!options.padded) {
+        EXPECT_EQ(counts->numPaddedSteps, 0U);
+      }
+      // Each step removes at least two π/8 rotations, and a padded step needs
+      // two merges for it.
+      const size_t numSteps = counts->numStandardSteps +
+                              counts->numEndpointSteps + counts->numPaddedSteps;
+      EXPECT_GE(counts->numStepMerges, numSteps + counts->numPaddedSteps);
       EXPECT_LE(countMCRPi8Rotations(input) + (2 * numSteps), pi8Before);
       EXPECT_EQ(counts->numLayersAfter,
                 llvm::range_size(
@@ -969,8 +1292,8 @@ protected:
   ///
   /// After the grouping, each plain merging, each step, and each regrouping,
   /// the function must be in layered normal form with pruned layers and keep
-  /// the outcome distribution. Each step must remove at least two π/8
-  /// rotations. The result must hold the fixed-point layers.
+  /// the outcome distribution. Each step, padded or not, must remove at least
+  /// two π/8 rotations. The result must hold the fixed-point layers.
   ///
   /// \param numSteps Gets the number of steps added.
   static void runMCRStepsChecked(ModuleOp moduleOp,
@@ -993,28 +1316,37 @@ protected:
     };
     ASSERT_TRUE(succeeded(ensureLayeredNormalForm(main, rewriter)));
     check();
+    MCRMergeOptions unpadded = options;
+    unpadded.padded = false;
     while (true) {
       LayerReductionCounts reduction;
       ASSERT_TRUE(succeeded(mergeWithinLayers(main, rewriter, reduction)));
       check();
       auto layering = computeRotationLayering(main, LayeringKind::Explicit);
       ASSERT_TRUE(succeeded(layering));
-      if (const auto step = findMCRMergeStep(*layering, options)) {
-        SCOPED_TRACE(testing::Message() << "step " << numSteps);
-        const size_t pi8Before = countMCRPi8Rotations(moduleOp);
-        ASSERT_TRUE(
-            succeeded(applyMCRMergeStep(main, *layering, *step, rewriter)));
-        ++numSteps;
-        check();
-        EXPECT_LE(countMCRPi8Rotations(moduleOp) + 2, pi8Before);
-        continue;
+      auto step = findMCRMergeStep(*layering, unpadded);
+      if (!step) {
+        auto regrouped = regroupLayers(main, rewriter);
+        ASSERT_TRUE(succeeded(regrouped));
+        if (*regrouped) {
+          check();
+          continue;
+        }
+        if (options.padded) {
+          step = findMCRMergeStep(*layering, options);
+          EXPECT_TRUE(!step || step->rewrite == MCRRewrite::Padded);
+        }
       }
-      auto regrouped = regroupLayers(main, rewriter);
-      ASSERT_TRUE(succeeded(regrouped));
-      if (!*regrouped) {
+      if (!step) {
         break;
       }
+      SCOPED_TRACE(testing::Message() << "step " << numSteps);
+      const size_t pi8Before = countMCRPi8Rotations(moduleOp);
+      ASSERT_TRUE(
+          succeeded(applyMCRMergeStep(main, *layering, *step, rewriter)));
+      ++numSteps;
       check();
+      EXPECT_LE(countMCRPi8Rotations(moduleOp) + 2, pi8Before);
     }
     expectMCRFixedPointLayers(moduleOp);
   }
@@ -1228,6 +1560,204 @@ TEST_F(MCRMergeTest, KeepsProgramWithoutEnabledMerge) {
   }
 }
 
+// The program of `makeMCRPaddingRotations` and its reverse. Without padded
+// steps, the pass takes no step and keeps all eight π/8 rotations. The first
+// window, with S before the pair, enables the merges of the compensation with
+// the first IXX and of the pad with the last one. In the reverse program, the
+// fixed-point layers are `{IXX, YII} {IXY, IIY, XII} {IIX, IXX} {YYY}`, and
+// the window with S = IIX after the pair enables the merges of the pad with
+// the first IXX and of the compensation with the second one.
+TEST_F(MCRMergeTest, PaddedStepLowersProgramWithoutOtherStep) {
+  struct PaddingCase {
+    const char* name;
+    SmallVector<MCRTestRotation> rotations;
+    std::array<unsigned, 4> window;
+    /// The partners of the window, in ascending order.
+    SmallVector<unsigned> partners;
+  };
+  SmallVector<MCRTestRotation> rotations = makeMCRPaddingRotations();
+  const SmallVector<PaddingCase, 2> cases = {
+      {
+          .name = "pad before the window",
+          .rotations = rotations,
+          .window = {2, 4, 5, NO_MCR_ROTATION},
+          .partners = {1, 7},
+      },
+      {
+          .name = "pad after the window",
+          .rotations = SmallVector<MCRTestRotation>(llvm::reverse(rotations)),
+          .window = {2, 3, 5, NO_MCR_ROTATION},
+          .partners = {0, 6},
+      },
+  };
+  const SmallVector<Pauli> measured = makeMCRLetters("XYZ");
+  for (const PaddingCase& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    auto moduleOp =
+        buildMeasuredMCRProgram(&context, measured, testCase.rotations);
+    auto layering = computeRotationLayering(getMCRMain(*moduleOp));
+    ASSERT_TRUE(succeeded(layering));
+    ASSERT_FALSE(findMCRMergeStep(*layering, MCRMergeOptions()));
+    const auto step =
+        matchMCRMergeStep(*layering, MCRRewrite::Padded, testCase.window);
+    ASSERT_TRUE(step);
+    EXPECT_FALSE(step->splits);
+    SmallVector<unsigned> partners = llvm::map_to_vector(
+        step->merges, [](const auto& merge) { return merge.second; });
+    llvm::sort(partners);
+    EXPECT_EQ(partners, testCase.partners);
+    const auto found =
+        findMCRMergeStep(*layering, makeMCRMergeOptions(true, true, true));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(found->rewrite, MCRRewrite::Padded);
+
+    {
+      SCOPED_TRACE("without padded steps");
+      OwningOpRef<ModuleOp> unpadded = moduleOp->clone();
+      auto counts = runMergeWithMCR(*unpadded, MCRMergeOptions());
+      ASSERT_TRUE(succeeded(counts));
+      EXPECT_EQ(counts->numStandardSteps + counts->numEndpointSteps, 0U);
+      EXPECT_EQ(countMCRPi8Rotations(*unpadded), 8U);
+    }
+    for (const char* options : {
+             "rewrites=standard,endpoint,padded",
+             "rewrites=padded",
+         }) {
+      SCOPED_TRACE(options);
+      OwningOpRef<ModuleOp> padded = moduleOp->clone();
+      runMCRMergePass(*padded, options);
+      EXPECT_LE(countMCRPi8Rotations(*padded), 6U);
+    }
+    auto counts =
+        runMergeWithMCR(*moduleOp, makeMCRMergeOptions(true, true, true));
+    ASSERT_TRUE(succeeded(counts));
+    EXPECT_GE(counts->numPaddedSteps, 1U);
+    EXPECT_LE(countMCRPi8Rotations(*moduleOp), 6U);
+  }
+}
+
+// In a padded step, the compensation Y anticommutes with P and Q, so it stops
+// their scans away from the pair. A rotation R with the axis of P or Q on the
+// other side of Y therefore must not merge with them, although every other
+// rotation between them commutes with that axis. The pad axis is YX for
+// S = XY and the pair XX, YY.
+//
+// - Pad before the window: `R = XX, S = XY, P = XX, Q = YY, YX, XY` gives
+//   `R, Y, P, Q, X, S, YX, XY`. X merges with YX and S with XY; P must not
+//   merge with R.
+// - Pad after the window, the reverse program: `XY, YX, P = YY, Q = XX,
+//   S = XY, R = XX` gives `XY, YX, S, X, P, Q, Y, R`. X merges with YX and S
+//   with XY; Q must not merge with R.
+TEST_F(MCRMergeTest, PaddedCompensationStopsScan) {
+  struct BlockedScanCase {
+    const char* name;
+    SmallVector<StringRef> rotations;
+    std::array<unsigned, 4> window;
+    /// The partners of the window, in ascending order.
+    SmallVector<unsigned> partners;
+    /// The rotation with the axis of P or Q that Y separates from it.
+    unsigned blocked;
+  };
+  const SmallVector<BlockedScanCase, 2> cases = {
+      {
+          .name = "pad before the window",
+          .rotations = {"XX", "XY", "XX", "YY", "YX", "XY"},
+          .window = {1, 2, 3, NO_MCR_ROTATION},
+          .partners = {4, 5},
+          .blocked = 0,
+      },
+      {
+          .name = "pad after the window",
+          .rotations = {"XY", "YX", "YY", "XX", "XY", "XX"},
+          .window = {2, 3, 4, NO_MCR_ROTATION},
+          .partners = {0, 1},
+          .blocked = 5,
+      },
+  };
+  for (const BlockedScanCase& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    const SmallVector<MCRTestRotation> rotations =
+        llvm::map_to_vector(testCase.rotations, [](StringRef letters) {
+          return makeMCRRotation(letters);
+        });
+    auto moduleOp =
+        buildMeasuredMCRProgram(&context, makeMCRLetters("XZ"), rotations);
+    auto layering = computeRotationLayering(getMCRMain(*moduleOp));
+    ASSERT_TRUE(succeeded(layering));
+    const auto step =
+        matchMCRMergeStep(*layering, MCRRewrite::Padded, testCase.window);
+    ASSERT_TRUE(step);
+    SmallVector<unsigned> partners = llvm::map_to_vector(
+        step->merges, [](const auto& merge) { return merge.second; });
+    llvm::sort(partners);
+    EXPECT_EQ(partners, testCase.partners);
+    EXPECT_FALSE(llvm::is_contained(partners, testCase.blocked));
+
+    auto counts =
+        runMergeWithMCR(*moduleOp, makeMCRMergeOptions(false, false, true));
+    ASSERT_TRUE(succeeded(counts));
+    EXPECT_GE(counts->numPaddedSteps, 1U);
+  }
+}
+
+// Without the first IXX of `makeMCRPaddingRotations`, the padded window
+// enables only the merge of the pad with the last IXX. That does not pay for
+// the two rotations of the identity, so the window does not match, and the
+// pass with padded steps gives the same module as without them.
+TEST_F(MCRMergeTest, KeepsProgramWithOnePaddedMerge) {
+  SmallVector<MCRTestRotation> rotations = makeMCRPaddingRotations();
+  rotations.erase(rotations.begin() + 1);
+  auto moduleOp =
+      buildMeasuredMCRProgram(&context, makeMCRLetters("XYZ"), rotations);
+  auto layering = computeRotationLayering(getMCRMain(*moduleOp));
+  ASSERT_TRUE(succeeded(layering));
+  // S = IIX, P, Q = IIY, IXY. A step without a gain could repeat forever, so
+  // the test stops here if the window matches.
+  ASSERT_FALSE(matchMCRMergeStep(*layering, MCRRewrite::Padded,
+                                 {1, 3, 4, NO_MCR_ROTATION}));
+
+  OwningOpRef<ModuleOp> unpadded = moduleOp->clone();
+  ASSERT_TRUE(succeeded(mergeWithMCR(getMCRMain(*unpadded))));
+  auto counts = mergeWithMCR(getMCRMain(*moduleOp),
+                             makeMCRMergeOptions(true, true, true));
+  ASSERT_TRUE(succeeded(counts));
+  EXPECT_EQ(counts->numPaddedSteps, 0U);
+  EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *unpadded));
+}
+
+// Padded steps alone reach the π/8 counts of EndpointMCR on Fig. 6 and on the
+// MCR identity after a rotation. An EndpointMCR window `C | A, B | D` is the
+// padded window with S = C and the pair A, B, whose pad merges with D.
+TEST_F(MCRMergeTest, PaddedStepsReachEndpointCounts) {
+  struct EndpointCase {
+    const char* name;
+    SmallVector<Pauli> measured;
+    SmallVector<MCRTestRotation> rotations;
+  };
+  const SmallVector<EndpointCase, 2> cases = {
+      {
+          .name = "Fig. 6",
+          .measured = makeMCRLetters("XZ"),
+          .rotations = makeMCRFig6Rotations(),
+      },
+      {
+          .name = "MCR identity after a rotation",
+          .measured = makeMCRLetters("XYZ"),
+          .rotations = makeMCRIdentityAfterRotation(),
+      },
+  };
+  for (const EndpointCase& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    auto endpoint = buildMeasuredMCRProgram(&context, testCase.measured,
+                                            testCase.rotations);
+    runMCRMergePass(*endpoint, "rewrites=endpoint");
+    auto padded = buildMeasuredMCRProgram(&context, testCase.measured,
+                                          testCase.rotations);
+    runMCRMergePass(*padded, "rewrites=padded");
+    EXPECT_EQ(countMCRPi8Rotations(*padded), countMCRPi8Rotations(*endpoint));
+  }
+}
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -1392,27 +1922,37 @@ namespace {
 TEST_F(MCRMergeTest, RandomProgramsKeepOutcomeDistribution) {
   size_t numStandardSteps = 0;
   size_t numEndpointSteps = 0;
+  size_t numPaddedSteps = 0;
   size_t numSplits = 0;
   for (uint32_t seed = 0; seed < NUM_MCR_RANDOM_PROGRAMS; ++seed) {
     SCOPED_TRACE(testing::Message() << "seed " << seed);
     const MCRRandomProgram program = makeRandomMCRProgram(seed);
-    for (const auto& [standard, endpoint] : MCR_REWRITE_SETTINGS) {
-      SCOPED_TRACE(testing::Message()
-                   << "standard " << standard << ", endpoint " << endpoint);
+    // The π/8 count without padded steps, which padded steps never exceed.
+    std::optional<size_t> pi8Unpadded;
+    for (const auto& setting : MCR_REWRITE_SETTINGS) {
+      const MCRMergeOptions options = makeMCRMergeOptions(setting);
+      SCOPED_TRACE(describeMCRMergeOptions(options));
       auto moduleOp = buildMeasuredMCRProgram(&context, program.measured,
                                               program.rotations);
       ASSERT_TRUE(succeeded(verify(*moduleOp)));
       ASSERT_TRUE(succeeded(verifyNormalForm(*moduleOp)));
-      auto counts =
-          runMergeWithMCR(*moduleOp, makeMCRMergeOptions(standard, endpoint));
+      auto counts = runMergeWithMCR(*moduleOp, options);
       ASSERT_TRUE(succeeded(counts));
       numStandardSteps += counts->numStandardSteps;
       numEndpointSteps += counts->numEndpointSteps;
+      numPaddedSteps += counts->numPaddedSteps;
       numSplits += counts->numSplits;
+      if (options.standard && options.endpoint && !options.padded) {
+        pi8Unpadded = countMCRPi8Rotations(*moduleOp);
+      } else if (options.standard && options.endpoint) {
+        ASSERT_TRUE(pi8Unpadded);
+        EXPECT_LE(countMCRPi8Rotations(*moduleOp), *pi8Unpadded);
+      }
     }
   }
   EXPECT_GT(numStandardSteps, 0U);
   EXPECT_GT(numEndpointSteps, 0U);
+  EXPECT_GT(numPaddedSteps, 0U);
   EXPECT_GT(numSplits, 0U);
 }
 
@@ -1423,13 +1963,12 @@ TEST_F(MCRMergeTest, RandomProgramsKeepOutcomeDistribution) {
 // layer commuting.
 TEST_F(MCRMergeTest, StepsKeepLayeredNormalForm) {
   size_t numSteps = 0;
-  for (const auto& [standard, endpoint] : MCR_REWRITE_SETTINGS) {
-    SCOPED_TRACE(testing::Message() << "Fig. 6, standard " << standard
-                                    << ", endpoint " << endpoint);
+  for (const auto& setting : MCR_REWRITE_SETTINGS) {
+    const MCRMergeOptions options = makeMCRMergeOptions(setting);
+    SCOPED_TRACE("Fig. 6, " + describeMCRMergeOptions(options));
     auto moduleOp = buildMeasuredMCRProgram(&context, makeMCRLetters("XZ"),
                                             makeMCRFig6Rotations());
-    runMCRStepsChecked(*moduleOp, makeMCRMergeOptions(standard, endpoint),
-                       numSteps);
+    runMCRStepsChecked(*moduleOp, options, numSteps);
     EXPECT_EQ(countMCRPi8Rotations(*moduleOp), 0U);
   }
   for (const MCRSplitCase& testCase : makeMCRSplitCases()) {
@@ -1441,13 +1980,12 @@ TEST_F(MCRMergeTest, StepsKeepLayeredNormalForm) {
   for (uint32_t seed = 0; seed < NUM_MCR_RANDOM_PROGRAMS; ++seed) {
     SCOPED_TRACE(testing::Message() << "seed " << seed);
     const MCRRandomProgram program = makeRandomMCRProgram(seed);
-    for (const auto& [standard, endpoint] : MCR_REWRITE_SETTINGS) {
-      SCOPED_TRACE(testing::Message()
-                   << "standard " << standard << ", endpoint " << endpoint);
+    for (const auto& setting : MCR_REWRITE_SETTINGS) {
+      const MCRMergeOptions options = makeMCRMergeOptions(setting);
+      SCOPED_TRACE(describeMCRMergeOptions(options));
       auto moduleOp = buildMeasuredMCRProgram(&context, program.measured,
                                               program.rotations);
-      runMCRStepsChecked(*moduleOp, makeMCRMergeOptions(standard, endpoint),
-                         numSteps);
+      runMCRStepsChecked(*moduleOp, options, numSteps);
     }
   }
   EXPECT_GT(numSteps, 0U);
@@ -1555,7 +2093,7 @@ TEST_F(MCRMergeTest, AcceptsLayeredInput) {
   EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *original));
 }
 
-// The option rewrites accepts only the names of the two rewrites.
+// The option rewrites accepts only the names of the three rewrites.
 TEST_F(MCRMergeTest, RejectsUnknownRewrite) {
   auto moduleOp = buildMeasuredMCRProgram(&context, makeMCRLetters("XZ"),
                                           makeMCRFig6Rotations());

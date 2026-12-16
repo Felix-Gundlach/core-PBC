@@ -129,33 +129,44 @@ void PauliString::resize(unsigned numWires) {
   z_.resize(numWires);
 }
 
-std::optional<Sign> mlir::pbc::getMultiProductSign(const PauliString& a,
-                                                   const PauliString& b,
-                                                   const PauliString& c,
-                                                   const PauliString& d) {
+std::optional<SignedPauliString>
+mlir::pbc::getMultiProductAxis(const PauliString& a, const PauliString& b,
+                               const PauliString& c) {
   if (!c.anticommutes(a) || !c.anticommutes(b)) {
     return std::nullopt;
   }
-  PauliString product = a;
-  unsigned exponent = product.multiplyWithPhase(b);
-  if (product.getWeight() == 0) {
+  SignedPauliString result{.product = a};
+  unsigned exponent = result.product.multiplyWithPhase(b);
+  if (result.product.getWeight() == 0) {
     // a and b have the same axis, so abc = ±c.
     return std::nullopt;
   }
-  exponent += product.multiplyWithPhase(c);
+  exponent += result.product.multiplyWithPhase(c);
   // c commutes with ab, so the exponent is odd exactly when a and b
   // anticommute. Then abc is not Hermitian.
   if (exponent % 2 == 1) {
     return std::nullopt;
   }
-  // Wires beyond the size of a product have the letter I.
-  PauliString axis = d;
-  const unsigned numWires = std::max(product.size(), axis.size());
-  product.resize(numWires);
-  axis.resize(numWires);
-  if (product != axis) {
+  result.sign = exponent % 4 == 0 ? Sign::Plus : Sign::Minus;
+  return result;
+}
+
+std::optional<Sign> mlir::pbc::getMultiProductSign(const PauliString& a,
+                                                   const PauliString& b,
+                                                   const PauliString& c,
+                                                   const PauliString& d) {
+  std::optional<SignedPauliString> abc = getMultiProductAxis(a, b, c);
+  if (!abc) {
     return std::nullopt;
   }
-  // abc = i^e·d with an even e, so d = i^e·abc.
-  return exponent % 4 == 0 ? Sign::Plus : Sign::Minus;
+  // Wires beyond the size of a product have the letter I.
+  PauliString axis = d;
+  const unsigned numWires = std::max(abc->product.size(), axis.size());
+  abc->product.resize(numWires);
+  axis.resize(numWires);
+  if (abc->product != axis) {
+    return std::nullopt;
+  }
+  // abc = ±d, so d = ±abc with the same sign.
+  return abc->sign;
 }

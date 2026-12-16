@@ -28,6 +28,9 @@
 /// axes, and a list such as `A, B, C, D` is an order of execution, first
 /// rotation left. `A_{π/4}` is the Clifford rotation about `A`, and
 /// `A_{−π/8}` is the π/8 rotation about `−A`.
+///
+/// `applyPaddedStandardMCR` inserts an identity of two rotations next to
+/// three rotations so that StandardMCR applies (Section III.3 of the paper).
 
 #pragma once
 
@@ -128,5 +131,64 @@ applyStandardMCR(PPROp a, PPROp b, PPROp c, PPROp d, RewriterBase& rewriter);
 ///          the function must split `C` and `C` does not have `k = 3`.
 [[nodiscard]] FailureOr<MultiProductRewrite>
 applyEndpointMCR(PPROp c, PPROp a, PPROp b, PPROp d, RewriterBase& rewriter);
+
+/// The rotations that replace the window of `applyPaddedStandardMCR`.
+struct PaddedMultiProductRewrite {
+  /// The five rotations in their new order, contiguous in block order. They
+  /// are `Y, P, Q, X, S` if the pad goes before the window, and
+  /// `S, X, P, Q, Y` if it goes after the window.
+  std::array<PPROp, 5> rotations;
+};
+
+/// Inserts the identity `Y·X` next to the window `S, P, Q` or `P, Q, S` and
+/// exchanges two pairs by StandardMCR, without a split.
+///
+/// Section III.3 of the paper pads a program with the identity
+/// `(ABC)_φ·(ABC)_{−φ}` to create a StandardMCR window from three rotations.
+/// Here, `S` is one rotation, and `P`, `Q` are a pair: `P` and `Q` commute and
+/// have different axes, and `S` anticommutes with both. Then `M = SPQ` is a
+/// Pauli product with sign ±1, `M` commutes with `S`, and `M` anticommutes
+/// with `P` and `Q`. The pad `X` is the rotation about `σ·M` with the angle
+/// of `S`, and the compensation `Y` is the rotation about `−σ·M`, so
+/// `Y·X = I`. The function chooses `σ` such that StandardMCR exchanges the
+/// pairs directly (`getMultiProductAxis`):
+///
+/// - `S` first: the window becomes `Y, X, S, P, Q`. StandardMCR on
+///   `X, S, P, Q` gives `Y, P, Q, X, S`.
+/// - `S` last: the window becomes `P, Q, S, X, Y`. StandardMCR on
+///   `P, Q, S, X` gives `S, X, P, Q, Y`.
+///
+/// The function finds the position of `S` from the products: the first
+/// rotation anticommutes with the two others, or the last one does. Both
+/// cannot be true for a valid window, because `P` and `Q` commute. The result
+/// applies the same unitary as the window, including global phase. It has two
+/// non-Clifford rotations more than the window. A caller pays for them with
+/// merges, see `MCRMerge.h`.
+///
+/// Supported rotations: every rotation has an angle exponent `k ≥ 3`, and `P`
+/// and `Q` have the same exponent. The pad and the compensation get the
+/// exponent of `S`. The rotations must form a window as for
+/// `applyStandardMCR`, and the IR must be linear (`qco::verifyLinearity`).
+///
+/// The new rotations replace the window at its position, as for
+/// `applyStandardMCR`. The pad and the compensation act on the qubits of the
+/// window on which `M` has a letter other than I. Each new rotation has the
+/// location of the rotation that it replaces, and the pad and the
+/// compensation have the location of `S`.
+///
+/// \param first The first rotation of the window.
+/// \param second The second rotation of the window.
+/// \param third The third rotation of the window.
+/// \param rewriter The rewriter that makes and reports every change.
+/// \returns The new rotations. The function erases @p first, @p second, and
+///          @p third. Failure, with an error on the first rotation in program
+///          order that breaks a condition and without a change, if the
+///          rotations do not form a window, if a rotation has `k < 3`, if
+///          neither the first nor the last rotation anticommutes with the two
+///          others, if the exponents of `P` and `Q` differ, or if `P` and `Q`
+///          have the same axis or anticommute.
+[[nodiscard]] FailureOr<PaddedMultiProductRewrite>
+applyPaddedStandardMCR(PPROp first, PPROp second, PPROp third,
+                       RewriterBase& rewriter);
 
 } // namespace mlir::pbc
