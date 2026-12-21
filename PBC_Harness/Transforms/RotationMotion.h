@@ -171,16 +171,23 @@ void pruneLayers(func::FuncOp func, RewriterBase& rewriter);
                                                       RewriterBase& rewriter);
 
 /// Applies @p transform to a copy of @p func and moves the result into
-/// @p func if @p transform succeeds.
+/// @p func if @p transform succeeds and keeps the copy.
 ///
 /// Passes whose steps can fail after a partial rewrite use this to change a
-/// function only on success, at the cost of one copy. A declaration or a
-/// function without `pbc.ppr` and `pbc.layer` stays unchanged, and
-/// @p transform does not run.
+/// function only on success, at the cost of one copy. A transform can also
+/// try an optimization on the copy and discard it without an error, for
+/// example the padding trials of `pbc-mcr-sweep`. A declaration or a function
+/// without `pbc.ppr` and `pbc.layer` stays unchanged, and @p transform does
+/// not run.
 ///
-/// \returns The result of @p transform, which reports its own diagnostics.
-[[nodiscard]] LogicalResult
+/// \param transform Changes the copy. It returns true to move the copy into
+///                  @p func, false to discard it, or failure, which also
+///                  discards it.
+/// \returns True if the copy replaced the body of @p func, false if @p func
+///          did not change, or failure if @p transform failed. The transform
+///          reports its own diagnostics.
+[[nodiscard]] FailureOr<bool>
 transformRotationsOnCopy(func::FuncOp func,
-                         function_ref<LogicalResult(func::FuncOp)> transform);
+                         function_ref<FailureOr<bool>(func::FuncOp)> transform);
 
 } // namespace mlir::pbc

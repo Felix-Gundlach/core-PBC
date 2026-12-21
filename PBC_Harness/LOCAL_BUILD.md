@@ -235,23 +235,32 @@ point. The passes:
   neighbouring layers or new layers. It regroups only when neither a merge nor a
   step applies. `.agent/plans/pbc-mcr-merge.md` and
   `.agent/plans/pbc-layered-optimization.md` record the design.
+- `pbc-mcr-sweep` (`pbc::createSweepWithMCR()`) runs the sweep schedule of the
+  paper's MCR compiler on the same rewrites: a fixed number of sweeps
+  (`rounds=3` gives seven), alternating EndpointMCR and StandardMCR, each of
+  which exchanges in every pair or triple of adjacent layers whether or not a
+  merge follows, and merges as `pbc-reduce-layers` does after each sweep. The
+  option `padding-attempts` (default 0; the authors use 3) adds the authors'
+  optional identity padding between runs of the schedule, on a copy that the
+  pass keeps only if it has at most as many rotations. It is not a stage of
+  `pbc-simple-setup`. `.agent/plans/pbc-mcr-sweep.md` records the design.
 - `pbc-inline-layers` (`pbc::createInlineLayers()`) removes the layers again.
 
-`pbc-reduce-layers` and `pbc-mcr-merge` accept a function in layered normal form
-or a flat function in normal form whose rotations can be reordered
-(`pbc::checkReorderable`); they group the flat function first. Their output is
-in layered normal form with one fixed-point layer in each `pbc.layer`, so
-`pbc-group-layers` afterwards changes nothing. Other input, for example layers
-with an operation between them, fails without a change. `pbc-reduce-layers` and
-`pbc-group-layers` change a copy of each function and replace the function only
-if all steps succeed (`pbc::transformRotationsOnCopy` in
-`Transforms/RotationMotion.h`), so a failure leaves the function unchanged.
-`pbc-mcr-merge` works in place. `pbc-absorb-clifford-rotations` moves Clifford
-rotations through layers: a rotation enters a layer, moves past its members, and
-leaves it. A member that anticommutes with the rotation also acts on the
-rotation's other qubits, so the layer can act on more qubits. The layering stays
-valid but need not be the fixed point. The pass descriptions in
-`Transforms/Passes.td` are the reference.
+`pbc-reduce-layers`, `pbc-mcr-merge`, and `pbc-mcr-sweep` accept a function in
+layered normal form or a flat function in normal form whose rotations can be
+reordered (`pbc::checkReorderable`); they group the flat function first. Their
+output is in layered normal form with one fixed-point layer in each `pbc.layer`,
+so `pbc-group-layers` afterwards changes nothing. Other input, for example
+layers with an operation between them, fails without a change.
+`pbc-reduce-layers` and `pbc-group-layers` change a copy of each function and
+replace the function only if all steps succeed (`pbc::transformRotationsOnCopy`
+in `Transforms/RotationMotion.h`), so a failure leaves the function unchanged.
+`pbc-mcr-merge` and `pbc-mcr-sweep` work in place.
+`pbc-absorb-clifford-rotations` moves Clifford rotations through layers: a
+rotation enters a layer, moves past its members, and leaves it. A member that
+anticommutes with the rotation also acts on the rotation's other qubits, so the
+layer can act on more qubits. The layering stays valid but need not be the fixed
+point. The pass descriptions in `Transforms/Passes.td` are the reference.
 
 In the `clifford-t` program, Clifford absorption leaves six π/8 rotations. The
 naive partition of their order has three layers, and the `layers` stage groups

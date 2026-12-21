@@ -34,6 +34,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -281,28 +282,48 @@ static std::optional<unsigned> findMCRPartner(ArrayRef<MCRScanItem> items,
   }
 }
 
+std::optional<MCRMergeStep> matchMCRExchange(const RotationLayering& layering,
+                                             MCRRewrite rewrite,
+                                             std::array<unsigned, 4> window) {
+  if (rewrite == MCRRewrite::Padded ||
+      !hasMCRWindowLayers(layering, rewrite, window)) {
+    return std::nullopt;
+  }
+  const std::optional<bool> splits = getMCRSplit(layering, rewrite, window);
+  if (!splits) {
+    return std::nullopt;
+  }
+  return MCRMergeStep{
+      .rewrite = rewrite,
+      .window = window,
+      .splits = *splits,
+      .merges = {},
+  };
+}
+
 std::optional<MCRMergeStep> matchMCRMergeStep(const RotationLayering& layering,
                                               MCRRewrite rewrite,
                                               std::array<unsigned, 4> window) {
-  if (!hasMCRWindowLayers(layering, rewrite, window)) {
-    return std::nullopt;
-  }
   bool splits = false;
   bool padsBefore = false;
   // The axis of the pad and the compensation of a padded step.
   std::optional<PauliString> padAxis;
   if (rewrite == MCRRewrite::Padded) {
+    if (!hasMCRWindowLayers(layering, rewrite, window)) {
+      return std::nullopt;
+    }
     padAxis = getMCRPadAxis(layering, window);
     if (!padAxis) {
       return std::nullopt;
     }
     padsBefore = padsMCRWindowBefore(layering, window);
   } else {
-    const std::optional<bool> split = getMCRSplit(layering, rewrite, window);
-    if (!split) {
+    const std::optional<MCRMergeStep> exchange =
+        matchMCRExchange(layering, rewrite, window);
+    if (!exchange) {
       return std::nullopt;
     }
-    splits = *split;
+    splits = exchange->splits;
   }
 
   // The order of the step with the window replaced by the result of the
@@ -483,8 +504,24 @@ findPaddedMCRMergeStep(const RotationLayering& layering) {
   return std::nullopt;
 }
 
-std::optional<MCRMergeStep> findMCRMergeStep(const RotationLayering& layering,
-                                             const MCRMergeOptions& options) {
+/// The function that `findMCRWindowAtLevel` calls for each window: it returns
+/// the step of the window, or `std::nullopt` to continue the search.
+using MCRWindowMatcher =
+    function_ref<std::optional<MCRMergeStep>(const std::array<unsigned, 4>&)>;
+
+/// Returns the first window of @p rewrite at @p level that @p match accepts,
+/// in the search order of `findMCRMergeStep`.
+///
+/// The windows of StandardMCR have `A` and `B` in layer @p level and `C` and
+/// `D` in the next layer. The windows of EndpointMCR have `C` in layer
+/// @p level, the two members of the next layer as `A` and `B`, and `D` in the
+/// layer after it. The function calls @p match only for windows of π/8
+/// rotations in which `C` anticommutes with `A` and `B` and `D` has the axis
+/// of `ABC`.
+static std::optional<MCRMergeStep>
+findMCRWindowAtLevel(const RotationLayering& layering, MCRRewrite rewrite,
+                     size_t level, MCRWindowMatcher match) {
+  assert(rewrite != MCRRewrite::Padded && "padded windows have no D");
   const auto& layers = layering.layers;
   auto isPi8 = [&](unsigned index) {
     return getMCRExponent(layering, index) == MCR_PI_8_EXPONENT;
@@ -501,59 +538,81 @@ std::optional<MCRMergeStep> findMCRMergeStep(const RotationLayering& layering,
     return ab;
   };
 
-  for (size_t level = 0; level + 1 < layers.size(); ++level) {
-    if (options.standard) {
-      const auto& first = layers[level];
-      const auto& second = layers[level + 1];
-      const auto byAxis = indexMCRCandidates(layering, second);
-      for (size_t i = 0; i < first.size(); ++i) {
-        for (size_t j = i + 1; j < first.size(); ++j) {
-          const unsigned a = first[i];
-          const unsigned b = first[j];
-          if (!isPi8(a) || !isPi8(b)) {
+  if (rewrite == MCRRewrite::Standard) {
+    if (level + 1 >= layers.size()) {
+      return std::nullopt;
+    }
+    const auto& first = layers[level];
+    const auto& second = layers[level + 1];
+    const auto byAxis = indexMCRCandidates(layering, second);
+    for (size_t i = 0; i < first.size(); ++i) {
+      for (size_t j = i + 1; j < first.size(); ++j) {
+        const unsigned a = first[i];
+        const unsigned b = first[j];
+        if (!isPi8(a) || !isPi8(b)) {
+          continue;
+        }
+        const PauliString ab = multiplyMCRPair(a, b);
+        for (const unsigned c : second) {
+          if (!isCandidateC(c, a, b)) {
             continue;
           }
-          const PauliString ab = multiplyMCRPair(a, b);
-          for (const unsigned c : second) {
-            if (!isCandidateC(c, a, b)) {
-              continue;
-            }
-            const auto d = findMCRFourthRotation(
-                byAxis, ab, layering.products[c], /*after=*/c);
-            if (!d) {
-              continue;
-            }
-            if (auto step = matchMCRMergeStep(layering, MCRRewrite::Standard,
-                                              {a, b, c, *d})) {
-              return step;
-            }
+          const auto d = findMCRFourthRotation(byAxis, ab, layering.products[c],
+                                               /*after=*/c);
+          if (!d) {
+            continue;
+          }
+          if (auto step = match({a, b, c, *d})) {
+            return step;
           }
         }
       }
     }
+    return std::nullopt;
+  }
 
-    if (options.endpoint && level + 2 < layers.size() &&
-        layers[level + 1].size() == 2) {
-      const unsigned a = layers[level + 1][0];
-      const unsigned b = layers[level + 1][1];
-      if (!isPi8(a) || !isPi8(b)) {
+  if (level + 2 >= layers.size() || layers[level + 1].size() != 2) {
+    return std::nullopt;
+  }
+  const unsigned a = layers[level + 1][0];
+  const unsigned b = layers[level + 1][1];
+  if (!isPi8(a) || !isPi8(b)) {
+    return std::nullopt;
+  }
+  const PauliString ab = multiplyMCRPair(a, b);
+  const auto byAxis = indexMCRCandidates(layering, layers[level + 2]);
+  for (const unsigned c : layers[level]) {
+    if (!isCandidateC(c, a, b)) {
+      continue;
+    }
+    const auto d = findMCRFourthRotation(byAxis, ab, layering.products[c],
+                                         /*after=*/std::nullopt);
+    if (!d) {
+      continue;
+    }
+    if (auto step = match({c, a, b, *d})) {
+      return step;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<MCRMergeStep> findMCRMergeStep(const RotationLayering& layering,
+                                             const MCRMergeOptions& options) {
+  for (size_t level = 0; level + 1 < layering.layers.size(); ++level) {
+    for (const auto [enabled, rewrite] : {
+             std::pair{options.standard, MCRRewrite::Standard},
+             std::pair{options.endpoint, MCRRewrite::Endpoint},
+         }) {
+      if (!enabled) {
         continue;
       }
-      const PauliString ab = multiplyMCRPair(a, b);
-      const auto byAxis = indexMCRCandidates(layering, layers[level + 2]);
-      for (const unsigned c : layers[level]) {
-        if (!isCandidateC(c, a, b)) {
-          continue;
-        }
-        const auto d = findMCRFourthRotation(byAxis, ab, layering.products[c],
-                                             /*after=*/std::nullopt);
-        if (!d) {
-          continue;
-        }
-        if (auto step = matchMCRMergeStep(layering, MCRRewrite::Endpoint,
-                                          {c, a, b, *d})) {
-          return step;
-        }
+      if (auto step = findMCRWindowAtLevel(
+              layering, rewrite, level,
+              [&](const std::array<unsigned, 4>& window) {
+                return matchMCRMergeStep(layering, rewrite, window);
+              })) {
+        return step;
       }
     }
   }
@@ -561,6 +620,17 @@ std::optional<MCRMergeStep> findMCRMergeStep(const RotationLayering& layering,
     return findPaddedMCRMergeStep(layering);
   }
   return std::nullopt;
+}
+
+std::optional<MCRMergeStep> findMCRExchange(const RotationLayering& layering,
+                                            MCRRewrite rewrite, size_t level) {
+  if (rewrite == MCRRewrite::Padded) {
+    return std::nullopt;
+  }
+  return findMCRWindowAtLevel(
+      layering, rewrite, level, [&](const std::array<unsigned, 4>& window) {
+        return matchMCRExchange(layering, rewrite, window);
+      });
 }
 
 //===----------------------------------------------------------------------===//
@@ -722,10 +792,17 @@ static void placeMCRRun(ArrayRef<MCRRunRotation> run,
   flush();
 }
 
-LogicalResult applyMCRMergeStep(func::FuncOp func,
-                                const RotationLayering& layering,
-                                const MCRMergeStep& step,
-                                RewriterBase& rewriter) {
+/// Puts the rotations of the result of a rewrite into layers without changing
+/// their order. The result lies flat where the window was.
+using MCRPlacement = function_ref<void(ArrayRef<MCRRunRotation>)>;
+
+/// Applies @p step to the layers of @p func as `applyMCRMergeStep` describes
+/// it, with @p place in place of its placement.
+static LogicalResult applyMCRWindow(func::FuncOp func,
+                                    const RotationLayering& layering,
+                                    const MCRMergeStep& step,
+                                    RewriterBase& rewriter,
+                                    MCRPlacement place) {
   assert(layering.layerOps.size() == layering.layers.size() &&
          "the layering is the explicit layering of the function");
   exposeMCRWindow(layering, step, rewriter);
@@ -789,7 +866,7 @@ LogicalResult applyMCRMergeStep(func::FuncOp func,
     newRotationAt[position] = rotation;
     run.push_back({rotation, productAt(position)});
   }
-  placeMCRRun(run, layering, rewriter);
+  place(run);
 
   // Each merge replaces its own two rotations. The sum takes the place of a
   // rotation with the same axis, so every rotation between the members of
@@ -825,6 +902,137 @@ LogicalResult applyMCRMergeStep(func::FuncOp func,
   }
   pruneLayers(func, rewriter);
   return success();
+}
+
+LogicalResult applyMCRMergeStep(func::FuncOp func,
+                                const RotationLayering& layering,
+                                const MCRMergeStep& step,
+                                RewriterBase& rewriter) {
+  return applyMCRWindow(func, layering, step, rewriter,
+                        [&](ArrayRef<MCRRunRotation> run) {
+                          placeMCRRun(run, layering, rewriter);
+                        });
+}
+
+/// Puts the rotations of @p run, the result of an exchange, into layers as a
+/// sweep needs them.
+///
+/// The non-Clifford rotations of @p run form maximal runs of rotations that
+/// commute in pairs: `C', D'` and `A', B'` for StandardMCR, and `D'`, `A', B'`,
+/// and `C'` for EndpointMCR. Each run becomes a new layer, except the last
+/// one, the trailing rotations: they join the remainder at its start if they
+/// commute with each of its members. The remainder is the layer of the other
+/// members of the last window layer, which directly follows @p run. The
+/// Clifford rotation of a split stays where it is. No rotation joins the layer
+/// before @p run, and the trailing rotations never join a layer that was not
+/// in the window.
+///
+/// \param remainder The products of the members of the remainder. Empty if
+///                  the last window layer has no other members.
+/// \returns True if the remainder is not empty and the trailing rotations do
+///          not join it.
+static bool placeMCRExchangeRun(ArrayRef<MCRRunRotation> run,
+                                ArrayRef<const PauliString*> remainder,
+                                RewriterBase& rewriter) {
+  SmallVector<SmallVector<MCRRunRotation, 2>, 3> runs;
+  SmallVector<const PauliString*, 2> currentProducts;
+  for (MCRRunRotation item : run) {
+    if (item.rotation.isClifford()) {
+      continue;
+    }
+    if (runs.empty() || !commutesWithAllMCR(*item.product, currentProducts)) {
+      runs.emplace_back();
+      currentProducts.clear();
+    }
+    runs.back().push_back(item);
+    currentProducts.push_back(item.product);
+  }
+  assert(!runs.empty() && "an exchange has non-Clifford rotations");
+
+  auto rotationsOf = [](ArrayRef<MCRRunRotation> items) {
+    return llvm::map_to_vector(
+        items, [](const MCRRunRotation& item) { return item.rotation; });
+  };
+  // The members of a layer are contiguous: the Clifford rotation of a split
+  // comes first in the run, and the remainder directly follows it.
+  auto group = [&](ArrayRef<PPROp> members) {
+    [[maybe_unused]] auto layer = groupLayer(members, rewriter);
+    assert(succeeded(layer) && "the members are contiguous non-Clifford "
+                               "rotations");
+  };
+  const bool joins = !remainder.empty() &&
+                     llvm::all_of(runs.back(), [&](const MCRRunRotation& item) {
+                       return commutesWithAllMCR(*item.product, remainder);
+                     });
+  LayerOp remainderOp;
+  if (joins) {
+    remainderOp = cast<LayerOp>(runs.back().back().rotation->getNextNode());
+  }
+  for (ArrayRef<MCRRunRotation> leading : ArrayRef(runs).drop_back()) {
+    group(rotationsOf(leading));
+  }
+  SmallVector<PPROp> trailing = rotationsOf(runs.back());
+  if (joins) {
+    llvm::append_range(trailing, inlineLayer(remainderOp, rewriter));
+  }
+  group(trailing);
+  return !remainder.empty() && !joins;
+}
+
+FailureOr<MCRExchangePlacement>
+applyMCRExchange(func::FuncOp func, const RotationLayering& layering,
+                 const MCRMergeStep& step, RewriterBase& rewriter) {
+  assert(step.rewrite != MCRRewrite::Padded && step.merges.empty() &&
+         "an exchange is a StandardMCR or EndpointMCR window without merges");
+  const bool standard = step.rewrite == MCRRewrite::Standard;
+  // StandardMCR has A, B in its first layer and C, D in its last. EndpointMCR
+  // has C in its first layer and D in its last.
+  const unsigned firstLayer = layering.layerOf[step.window.front()];
+  const unsigned lastLayer = layering.layerOf[step.window.back()];
+  // The window rotations of the first layer, which become the trailing
+  // rotations, and those of the last layer.
+  const size_t numAtEnd = standard ? 2 : 1;
+  // The other members of the first window layer stay a layer before the
+  // window if there are any.
+  const bool keepsFirstRest = layering.layers[firstLayer].size() > numAtEnd;
+  SmallVector<const PauliString*> remainder;
+  for (const unsigned index : layering.layers[lastLayer]) {
+    if (!llvm::is_contained(step.window, index)) {
+      remainder.push_back(&layering.products[index]);
+    }
+  }
+
+  bool remainderSeparate = false;
+  if (failed(applyMCRWindow(
+          func, layering, step, rewriter, [&](ArrayRef<MCRRunRotation> run) {
+            remainderSeparate = placeMCRExchangeRun(run, remainder, rewriter);
+          }))) {
+    return failure();
+  }
+
+  // Before the trailing layer come the rest of the first layer, if any, and
+  // the layer C', D' of StandardMCR or the layers D' and A', B' of
+  // EndpointMCR. Placement adds only layers with members, and absorption and
+  // `pruneLayers` remove none of them.
+  const MCRExchangePlacement placement{
+      .trailingLayer =
+          firstLayer + (keepsFirstRest ? 1U : 0U) + (standard ? 1U : 2U),
+      .remainderSeparate = remainderSeparate,
+  };
+  assert([&] {
+    auto after = computeRotationLayering(func, LayeringKind::Explicit);
+    if (failed(after)) {
+      return false;
+    }
+    const size_t numLayers = layering.layers.size() + (keepsFirstRest ? 1 : 0) +
+                             (remainderSeparate ? 1 : 0);
+    const size_t numTrailing =
+        numAtEnd + (remainderSeparate ? 0 : remainder.size());
+    return after->layers.size() == numLayers &&
+           after->layers[placement.trailingLayer].size() == numTrailing &&
+           after->layers[placement.trailingLayer - 1].size() == 2;
+  }() && "the trailing layer follows from the layering before the exchange");
+  return placement;
 }
 
 //===----------------------------------------------------------------------===//

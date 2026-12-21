@@ -381,10 +381,10 @@ SmallVector<PPROp> mlir::pbc::inlineLayer(LayerOp layer,
   return members;
 }
 
-LogicalResult mlir::pbc::transformRotationsOnCopy(
-    func::FuncOp func, function_ref<LogicalResult(func::FuncOp)> transform) {
+FailureOr<bool> mlir::pbc::transformRotationsOnCopy(
+    func::FuncOp func, function_ref<FailureOr<bool>(func::FuncOp)> transform) {
   if (func.isDeclaration()) {
-    return success();
+    return false;
   }
   const bool hasRotations = func.walk([](Operation* op) {
                                   return isa<PPROp, LayerOp>(op)
@@ -393,14 +393,17 @@ LogicalResult mlir::pbc::transformRotationsOnCopy(
                                 })
                                 .wasInterrupted();
   if (!hasRotations) {
-    return success();
+    return false;
   }
   OwningOpRef<func::FuncOp> copy = func.clone();
-  if (failed(transform(*copy))) {
+  const FailureOr<bool> keep = transform(*copy);
+  if (failed(keep)) {
     return failure();
   }
-  func.getBody().takeBody(copy->getBody());
-  return success();
+  if (*keep) {
+    func.getBody().takeBody(copy->getBody());
+  }
+  return *keep;
 }
 
 bool mlir::pbc::inlineLayers(Operation* root, RewriterBase& rewriter) {

@@ -144,4 +144,28 @@ struct LayerReductionCounts {
                                               RewriterBase& rewriter,
                                               LayerReductionCounts& counts);
 
+/// Merges the rotations with equal axes of @p func in place and regroups it,
+/// until the layers are the fixed point and no merge applies.
+///
+/// This is the loop of `pbc-reduce-layers` without its input checks: it calls
+/// `mergeWithinLayers`, then `regroupLayers`, and repeats while the regroup
+/// changes the IR. The result holds one fixed-point layer in each `pbc.layer`,
+/// and no group of `findMergeGroups` can merge, except the groups that
+/// `mergeWithinLayers` skips. A second call changes nothing. `pbc-mcr-sweep`
+/// runs this function after each sweep, as the step "MergeAndExtract" of the
+/// MCR compiler (arXiv:2509.20052, Algorithm 2).
+///
+/// \param func A function in layered normal form
+///             (`pbc::verifyLayeredNormalForm`).
+/// \param rewriter The rewriter that makes and reports every change.
+/// \param counts Gets the merges of this call added to `numMerges` and the
+///               regroupings that changed the IR added to `numRegroups`.
+///               `numSkippedMerges` gets the groups that the last round of
+///               merging skipped. The other counts do not change.
+/// \returns Failure, after a partial rewrite, with a diagnostic if
+///          `mergeWithinLayers` or `regroupLayers` fails.
+[[nodiscard]] LogicalResult mergeToFixedPoint(func::FuncOp func,
+                                              RewriterBase& rewriter,
+                                              LayerReductionCounts& counts);
+
 } // namespace mlir::pbc

@@ -377,10 +377,8 @@ run, because its compile database has no harness sources.
   their handles. Updating them incrementally is hard, because absorption
   conjugates every later rotation on the Clifford's qubits. Measure before
   changing this.
-- **The paper's sweep schedule** can now change the layers in place, as the
-  authors' code does, through the layered step. It still needs the authors'
-  guards
-  ([MCR-merge Background](pbc-mcr-merge.md#the-papers-mcr-compiler-and-the-authors-code)).
+- **The paper's sweep schedule** changes the layers in place, as the authors'
+  code does, in the pass `pbc-mcr-sweep` ([pbc-mcr-sweep.md](pbc-mcr-sweep.md)).
 - **Local compaction.** Moving a layer's members into the layer before it, where
   they commute with all members, would delay regrouping. Litinski's move rule
   does this; it is not needed for correctness.

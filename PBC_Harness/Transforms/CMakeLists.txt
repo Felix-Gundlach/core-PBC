@@ -17,6 +17,7 @@ add_library(
     GroupLayers.cpp
     InlineLayers.cpp
     MCRMerge.cpp
+    MCRSweep.cpp
     MultiProductCommutation.cpp
     ReduceLayers.cpp
     RotationMotion.cpp)

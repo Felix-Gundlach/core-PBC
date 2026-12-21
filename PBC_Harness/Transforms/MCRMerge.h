@@ -37,6 +37,11 @@
 /// The identity adds two π/8 rotations, so a padded step applies only if it
 /// enables at least two merges. Then it also removes at least two π/8
 /// rotations.
+///
+/// An _MCR exchange_ applies StandardMCR or EndpointMCR without merges, as one
+/// step of a sweep of the paper's MCR compiler (Algorithm 2). The exchange
+/// functions share the windows, their search order, and the rewrite with the
+/// merge step; `MCRSweep.h` schedules them.
 
 #pragma once
 
@@ -273,6 +278,107 @@ findMCRMergeStep(const RotationLayering& layering,
                                               const RotationLayering& layering,
                                               const MCRMergeStep& step,
                                               RewriterBase& rewriter);
+
+/// Checks whether the rotations @p window form an MCR exchange: a window of
+/// StandardMCR or EndpointMCR that satisfies the relation, whether or not it
+/// enables a merge.
+///
+/// The window and the relation are those of `matchMCRMergeStep`: every
+/// rotation is a π/8 rotation, the rotations are in the layers that the
+/// rewrite requires, and `getMultiProductSign` holds, so `A` and `B` have
+/// different axes. The signs select the direct case or the split case. The
+/// cost is `O(W/64)` for `W` wires. The IR does not change.
+///
+/// \param layering A valid layering, as for `matchMCRMergeStep`.
+/// \param rewrite `MCRRewrite::Standard` or `MCRRewrite::Endpoint`. A padded
+///                window is never an exchange.
+/// \param window Indices into `layering.rotations`, in the parameter order of
+///               the rewrite.
+/// \returns The step with an empty `merges` list, or `std::nullopt` if the
+///          window does not match.
+[[nodiscard]] std::optional<MCRMergeStep>
+matchMCRExchange(const RotationLayering& layering, MCRRewrite rewrite,
+                 std::array<unsigned, 4> window);
+
+/// Returns the first MCR exchange of @p rewrite at layer @p level of
+/// @p layering.
+///
+/// The windows at a level are the StandardMCR windows with `A` and `B` in
+/// layer @p level and `C` and `D` in the next layer, or the EndpointMCR
+/// windows with `C` in layer @p level. They come in the order of
+/// `findMCRMergeStep`, which is also the order of the authors' code
+/// (yforest-osaka/mcr, `find_mcr` and `find_nontrivial_swap`). The first
+/// window that `matchMCRExchange` accepts wins.
+///
+/// The cost is `O(m_ℓ²·m_{ℓ+1}·W/64)` for StandardMCR and
+/// `O((m_ℓ + m_{ℓ+2})·W/64)` for EndpointMCR, where `m_ℓ` is the size of
+/// layer ℓ and `W` the number of wires.
+///
+/// \param layering A valid layering, as for `matchMCRMergeStep`.
+/// \param rewrite `MCRRewrite::Standard` or `MCRRewrite::Endpoint`.
+/// \param level The layer of `A` and `B` for StandardMCR, or of `C` for
+///              EndpointMCR.
+/// \returns The step with an empty `merges` list, or `std::nullopt` if no
+///          window at @p level matches or the layers after @p level are too
+///          few.
+[[nodiscard]] std::optional<MCRMergeStep>
+findMCRExchange(const RotationLayering& layering, MCRRewrite rewrite,
+                size_t level);
+
+/// Where `applyMCRExchange` put the trailing rotations of an exchange.
+///
+/// The trailing rotations are the rotations that the exchange moves to the
+/// end of the window: `A'` and `B'` for StandardMCR and `C'` for EndpointMCR.
+/// The remainder is the layer of the other members of the last window layer.
+struct MCRExchangePlacement {
+  /// The index of the layer of the trailing rotations in the explicit
+  /// layering after the exchange.
+  unsigned trailingLayer;
+  /// True if the remainder has members and a trailing rotation anticommutes
+  /// with one of them. The remainder is then the layer after the trailing
+  /// layer. Otherwise the trailing layer holds the trailing rotations and
+  /// the remainder.
+  bool remainderSeparate;
+};
+
+/// Applies the MCR exchange @p step to the layers of @p func.
+///
+/// The function makes the window contiguous and applies the rewrite as
+/// `applyMCRMergeStep` does. It then puts the result into layers without
+/// changing the order of the rotations:
+///
+/// - StandardMCR, `C', D', A', B'`: `C'` and `D'` form a new layer. `A'` and
+///   `B'` join the remainder at its start if both commute with each of its
+///   members, and otherwise form a new layer before it.
+/// - EndpointMCR, `D', A', B', C'`: `D'` forms a new layer, `A'` and `B'` form
+///   a new layer, and `C'` joins the remainder under the same rule.
+///
+/// The other members of the first window layer stay a layer before the
+/// window. No rotation of the result joins a layer outside the window, so
+/// the layers before and after the window keep their members. The function
+/// then absorbs the Clifford rotation of a split
+/// (`absorbCliffordRotations`), which conjugates the rotations after it, and
+/// removes the wires on which no member acts (`pruneLayers`).
+///
+/// The exchange keeps the number of π/8 rotations, the measurement outcomes,
+/// and their probabilities. It keeps the unitary, including global phase,
+/// unless it absorbs a Clifford rotation. The result is in layered normal
+/// form. It has the layers of @p layering, plus one if the first window layer
+/// has other members, and plus one if the remainder stays separate.
+///
+/// \param func A function in layered normal form
+///             (`pbc::verifyLayeredNormalForm`).
+/// \param layering The explicit layering of @p func, without a change to
+///                 @p func since it was computed.
+/// \param step A step that `matchMCRExchange` or `findMCRExchange` returned
+///             for @p layering.
+/// \param rewriter The rewriter that makes and reports every change.
+/// \returns The placement of the trailing rotations. Failure, with a
+///          diagnostic and after a partial rewrite, if the Clifford rotation
+///          of a split cannot be absorbed, as for `applyMCRMergeStep`.
+[[nodiscard]] FailureOr<MCRExchangePlacement>
+applyMCRExchange(func::FuncOp func, const RotationLayering& layering,
+                 const MCRMergeStep& step, RewriterBase& rewriter);
 
 /// Lowers the number of π/8 rotations of @p func with MCR merge steps, as
 /// `pbc-mcr-merge` does.

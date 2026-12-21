@@ -231,6 +231,27 @@ LogicalResult mergeWithinLayers(func::FuncOp func, RewriterBase& rewriter,
   return success();
 }
 
+LogicalResult mergeToFixedPoint(func::FuncOp func, RewriterBase& rewriter,
+                                LayerReductionCounts& counts) {
+  // Merge within the layers of the IR, and regroup only when no merge
+  // applies. Each merge removes a non-Clifford rotation, and a regroup that
+  // changes the IR follows a merge, except for the first one, so the loop
+  // ends. It stops at the fixed point, where no merge applies.
+  while (true) {
+    if (failed(mergeWithinLayers(func, rewriter, counts))) {
+      return failure();
+    }
+    auto regrouped = regroupLayers(func, rewriter);
+    if (failed(regrouped)) {
+      return failure();
+    }
+    if (!*regrouped) {
+      return success();
+    }
+    ++counts.numRegroups;
+  }
+}
+
 /// Runs the steps of `pbc-reduce-layers` on @p func, which may change even if
 /// a step fails.
 static LogicalResult reduce(func::FuncOp func, LayerReductionCounts& counts) {
@@ -248,22 +269,8 @@ static LogicalResult reduce(func::FuncOp func, LayerReductionCounts& counts) {
   counts.numRotationsBefore = before->rotations.size();
   counts.numLayersBefore = before->layers.size();
 
-  // Merge within the layers of the IR, and regroup only when no merge
-  // applies. Each merge removes a non-Clifford rotation, and a regroup that
-  // changes the IR follows a merge, except for the first one, so the loop
-  // ends. It stops at the fixed point, where no merge applies.
-  while (true) {
-    if (failed(mergeWithinLayers(func, rewriter, counts))) {
-      return failure();
-    }
-    auto regrouped = regroupLayers(func, rewriter);
-    if (failed(regrouped)) {
-      return failure();
-    }
-    if (!*regrouped) {
-      break;
-    }
-    ++counts.numRegroups;
+  if (failed(mergeToFixedPoint(func, rewriter, counts))) {
+    return failure();
   }
 
   auto after = computeRotationLayering(func, LayeringKind::Explicit);
@@ -280,7 +287,12 @@ static LogicalResult reduce(func::FuncOp func, LayerReductionCounts& counts) {
 FailureOr<LayerReductionCounts> reduceLayers(func::FuncOp func) {
   LayerReductionCounts counts;
   if (failed(transformRotationsOnCopy(
-          func, [&](func::FuncOp copy) { return reduce(copy, counts); }))) {
+          func, [&](func::FuncOp copy) -> FailureOr<bool> {
+            if (failed(reduce(copy, counts))) {
+              return failure();
+            }
+            return true;
+          }))) {
     return failure();
   }
   return counts;

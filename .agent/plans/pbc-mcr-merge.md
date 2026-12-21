@@ -439,9 +439,12 @@ harness lint notes in
   exchanges, or only after the Clifford rotation of a split conjugates the later
   rotations. A later analysis can test such windows with `matchMCRMergeStep`
   extended by a lookahead.
-- **The paper's sweep schedule** as a second strategy over the same rewrite
-  functions. It needs the authors' guards (see
-  [Background](#the-papers-mcr-compiler-and-the-authors-code)).
+- **The paper's sweep schedule** is the pass `pbc-mcr-sweep`
+  ([pbc-mcr-sweep.md](pbc-mcr-sweep.md)), a second strategy over the same
+  rewrite functions with the authors' guards (see
+  [Background](#the-papers-mcr-compiler-and-the-authors-code)). On the random
+  programs of the tests, it leaves 216 of 522 π/8 rotations, where this pass
+  leaves 214.
 - **Identity padding** (Sec. III.3; `attempt_mcr_retry` in the authors' code):
   padded steps, see [pbc-mcr-padding.md](pbc-mcr-padding.md). Padding that pays
   off only in later steps is open there.

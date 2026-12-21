@@ -377,7 +377,10 @@ resolve; the benchmark comparison is the deferred Table 1 comparison of
    per candidate. This copy guards an optimization trial, not an absorption (see
    decision 6 of [pbc-mcr-merge.md](pbc-mcr-merge.md#decisions)), so it needs an
    explicit decision. Recommendation: decide after the deferred Table 1
-   comparison shows how far the current pass is from the paper.
+   comparison shows how far the current pass is from the paper. `pbc-mcr-sweep`
+   has the authors' padding as its option `padding-attempts`
+   ([pbc-mcr-sweep.md](pbc-mcr-sweep.md#decisions), decision 10), whose schedule
+   it fits.
 2. **Default of `rewrites`.** It stays `standard,endpoint`, so the `mcr` stage
    of `pbc-simple-setup` keeps its output. Switching the default to include
    `padded` is a one-line change once the comparison exists.

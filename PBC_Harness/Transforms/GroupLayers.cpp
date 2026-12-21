@@ -73,7 +73,12 @@ protected:
     for (func::FuncOp func : functions) {
       LayerCounts counts;
       if (failed(transformRotationsOnCopy(
-              func, [&](func::FuncOp copy) { return group(copy, counts); }))) {
+              func, [&](func::FuncOp copy) -> FailureOr<bool> {
+                if (failed(group(copy, counts))) {
+                  return failure();
+                }
+                return true;
+              }))) {
         succeededAll = false;
         continue;
       }
