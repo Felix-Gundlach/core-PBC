@@ -54,7 +54,10 @@ static LogicalResult collectRotations(func::FuncOp func, LayeringKind kind,
     return func.emitOpError(
         "must have one block for the layer analysis of its rotations");
   }
+  // The number of qubit operands of all rotations.
+  size_t numOperands = 0;
   const auto nested = func.walk([&](PPROp rotation) {
+    numOperands += rotation.getQubitsIn().size();
     Operation* outer = getFunctionLevelOp(rotation);
     if (outer != nullptr && outer->getParentOp() == func.getOperation()) {
       return WalkResult::advance();
@@ -71,6 +74,7 @@ static LogicalResult collectRotations(func::FuncOp func, LayeringKind kind,
   // The products read the wires of the operands, so each rotation is added
   // before its results are numbered.
   WireNumbering wires;
+  wires.reserve(numOperands);
   auto add = [&](PPROp rotation) {
     layering.rotations.push_back(rotation);
     layering.products.push_back(getPauliProduct(
@@ -130,13 +134,15 @@ mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
     return failure();
   }
 
-  // The explicit layering is complete; the scan computes the other fields.
-  const bool fixedPoint = kind == LayeringKind::FixedPoint;
+  // The explicit layering is complete. The scan below compares rotations in
+  // pairs, which only the fixed point and the naive partition need.
+  if (kind == LayeringKind::Explicit) {
+    return layering;
+  }
+
   const auto numRotations = static_cast<unsigned>(layering.rotations.size());
   layering.rotationsOnWire.resize(layering.numWires);
-  if (fixedPoint) {
-    layering.layerOf.resize(numRotations);
-  }
+  layering.layerOf.resize(numRotations);
   layering.naiveLayerOf.resize(numRotations);
   // The last rotation j whose candidates included rotation i.
   SmallVector<unsigned> visitedBy(numRotations,
@@ -160,8 +166,7 @@ mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
         // The largest layer only grows, so a candidate that cannot raise it
         // now never can.
         const bool mayRaise =
-            fixedPoint &&
-            (!largestLayer || layering.layerOf[i] > *largestLayer);
+            !largestLayer || layering.layerOf[i] > *largestLayer;
         const bool mayLeave =
             !leavesNaiveLayer && layering.naiveLayerOf[i] == naiveLayer;
         if ((mayRaise || mayLeave) &&
@@ -179,9 +184,6 @@ mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
     layering.naiveLayerOf[j] = naiveLayer;
     for (const unsigned wire : support) {
       layering.rotationsOnWire[wire].push_back(j);
-    }
-    if (!fixedPoint) {
-      continue;
     }
     layering.layerOf[j] = largestLayer ? *largestLayer + 1 : 0;
     if (layering.layerOf[j] >= layering.layers.size()) {

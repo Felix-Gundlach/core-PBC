@@ -19,9 +19,11 @@ exactly, and answers two questions:
    T depth, and compile time? On the data of the paper's Table 1,
    `pbc-mcr-merge` reaches the optimum on every circuit from `n = 6` qubits on,
    where the authors' compiler misses it on 1 to 4 circuits for each `n`, but it
-   leaves more rotations for `n ≤ 5`. The harness passes are faster up to
-   `n = 8`, and their time grows faster with the input ([E3](#e3-strategies),
-   [E5](#e5-time)).
+   leaves more rotations for `n ≤ 5`. Running the padded `pbc-mcr-sweep` after
+   it reaches the optimum on every published circuit. The harness passes are
+   faster on all measured circuits, up to `n = 12`, and their time grows faster
+   with the input ([E3](#e3-strategies), [E5](#e5-time),
+   [E6](#e6-merging-and-then-the-padded-sweep)).
 2. Does `pbc-mcr-sweep` give the authors' T count on each circuit? No. It
    differs on 360 of the 1 600 published circuits, and on 15 with identity
    padding. Without padding, 245 of the differences come from the authors' code
@@ -140,7 +142,12 @@ The paper reports neither a compile time for the MCR compiler nor its settings.
    | `pbc-sweep-padded` | `pbc-mcr-sweep{rounds=3 padding-attempts=n}`           | `authors-full`     |
    | `pbc-merge`        | `pbc-mcr-merge`                                        | `pbc-sweep`        |
    | `pbc-merge-padded` | `pbc-mcr-merge{rewrites=standard,endpoint,padded}`     | `pbc-merge`        |
+   | `pbc-merge-sweep`  | `pbc-mcr-merge`, then the pass of `pbc-sweep-padded`   | see below          |
    | `pbc-reduce`       | `pbc-reduce-layers`, merging without MCR               | every MCR variant  |
+
+   `pbc-merge-sweep` is compared with `authors-full`, `pbc-merge`, and
+   `pbc-sweep-padded`. It is a variant and not a pass of its own, because MLIR
+   pipelines already chain passes.
 
    Both sides of each pair use the settings of the authors' tables. The paper
    states none, so they come from `mcr_compiler/benchmark.py`, which runs the
@@ -196,21 +203,24 @@ The paper reports neither a compile time for the MCR compiler nor its settings.
    circuits where the authors' compiler misses the optimum, their side holds on
    all, and the other side fails on 7 and holds on 4, so the side matters for
    most results but not for all. `equal_up_to_clifford` builds both operators
-   with Qiskit's `PauliProductRotationGate` and calls `Clifford.from_operator`,
-   which raises for an operator that is not Clifford. Global phase does not
-   matter. In Qiskit, `a.compose(b)` applies `a` first, which is the matrix
-   product `b·a`.
+   with `rotation_list_operator`, which multiplies sparse Pauli matrices, and
+   calls Qiskit's `Clifford.from_operator`, which raises for an operator that is
+   not Clifford. A test compares `rotation_list_operator` with the operator of
+   Qiskit's `PauliProductRotationGate` circuit. Global phase does not matter. In
+   Qiskit, `a.compose(b)` applies `a` first, which is the matrix product `b·a`.
 
-   The check needs dense matrices, and its cost grows as `4^n`: one check took
-   0.1 to 0.3 s for `n = 8`, 1 to 2 s for `n = 9`, and 7 to 10 s for `n = 10`,
-   depending on the load of the machine, so `--verify-max-qubits` defaults to 8.
-   Separately, for `n` up to `--verify-input-max-qubits` (default 6), the driver
-   checks that the input list equals `R0` up to global phase (`Operator.equiv`).
-   This validates the reading of the dataset and the sign and letter-order
-   convention. Above that limit, the output check relies on the generator's
-   guarantee that the input equals `R0`; the authors check this with QCEC only
-   for `n ≤ 4`. A failed check marks the row; the driver continues and exits
-   with status 1.
+   The check needs dense matrices, and its cost grows as `4^n`. For a result
+   with one rotation, one check took 0.1 to 0.3 s for `n = 8`, 1 to 2 s for
+   `n = 9`, and 7 to 10 s for `n = 10`, depending on the load of the machine, so
+   `--verify-max-qubits` defaults to 8. Long results cost more: 1.2 s for 767
+   rotations and `n = 8`, where building the operator from the Qiskit circuit
+   took 10.8 s. Separately, for `n` up to `--verify-input-max-qubits` (default
+   6), the driver checks that the input list equals `R0` up to global phase
+   (`Operator.equiv`). This validates the reading of the dataset and the sign
+   and letter-order convention. Above that limit, the output check relies on the
+   generator's guarantee that the input equals `R0`; the authors check this with
+   QCEC only for `n ≤ 4`. A failed check marks the row; the driver continues and
+   exits with status 1.
 
 7. **Determinism.** Both compilers are deterministic: the harness by policy, and
    the authors' optimizer draws no random numbers. `--repeat r` runs each
@@ -276,13 +286,14 @@ The paper reports neither a compile time for the MCR compiler nor its settings.
 Historical result of the completed change:
 
 ```bash
-.venv/bin/python -m pytest PBC_Harness/test                # 75 passed
+.venv/bin/python -m pytest PBC_Harness/test                # 81 passed
 .venv/bin/python -m PBC_Harness.Benchmark.mcr_comparison --mcr-root ../mcr \
   --dataset published --swap with --qubits 2-4 --samples 10 --dump-mismatches
 ```
 
-- The smoke run exercises both environments, all seven variants, both checks,
-  and the dump on 210 rows; it exits with status 0.
+- The smoke run exercised both environments, the seven variants of that time
+  (all except `pbc-merge-sweep`), both checks, and the dump on 210 rows; it
+  exited with status 0.
 - `test_mcr_benchmark.py` checks the dataset line parser (`-X_X` becomes `-XIX`)
   and its errors, the length check of dataset files, the pipeline strings of the
   variants, a run of each harness pipeline on the program of
@@ -306,11 +317,12 @@ Historical result of the completed change:
 All runs used harness revision `da531859e` with the uncommitted changes of
 [pbc-rotation-pipeline.md](pbc-rotation-pipeline.md) and of this record, the
 `release` build (Clang 23, `-O3 -DNDEBUG`, then `-UNDEBUG` from LLVM's CMake, so
-assertions and LLVM statistics are on), Python 3.14.5, and Qiskit 2.6.2; and the
-authors' code at `4ab1e75` (package `mcr` unchanged) with Python 3.11.6, Qiskit
-1.4.2, and numpy 1.26.4; on an AMD Ryzen 5 4500U under WSL2. E1 to E4 ran with
-up to four jobs at once, so only the times of E5 are measurements. The raw
-results are not kept in Git.
+assertions and LLVM statistics are on), except that E5 and E6 use the revision
+that E5 names; Python 3.14.5, and Qiskit 2.6.2; and the authors' code at
+`4ab1e75` (package `mcr` unchanged) with Python 3.11.6, Qiskit 1.4.2, and numpy
+1.26.4; on an AMD Ryzen 5 4500U under WSL2. E1 to E4 ran with up to four jobs at
+once and E6 with five, so only the times of E5 are measurements. The raw results
+are not kept in Git.
 
 ### E1, reproduce the authors
 
@@ -454,30 +466,74 @@ OPENBLAS_NUM_THREADS=1 .venv/bin/python -m PBC_Harness.Benchmark.mcr_comparison 
 
 The first 30 circuits of each `n` of `with_swap`, three runs of each variant, on
 an otherwise idle machine; the checks run between the timed calls on one BLAS
-thread. No count differed between the runs. Median time in seconds:
+thread. No count differed between the runs. These times are from revision
+`be3a59ae8` with the changes of
+[pbc-mcr-performance.md](pbc-mcr-performance.md), which make the passes faster
+without a change to their results. Median time in seconds:
 
-|  `n` | mean input | `authors-loop` | `authors-full` | `pbc-sweep` | `pbc-sweep-padded` | `pbc-merge` | `pbc-merge-padded` | `pbc-reduce` |
-| ---: | ---------: | -------------: | -------------: | ----------: | -----------------: | ----------: | -----------------: | -----------: |
-|    2 |         47 |         0.0197 |         0.0198 |      0.0017 |             0.0018 |      0.0010 |             0.0010 |       0.0006 |
-|    3 |        106 |         0.0721 |         0.0771 |      0.0071 |             0.0071 |      0.0042 |             0.0042 |       0.0016 |
-|    4 |        190 |         0.1452 |         0.1520 |      0.0227 |             0.0228 |      0.0140 |             0.0144 |       0.0024 |
-|    5 |        298 |         0.2476 |         0.2592 |      0.0672 |             0.0670 |      0.0392 |             0.0399 |       0.0040 |
-|    6 |        430 |         0.3705 |         0.3875 |      0.1589 |             0.1596 |      0.0984 |             0.0983 |       0.0076 |
-|    7 |        586 |         0.5567 |         0.5843 |      0.3531 |             0.3567 |      0.2219 |             0.2233 |       0.0138 |
-|    8 |        766 |         0.7995 |         0.8556 |      0.7209 |             0.7210 |      0.4530 |             0.4550 |       0.0229 |
-|    9 |        970 |         1.0309 |         1.0778 |      1.4309 |             1.4394 |      0.8778 |             0.8844 |       0.0370 |
+|  `n` | mean input | `authors-loop` | `authors-full` | `pbc-sweep` | `pbc-sweep-padded` | `pbc-merge` | `pbc-merge-padded` | `pbc-merge-sweep` | `pbc-reduce` |
+| ---: | ---------: | -------------: | -------------: | ----------: | -----------------: | ----------: | -----------------: | ----------------: | -----------: |
+|    2 |         47 |         0.0207 |         0.0217 |      0.0015 |             0.0016 |      0.0010 |             0.0009 |            0.0010 |       0.0007 |
+|    3 |        106 |         0.0816 |         0.0801 |      0.0048 |             0.0049 |      0.0033 |             0.0032 |            0.0032 |       0.0015 |
+|    4 |        190 |         0.1564 |         0.1616 |      0.0096 |             0.0100 |      0.0079 |             0.0082 |            0.0077 |       0.0022 |
+|    5 |        298 |         0.2690 |         0.2862 |      0.0229 |             0.0239 |      0.0179 |             0.0161 |            0.0178 |       0.0036 |
+|    6 |        430 |         0.3917 |         0.4105 |      0.0395 |             0.0409 |      0.0369 |             0.0371 |            0.0375 |       0.0071 |
+|    7 |        586 |         0.6219 |         0.6545 |      0.0682 |             0.0726 |      0.0714 |             0.0720 |            0.0703 |       0.0126 |
+|    8 |        766 |         0.8487 |         0.9389 |      0.1181 |             0.1233 |      0.1262 |             0.1264 |            0.1281 |       0.0204 |
+|    9 |        970 |         1.0679 |         1.1591 |      0.1952 |             0.1978 |      0.2254 |             0.2210 |            0.2219 |       0.0322 |
 
-Per circuit (median of the ratios), `pbc-mcr-sweep` is 11 times faster than
-`optimize_data_loop` for `n = 2`, about as fast for `n = 8`, and 1.4 times
-slower for `n = 9`; `pbc-mcr-merge` is 20 times faster than `full_optimization`
-for `n = 2` and 1.2 times for `n = 9`. From `n = 8` to 9, the input grows by 27
-%, the time of the harness sweep doubles, and that of the authors' code grows by
-29 %. On the large circuits of E4 (one run each; `n = 11` and 12 ran alone),
-`pbc-mcr-sweep` took 32 and 55 s per circuit (median) against 4.2 and 5.0 s for
-`optimize_data_loop`, and `pbc-mcr-merge` 20 and 34 s against 4.4 and 5.7 s for
-`full_optimization`. Limits: one machine; C++ with assertions and LLVM
-statistics on against CPython 3.11; the optimizers alone, without Clifford
-synthesis. The numbers support no claim beyond this workload.
+The large circuits of E4, 20 for each `n`, one run each, also alone on the
+machine:
+
+|  `n` | mean input | `authors-loop` | `authors-full` | `pbc-sweep` | `pbc-sweep-padded` | `pbc-merge` | `pbc-merge-padded` | `pbc-merge-sweep` | `pbc-reduce` |
+| ---: | ---------: | -------------: | -------------: | ----------: | -----------------: | ----------: | -----------------: | ----------------: | -----------: |
+|   10 |      2 398 |           3.34 |           3.68 |        1.15 |               1.22 |        1.71 |               1.72 |              1.73 |         0.18 |
+|   11 |      2 902 |           4.35 |           4.53 |        1.70 |               1.76 |        2.88 |               2.92 |              2.87 |         0.28 |
+|   12 |      3 454 |           5.39 |           5.94 |        2.53 |               2.52 |        4.50 |               4.53 |              4.55 |         0.41 |
+
+Per circuit (median of the ratios), `pbc-mcr-sweep` is 14 times faster than
+`optimize_data_loop` for `n = 2`, 5.6 times for `n = 9`, and 2.1 times for
+`n = 12`; `pbc-mcr-merge` is 20, 5.2, and 1.3 times faster than
+`full_optimization`. Both are faster on every circuit measured. The lead shrinks
+as the input grows: from `n = 11` to 12, the input grows by 19 %, the time of
+the sweep by 49 %, that of `pbc-mcr-merge` by 56 %, and those of the authors'
+code by 24 and 31 %. So `pbc-mcr-merge` can become slower than
+`full_optimization` on larger inputs, which were not measured.
+
+Before the change (revision `da531859e`), the medians for `n = 9` were 1.43 s
+for `pbc-mcr-sweep` and 0.88 s for `pbc-mcr-merge`, and for `n = 12` 54.6 and
+34.2 s, so the change makes the sweep about 7 and 22 times faster and the
+merging about 4 and 8 times. All 2 100 rows of both runs that the earlier runs
+also have give the same T count, T depth, and pass statistics.
+
+Limits: one machine; C++ with assertions and LLVM statistics on against CPython
+3.11; the optimizers alone, without Clifford synthesis. The numbers support no
+claim beyond this workload.
+
+### E6, merging and then the padded sweep
+
+The variant `pbc-merge-sweep` runs `pbc-mcr-merge` and then `pbc-mcr-sweep` with
+`padding-attempts=n`. Circuits at the optimum over `n = 2, …, 9`, of 800 for
+each dataset:
+
+| Dataset                   | `authors-full` | `pbc-sweep-padded` | `pbc-merge` | `pbc-merge-sweep` |
+| ------------------------- | -------------: | -----------------: | ----------: | ----------------: |
+| published, `with_swap`    |            789 |                790 |         754 |               800 |
+| published, `without_swap` |            800 |                800 |         795 |               800 |
+| fresh, with MCR-SWAP      |            790 |                790 |         755 |               799 |
+| fresh, without MCR-SWAP   |            800 |                799 |         791 |               800 |
+
+It also reaches the optimum on the 60 large circuits of E4. The one miss is
+sample 32 of the fresh circuits for `n = 6` with MCR-SWAP, which keeps 27
+rotations; `pbc-merge` also misses it, and `authors-full` and `pbc-sweep-padded`
+reach 1. The variant takes as long as `pbc-merge` alone (E5), because the sweep
+starts from few rotations. The programs have a planted optimum of 1, so the gain
+need not carry over to other programs.
+
+This run repeated all eight variants for `n ≤ 8` on the four datasets with the
+faster check of decision 6. All 22 400 results pass it. Together with the
+harness variants for `n = 9`, 21 600 rows also exist in the runs of E1 and E4,
+and all of them have the same T count, T depth, and pass statistics.
 
 ## Limitations and follow-ups
 
@@ -489,17 +545,17 @@ synthesis. The numbers support no claim beyond this workload.
   (`Transforms/ReduceLayers.h`) serves the merging of every layer optimization,
   so a change of the sum affects `pbc-reduce-layers` and `pbc-mcr-merge` too.
 - **One unexplained padded mismatch,** `with_swap/4/70.txt` (E2).
-- **Time growth of the harness passes.** For `n = 9`, `pbc-mcr-sweep` takes 1.4
-  times as long as `optimize_data_loop`, and `pbc-mcr-merge` is still faster
-  than `full_optimization` (E5); on the large circuits of E4, both passes take
-  several times as long as the authors' Python code. The cost that
-  [pbc-mcr-sweep.md](pbc-mcr-sweep.md#limitations-and-follow-ups) names, one
-  recomputation of the explicit layering for each exchange, fits this growth but
-  was not profiled.
+- **Time growth of the harness passes.** Both passes are faster than the
+  authors' code up to `n = 12`, but their time grows faster with the input (E5).
+  [pbc-mcr-performance.md](pbc-mcr-performance.md#later-improvements) lists the
+  remaining costs: the window search of `pbc-mcr-merge`, and the pairwise scan
+  of `regroupLayers`.
 - **Small programs.** `pbc-mcr-merge` stays above the optimum on 7 to 25 of the
   100 programs for each `n = 2, 3, 4`. Speculative padding would target these;
-  the decision is open in [pbc-mcr-padding.md](pbc-mcr-padding.md). The default
-  of `padding-attempts` is open in [pbc-mcr-sweep.md](pbc-mcr-sweep.md).
+  the decision is open in [pbc-mcr-padding.md](pbc-mcr-padding.md). Running the
+  padded `pbc-mcr-sweep` afterwards closes the gap on all but one of the 1 600
+  circuits with MCR-SWAP (E6). The default of `padding-attempts` is open in
+  [pbc-mcr-sweep.md](pbc-mcr-sweep.md).
 - **Check limits.** Outputs are checked only up to `n = 8` and inputs up to
   `n = 6`, so all results for `n = 9` and those of E4 for `n = 10, 11, 12` are
   unchecked.

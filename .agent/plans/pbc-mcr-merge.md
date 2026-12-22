@@ -240,8 +240,7 @@ Qiskit.
    ```text
    check the input and group a flat function (decision 7)
    loop:
-     mergeWithinLayers
-     layering = computeRotationLayering(func, LayeringKind::Explicit)
+     layering = mergeWithinLayers(func)   // the explicit layering of its result
      step = findMCRMergeStep(layering, options)
      if there is a step: applyMCRMergeStep(func, layering, step); continue
      stop if regroupLayers(func) changes nothing

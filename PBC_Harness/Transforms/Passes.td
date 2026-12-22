@@ -519,10 +519,11 @@ def SweepWithMCR : Pass<"pbc-mcr-sweep", "mlir::ModuleOp"> {
 
     On success, the result is in layered normal form, and each `pbc.layer`
     holds one fixed-point layer, so `pbc-group-layers` afterwards changes
-    nothing. The number of π/8 rotations does not grow. The pass keeps the
-    measurement outcomes and their probabilities. It does not keep the
-    unitary when it absorbs a Clifford rotation. The number of fixed-point
-    layers can grow.
+    nothing. Each layer acts only on the qubits of its members, also if the
+    input has layers with other qubits and the pass changes no rotation. The
+    number of π/8 rotations does not grow. The pass keeps the measurement
+    outcomes and their probabilities. It does not keep the unitary when it
+    absorbs a Clifford rotation. The number of fixed-point layers can grow.
 
     The pass fails with a diagnostic and without a change to the function if
     the input checks fail, for example for layers with another operation

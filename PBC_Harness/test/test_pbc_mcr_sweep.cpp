@@ -50,6 +50,7 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -248,6 +249,74 @@ protected:
     return counts;
   }
 
+  /// The exchanges that `checkMCRExchanges` applied.
+  struct ExchangeCoverage {
+    size_t numDirect = 0;
+    size_t numSplits = 0;
+    /// The direct exchanges whose window starts at the first layer.
+    size_t numDirectAtFirstLayer = 0;
+    /// The direct exchanges whose window ends at the last layer.
+    size_t numDirectAtLastLayer = 0;
+  };
+
+  /// Moves a cursor over the layers of `@main`, applies the first exchange of
+  /// @p rewrite at each level, and checks the function after each exchange.
+  ///
+  /// The placement that `applyMCRExchange` returns must describe the layers of
+  /// the IR: the trailing layer holds the trailing rotations, and also the
+  /// remainder if that is not separate, and the layer before it holds the
+  /// other pair of StandardMCR or the middle pair of EndpointMCR. The layering
+  /// that `applyMCRExchange` updates must describe the IR too, and the next
+  /// exchange starts from it, as in a sweep.
+  static void checkMCRExchanges(ModuleOp moduleOp, MCRRewrite rewrite,
+                                ExchangeCoverage& coverage) {
+    auto expected = test::simulateOutcomes(moduleOp);
+    ASSERT_TRUE(expected);
+    func::FuncOp main = getMain(moduleOp);
+    IRRewriter rewriter(moduleOp.getContext());
+    auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+    ASSERT_TRUE(succeeded(layering));
+    unsigned level = 0;
+    while (level < layering->layers.size()) {
+      SCOPED_TRACE(testing::Message() << "level " << level);
+      const auto exchange = findMCRExchange(*layering, rewrite, level);
+      if (!exchange) {
+        ++level;
+        continue;
+      }
+      const unsigned lastLayer = layering->layerOf[exchange->window.back()];
+      const size_t numLayers = layering->layers.size();
+      const size_t numAtEnd = rewrite == MCRRewrite::Standard ? 2 : 1;
+      const size_t numFirstRest = layering->layers[level].size() - numAtEnd;
+      const size_t numRemainder = layering->layers[lastLayer].size() - numAtEnd;
+      if (exchange->splits) {
+        ++coverage.numSplits;
+      } else {
+        ++coverage.numDirect;
+        coverage.numDirectAtFirstLayer += level == 0 ? 1 : 0;
+        coverage.numDirectAtLastLayer += lastLayer + 1 == numLayers ? 1 : 0;
+      }
+
+      const auto placement =
+          applyMCRExchange(main, *layering, *exchange, rewriter);
+      ASSERT_TRUE(succeeded(placement));
+      expectMCRSweptLayers(moduleOp, *expected);
+      expectExplicitLayering(main, *layering);
+
+      const unsigned trailing = placement->trailingLayer;
+      const bool separate = placement->remainderSeparate;
+      EXPECT_FALSE(separate && numRemainder == 0);
+      ASSERT_EQ(layering->layers.size(),
+                numLayers + (numFirstRest > 0 ? 1 : 0) + (separate ? 1 : 0));
+      ASSERT_GT(trailing, level);
+      ASSERT_LT(trailing, layering->layers.size());
+      EXPECT_EQ(layering->layers[trailing].size(),
+                numAtEnd + (separate ? 0 : numRemainder));
+      EXPECT_EQ(layering->layers[trailing - 1].size(), 2U);
+      level = trailing;
+    }
+  }
+
   /// Runs `pbc-mcr-sweep` with the textual options @p options and checks the
   /// result.
   static void runMCRSweepPass(ModuleOp moduleOp, StringRef options) {
@@ -338,6 +407,111 @@ TEST_F(MCRSweepTest, SkipsWindowAfterSeparateRemainder) {
     ASSERT_TRUE(succeeded(layering));
     EXPECT_TRUE(
         findMCRExchange(*layering, testCase.rewrite, testCase.skippedLevel));
+  }
+}
+
+// Single exchanges of both rewrites on random programs, with and without a
+// split. Each exchange keeps the outcome distribution and layered normal form
+// with pruned layers, and its placement and the updated layering describe the
+// layers of the IR. A sweep relies on both: a stale layering would give wrong
+// exchanges, not a crash. Across the programs, windows occur at both ends of
+// the function.
+TEST_F(MCRSweepTest, ExchangesMatchTheLayersOfTheIR) {
+  for (const auto& [name, rewrite] : {
+           std::pair{"StandardMCR", MCRRewrite::Standard},
+           std::pair{"EndpointMCR", MCRRewrite::Endpoint},
+       }) {
+    SCOPED_TRACE(name);
+    ExchangeCoverage coverage;
+    for (uint32_t seed = 0; seed < NUM_MCR_RANDOM_PROGRAMS; ++seed) {
+      SCOPED_TRACE(testing::Message() << "seed " << seed);
+      const TestProgram program = makeRandomMCRProgram(seed);
+      auto moduleOp =
+          buildMeasuredProgram(&context, program.measured, program.rotations);
+      groupFixedPointLayers(*moduleOp);
+      checkMCRExchanges(*moduleOp, rewrite, coverage);
+    }
+    EXPECT_GT(coverage.numSplits, 0U);
+    EXPECT_GT(coverage.numDirect, 0U);
+    EXPECT_GT(coverage.numDirectAtFirstLayer, 0U);
+    EXPECT_GT(coverage.numDirectAtLastLayer, 0U);
+  }
+}
+
+// Layers can have wires on which no member acts, here one in every layer. An
+// exchange without a split leaves the wires of the layers outside its window
+// alone and still updates the layering. A sweep removes the wires of all
+// layers, also if it takes no exchange, and gives the result of the program
+// without them.
+TEST_F(MCRSweepTest, SweepRemovesIdleWires) {
+  struct IdleWireCase {
+    const char* name;
+    SmallVector<TestRotation> rotations;
+    size_t numExchanges;
+  };
+  const SmallVector<IdleWireCase, 2> cases = {
+      {
+          .name = "one exchange",
+          .rotations = makeMCRFig6Rotations(),
+          .numExchanges = 1,
+      },
+      {
+          .name = "no exchange",
+          .rotations = makeMCRSweepPaddingRotations(),
+          .numExchanges = 0,
+      },
+  };
+  for (const IdleWireCase& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    SmallVector<TestRotation> rotations = testCase.rotations;
+    for (TestRotation& rotation : rotations) {
+      rotation.qubits = {0, 1};
+    }
+    auto plain =
+        buildMeasuredProgram(&context, makeTestLetters("XZX"), rotations);
+    auto expected = test::simulateOutcomes(*plain);
+    ASSERT_TRUE(expected);
+    groupFixedPointLayers(*plain);
+
+    // Pass the third qubit, on which no rotation acts, through each layer.
+    OwningOpRef<ModuleOp> idle = plain->clone();
+    func::FuncOp main = getMain(*idle);
+    IRRewriter rewriter(&context);
+    Block& body = main.getBody().front();
+    Value qubit = llvm::to_vector(body.getOps<qco::AllocOp>())[2]->getResult(0);
+    const SmallVector<LayerOp> layers = llvm::to_vector(body.getOps<LayerOp>());
+    for (LayerOp layer : llvm::reverse(layers)) {
+      LayerOp rebuilt = rebuildLayer(
+          layer, llvm::BitVector(layer.getNumQubits()), {qubit}, rewriter);
+      rewriter.replaceAllUsesExcept(qubit, rebuilt.getQubitsOut().back(),
+                                    rebuilt);
+    }
+    ASSERT_TRUE(succeeded(verifyLayeredNormalForm(*idle)));
+    ASSERT_FALSE(areModulesStructurallyEquivalent(*idle, *plain));
+
+    if (testCase.numExchanges > 0) {
+      OwningOpRef<ModuleOp> single = idle->clone();
+      func::FuncOp singleMain = getMain(*single);
+      auto layering =
+          computeRotationLayering(singleMain, LayeringKind::Explicit);
+      ASSERT_TRUE(succeeded(layering));
+      const auto exchange = findMCRExchange(*layering, MCRRewrite::Standard, 0);
+      ASSERT_TRUE(exchange);
+      ASSERT_FALSE(exchange->splits);
+      ASSERT_TRUE(succeeded(
+          applyMCRExchange(singleMain, *layering, *exchange, rewriter)));
+      expectExplicitLayering(singleMain, *layering);
+      EXPECT_TRUE(succeeded(verifyLayeredNormalForm(*single)));
+    }
+
+    for (ModuleOp moduleOp : {*idle, *plain}) {
+      MCRSweepCounts counts;
+      ASSERT_TRUE(succeeded(runMCRSweep(getMain(moduleOp), MCRRewrite::Standard,
+                                        rewriter, counts)));
+      EXPECT_EQ(counts.numStandardExchanges, testCase.numExchanges);
+      expectMCRSweptLayers(moduleOp, *expected);
+    }
+    EXPECT_TRUE(areModulesStructurallyEquivalent(*idle, *plain));
   }
 }
 

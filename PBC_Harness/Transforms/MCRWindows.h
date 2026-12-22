@@ -245,8 +245,11 @@ using MCRPlacement = function_ref<void(ArrayRef<MCRRunRotation>)>;
 ///    (`mergeRotationGroup`), also across layers;
 /// 5. absorbs the Clifford rotation of a split and the Clifford rotations of
 ///    the merges (`absorbCliffordRotations`);
-/// 6. removes empty layers and the wires on which no member acts
-///    (`pruneLayers`).
+/// 6. after a merge or an absorption, removes empty layers and the wires on
+///    which no member acts (`pruneLayers`). Without either, which is the case
+///    for an exchange without a split, the function keeps the operations of
+///    all layers outside the window. The layers of the window need no pruning
+///    then, because `groupLayer` builds them from the qubits of their members.
 ///
 /// \param func A function in layered normal form
 ///             (`pbc::verifyLayeredNormalForm`).

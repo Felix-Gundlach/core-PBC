@@ -223,8 +223,26 @@ parts that the pass depends on, read at commit `4ab1e75`:
    layer in the explicit layering after the exchange (`trailingLayer`), and
    whether `R` has members and stays a layer of its own (`remainderSeparate`).
    Placement adds only non-empty layers, and absorption and `pruneLayers` remove
-   none of them, so the index follows from the layering before the exchange. An
-   assertion checks it against the recomputed layering.
+   none of them, so the index follows from the layering before the exchange.
+   Case 11 checks it against a new layering.
+
+   The function also updates its layering argument, so a sweep computes the
+   layering once. An exchange without a split permutes the rotations of the
+   window layers and changes signs. It changes no axis, no rotation outside
+   these layers, and no number of rotations. So the function reads only the
+   window layers again and shifts the later layer numbers. The Clifford rotation
+   of a split conjugates later rotations, so after a split the function computes
+   the layering again. The updated layering keeps the wire numbers, which can
+   differ from those of a new layering, because wires are numbered by first use.
+   No consumer depends on them: products are compared and multiplied only within
+   one layering.
+
+   An exchange without a split does not call `pruneLayers`, which scans all
+   layers and can replace layers outside the window, whose handles the updated
+   layering keeps. It leaves no idle wire, because `groupLayer` builds its
+   layers from the qubits of their members. `runMCRSweep` prunes once, before it
+   computes the layering, so a sweep also removes the idle wires of layered
+   input if it takes no exchange.
 
    `applyMCRMergeStep` keeps its placement. The two functions share every other
    step through a static helper in `MCRMerge.cpp`, with the placement as a
@@ -432,6 +450,20 @@ Padding (decision 10):
     `ZY`, the layers become `{XI} {XX, X, Y} {XZ, ZX}`, and the distribution
     stays. The pass with padding keeps the checks above.
 
+Layering (decision 6):
+
+11. **Single exchanges** (`ExchangesMatchTheLayersOfTheIR`). On the random
+    programs of case 5, exchanges of each rewrite, with and without a split, are
+    applied one after the other from the layering that the one before updated.
+    After each, the placement and the updated layering must describe the IR:
+    equal rotations, layers, and layer operations as in a new layering, and for
+    each pair of rotations the same answer on equal axes and on commutation.
+    Windows at the first and at the last layer occur.
+12. **Idle wires** (`SweepRemovesIdleWires`). On layers that all pass a qubit
+    through on which no member acts, an exchange updates the layering, and a
+    sweep with and without an exchange gives the module of the program without
+    these wires.
+
 The `typos` pre-commit hook takes some two-letter Pauli strings for misspelled
 words and rewrites them in tests, comments, and plans: the letter I followed by
 Z becomes `IS`, and I followed by Y becomes `IT`. Check its changes, or choose
@@ -443,8 +475,8 @@ Mutation checks, all of which make a listed case fail:
 2. Remove the skip after a remainder that does not commute: case 2 takes two
    exchanges.
 3. Let the trailing rotations join the layer after the window when `R` is empty:
-   the assertion of decision 6 fails where assertions are enabled. Without the
-   assertion, case 1 takes two exchanges and keeps 8 rotations.
+   cases 1 and 11 fail, because the update of the layering finds a rotation that
+   was not in the window layers.
 4. Count the first sweep in the early stop: case 7 stops after two sweeps with 6
    rotations.
 5. Merge before the first sweep of the padded schedule: the pads cancel at once,
@@ -509,9 +541,12 @@ pre-commit hooks pass on the changed files (see the harness lint notes in
   needs a program in which the first padded round does not drop below the padded
   count, and in which the later rounds would still lower it when they continue
   from that round's result. No such program is known.
-- **The cost of a sweep** is one `findMCRExchange` for each level plus one
-  recomputation of the explicit layering for each exchange. This is not
-  measured; it is acceptable for the paper's benchmark sizes.
+- **The cost of a sweep** is one `findMCRExchange` for each level, one update of
+  the layering for each exchange without a split, which reads the window layers
+  and shifts the later layer numbers, and one computation of the explicit
+  layering for each split. For 3 453 rotations on 12 qubits, the pass takes
+  about 2.5 s, half the time of the authors' Python code
+  ([pbc-mcr-benchmark.md](pbc-mcr-benchmark.md#e5-time)).
 - **Equal-axis pairs** (decision 4) and **angles other than π/8** stay
   unsupported, as in `pbc-mcr-merge`.
 

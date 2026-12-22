@@ -562,6 +562,7 @@ The script runs these variants on each circuit; `--variants` selects a subset:
 | `pbc-sweep-padded` | `pbc-mcr-sweep{rounds=3 padding-attempts=n}`               |
 | `pbc-merge`        | `pbc-mcr-merge`                                            |
 | `pbc-merge-padded` | `pbc-mcr-merge{rewrites=standard,endpoint,padded}`         |
+| `pbc-merge-sweep`  | `pbc-mcr-merge`, then the pass of `pbc-sweep-padded`       |
 | `pbc-reduce`       | `pbc-reduce-layers`: merging without MCR                   |
 
 `n` is the number of qubits. The paper states no setting; the authors'
@@ -628,11 +629,12 @@ behind the π/8 rotations and removes them at the end, so its result `R` must
 satisfy `R0·R⁻¹ ∈ Clifford`, where `R0` is the program before unoptimization
 (`+Z⋯Z`, or the start program of the manifest). The authors move them to the
 front, so their result must satisfy `R⁻¹·R0 ∈ Clifford`. `equal_up_to_clifford`
-in `Verification/circuit_comparison.py` builds both operators with Qiskit's
-`PauliProductRotationGate` and checks the remainder with
+in `Verification/circuit_comparison.py` builds both operators by multiplying
+sparse Pauli matrices and checks the remainder with Qiskit's
 `Clifford.from_operator`. It needs dense matrices, whose cost grows as `4^n`:
-one check takes a fraction of a second for `n = 8` and about ten seconds for
-`n = 10`, so `--verify-max-qubits` defaults to 8. Separately, up to
+for `n = 8`, one check takes about 0.2 s for a result with one rotation and 1.2
+s for one with 767 rotations, and for `n = 9` about five times as long, so
+`--verify-max-qubits` defaults to 8. Separately, up to
 `--verify-input-max-qubits` (default 6), the script checks that each input
 equals `R0` up to global phase, which validates the reading of the dataset and
 the rotation convention. A failed check marks the row; the script continues and

@@ -129,6 +129,27 @@ void expectPrunedLayers(ModuleOp moduleOp) {
   }
 }
 
+void expectExplicitLayering(func::FuncOp func,
+                            const RotationLayering& layering) {
+  const auto expected = computeRotationLayering(func, LayeringKind::Explicit);
+  ASSERT_TRUE(succeeded(expected));
+  EXPECT_EQ(layering.rotations, expected->rotations);
+  EXPECT_EQ(layering.layerOf, expected->layerOf);
+  EXPECT_EQ(layering.layers, expected->layers);
+  EXPECT_EQ(layering.layerOps, expected->layerOps);
+  EXPECT_EQ(layering.numWires, expected->numWires);
+  ASSERT_EQ(layering.products.size(), expected->products.size());
+  for (size_t j = 0; j < layering.products.size(); ++j) {
+    for (size_t i = 0; i < j; ++i) {
+      SCOPED_TRACE(testing::Message() << "rotations " << i << " and " << j);
+      EXPECT_EQ(layering.products[i] == layering.products[j],
+                expected->products[i] == expected->products[j]);
+      EXPECT_EQ(layering.products[i].anticommutes(layering.products[j]),
+                expected->products[i].anticommutes(expected->products[j]));
+    }
+  }
+}
+
 void groupFixedPointLayers(ModuleOp moduleOp) {
   PassManager pm(moduleOp.getContext());
   pm.addPass(createGroupLayers());

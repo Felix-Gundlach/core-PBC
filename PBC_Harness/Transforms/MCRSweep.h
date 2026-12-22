@@ -105,7 +105,8 @@ struct MCRExchangePlacement {
   bool remainderSeparate;
 };
 
-/// Applies the MCR exchange @p step to the layers of @p func.
+/// Applies the MCR exchange @p step to the layers of @p func and updates
+/// @p layering.
 ///
 /// The function applies the rewrite with `applyMCRWindow`, without merges,
 /// and puts the result into layers without changing the order of the
@@ -119,10 +120,20 @@ struct MCRExchangePlacement {
 ///
 /// The other members of the first window layer stay a layer before the
 /// window. No rotation of the result joins a layer outside the window, so
-/// the layers before and after the window keep their members. The function
-/// then absorbs the Clifford rotation of a split
+/// the layers before and after the window keep their members. After a split,
+/// the function then absorbs the Clifford rotation
 /// (`absorbCliffordRotations`), which conjugates the rotations after it, and
 /// removes the wires on which no member acts (`pruneLayers`).
+///
+/// An exchange without a split changes only the layers of the window: it
+/// permutes their rotations and changes signs, but no axis. The function then
+/// updates @p layering from these layers alone. A split can change every later
+/// rotation, so the function computes the layering again.
+///
+/// Wire numbers follow the first use of each wire, which an exchange at the
+/// start of the function can change. The updated layering keeps the old
+/// numbers, so they can differ from those of a new `computeRotationLayering`
+/// call. The products still agree on equality and commutation.
 ///
 /// The exchange keeps the number of π/8 rotations, the measurement outcomes,
 /// and their probabilities. It keeps the unitary, including global phase,
@@ -133,24 +144,28 @@ struct MCRExchangePlacement {
 /// \param func A function in layered normal form
 ///             (`pbc::verifyLayeredNormalForm`).
 /// \param layering The explicit layering of @p func, without a change to
-///                 @p func since it was computed.
+///                 @p func since it was computed. On success, it is the
+///                 explicit layering of the changed function.
 /// \param step A window that `matchMCRExchange` or `findMCRExchange` returned
 ///             for @p layering.
 /// \param rewriter The rewriter that makes and reports every change.
 /// \returns The placement of the trailing rotations. Failure, with a
 ///          diagnostic and after a partial rewrite, if the Clifford rotation
-///          of a split cannot be absorbed, as for `applyMCRWindow`.
+///          of a split cannot be absorbed, as for `applyMCRWindow`. The
+///          layering is then not valid.
 [[nodiscard]] FailureOr<MCRExchangePlacement>
-applyMCRExchange(func::FuncOp func, const RotationLayering& layering,
+applyMCRExchange(func::FuncOp func, RotationLayering& layering,
                  const MCRWindow& step, RewriterBase& rewriter);
 
 /// Runs one sweep of @p rewrite over the layers of @p func.
 ///
 /// The description of `pbc-mcr-sweep` in `Transforms/Passes.td` defines the
 /// sweep: the windows that it visits, the exchange that it takes at each, and
-/// the windows that it skips after an exchange. Each exchange recomputes the
-/// explicit layering. The sweep does not merge; equal axes can share a layer
-/// afterwards.
+/// the windows that it skips after an exchange. The sweep first removes the
+/// empty layers and the wires on which no member acts (`pruneLayers`), also
+/// if no exchange follows. Then it computes the explicit layering once, and
+/// each exchange updates it. The sweep does not merge; equal axes can share a
+/// layer afterwards.
 ///
 /// The sweep works on the explicit layers. The schedule calls it on the
 /// fixed-point layers, the T layers of the paper, except for the first sweep

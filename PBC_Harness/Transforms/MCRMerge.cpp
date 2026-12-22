@@ -470,14 +470,11 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
   // step, except for the first one. So the loop ends.
   while (true) {
     LayerReductionCounts reduction;
-    if (failed(mergeWithinLayers(func, rewriter, reduction))) {
-      return failure();
-    }
-    counts.numPlainMerges += reduction.numMerges;
-    auto layering = computeRotationLayering(func, LayeringKind::Explicit);
+    const auto layering = mergeWithinLayers(func, rewriter, reduction);
     if (failed(layering)) {
       return failure();
     }
+    counts.numPlainMerges += reduction.numMerges;
     if (const std::optional<MCRWindow> step =
             findMCRMergeStep(*layering, unpadded)) {
       if (failed(applyStep(*layering, *step))) {

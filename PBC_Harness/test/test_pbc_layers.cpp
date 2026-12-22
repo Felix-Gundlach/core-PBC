@@ -307,12 +307,16 @@ TEST_F(LayerTest, ExplicitLayeringReadsLayersAndRegroupRestoresFixedPoint) {
             (SmallVector<SmallVector<unsigned>>{{0}, {1}, {2}, {3}, {4}, {5}}));
   EXPECT_EQ(explicitLayering->layerOps,
             llvm::to_vector(main.getBody().front().getOps<LayerOp>()));
+  EXPECT_TRUE(explicitLayering->naiveLayerOf.empty());
+  EXPECT_TRUE(explicitLayering->rotationsOnWire.empty());
+  EXPECT_EQ(explicitLayering->numNaiveLayers, 0U);
   // The rotations follow the layers in block order: 1, 3, 5, then 2, 4, 6.
   // The naive partition of this order is the fixed point.
-  EXPECT_EQ(explicitLayering->naiveLayerOf,
-            (SmallVector<unsigned>{0, 0, 0, 1, 1, 1}));
   auto fixedPoint = computeRotationLayering(main);
   ASSERT_TRUE(succeeded(fixedPoint));
+  EXPECT_EQ(fixedPoint->naiveLayerOf,
+            (SmallVector<unsigned>{0, 0, 0, 1, 1, 1}));
+  EXPECT_EQ(fixedPoint->numNaiveLayers, 2U);
   EXPECT_EQ(fixedPoint->rotations, explicitLayering->rotations);
   EXPECT_EQ(fixedPoint->layerOf, (SmallVector<unsigned>{0, 0, 0, 1, 1, 1}));
   EXPECT_TRUE(fixedPoint->layerOps.empty());

@@ -46,8 +46,10 @@ namespace mlir::pbc {
 ///
 /// `computeRotationLayering` computes one of two layerings (`LayeringKind`):
 /// the fixed point of Litinski's greedy algorithm, or the layers that the
-/// `pbc.layer` operations of the function hold. Only `layerOf`, `layers`, and
-/// `layerOps` depend on the kind.
+/// `pbc.layer` operations of the function hold. `rotations`, `products`, and
+/// `numWires` do not depend on the kind. The fixed point also has the naive
+/// partition and the rotations on each wire, and the explicit layering has the
+/// layer operations.
 ///
 /// Layer numbers count from 0. Rotation indices refer to `rotations`.
 struct RotationLayering {
@@ -59,11 +61,12 @@ struct RotationLayering {
   /// Every product has `numWires` wires.
   SmallVector<PauliString> products;
   /// For each wire, the rotations with a letter other than I on it, in
-  /// ascending order.
+  /// ascending order. Empty for the explicit layering.
   SmallVector<SmallVector<unsigned>> rotationsOnWire;
   /// The layer of each rotation in Litinski's naive partition of the current
   /// order. A rotation joins the current layer if it commutes with every
-  /// rotation in it, and otherwise starts a new layer.
+  /// rotation in it, and otherwise starts a new layer. Empty for the explicit
+  /// layering.
   SmallVector<unsigned> naiveLayerOf;
   /// The layer of each rotation. At the fixed point of Litinski's greedy
   /// algorithm, this is the number of rotations in the longest chain of
@@ -77,7 +80,7 @@ struct RotationLayering {
   /// The `pbc.layer` operation of each explicit layer, in block order. Empty
   /// for the fixed point.
   SmallVector<LayerOp> layerOps;
-  /// The number of naive layers.
+  /// The number of naive layers. 0 for the explicit layering.
   unsigned numNaiveLayers = 0;
   /// The number of wires.
   unsigned numWires = 0;
@@ -92,7 +95,7 @@ enum class LayeringKind : uint8_t {
   Explicit,
 };
 
-/// Computes the naive partition and a layering of the rotations of @p func.
+/// Computes a layering of the rotations of @p func.
 ///
 /// With `LayeringKind::FixedPoint`, the layering is the fixed point of
 /// Litinski's greedy algorithm. It has the fewest layers of any layering of
@@ -100,7 +103,7 @@ enum class LayeringKind : uint8_t {
 /// their order, not on the order of commuting rotations. One pass in program
 /// order computes it: the layer of a rotation is one more than the largest
 /// layer of an earlier rotation that anticommutes with it, or 0 if there is
-/// none.
+/// none. The same pass computes the naive partition of the current order.
 ///
 /// With `LayeringKind::Explicit`, every rotation must be a member of a
 /// `pbc.layer`. The layers are the `pbc.layer` operations in block order,
@@ -115,10 +118,11 @@ enum class LayeringKind : uint8_t {
 /// execution order only if no measurement precedes a rotation on its qubits,
 /// as in PBC normal form (`pbc::verifyNormalForm`).
 ///
-/// Both kinds share one scan, which computes the products, the per-wire
-/// lists, and the naive partition. Its cost is at most `O(Σ_w m_w² · W/64)`,
-/// where `m_w` is the number of rotations with a letter other than I on wire
-/// `w` and `W` is the number of wires.
+/// The explicit layering reads each operation of the body once, so its cost
+/// grows linearly with the size of the function. The fixed point also compares
+/// rotations in pairs, at a cost of at most `O(Σ_w m_w² · W/64)`, where `m_w`
+/// is the number of rotations with a letter other than I on wire `w` and `W` is
+/// the number of wires.
 ///
 /// \returns The layering, which is empty for a declaration. Fails with a
 ///          diagnostic if the body has more than one block, if a rotation is

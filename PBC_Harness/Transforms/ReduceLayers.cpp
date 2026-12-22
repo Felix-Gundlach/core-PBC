@@ -171,13 +171,14 @@ PPROp mlir::pbc::mergeRotationGroup(ArrayRef<PPROp> members,
   return clifford;
 }
 
-LogicalResult mlir::pbc::mergeWithinLayers(func::FuncOp func,
-                                           RewriterBase& rewriter,
-                                           LayerReductionCounts& counts) {
+FailureOr<RotationLayering>
+mlir::pbc::mergeWithinLayers(func::FuncOp func, RewriterBase& rewriter,
+                             LayerReductionCounts& counts) {
   bool negates = false;
-  bool merged = false;
+  // The last round changes nothing, so its layering is that of the result.
+  FailureOr<RotationLayering> layering;
   while (true) {
-    auto layering = computeRotationLayering(func, LayeringKind::Explicit);
+    layering = computeRotationLayering(func, LayeringKind::Explicit);
     if (failed(layering)) {
       return failure();
     }
@@ -212,23 +213,20 @@ LogicalResult mlir::pbc::mergeWithinLayers(func::FuncOp func,
       }
     }
     counts.numMerges += merges.size();
-    merged = true;
     if (failed(absorbCliffordRotations(cliffords, rewriter))) {
       return failure();
     }
-  }
-
-  if (merged) {
     pruneLayers(func, rewriter);
   }
+
   if (negates) {
     // A global phase commutes with every operation. At the start of the
     // body, it lies before every layer and between no Clifford rotation and
-    // its next operation.
+    // its next operation. It changes no rotation and no layer.
     rewriter.setInsertionPointToStart(&func.getBody().front());
     qco::GPhaseOp::create(rewriter, func.getLoc(), std::numbers::pi);
   }
-  return success();
+  return layering;
 }
 
 LogicalResult mlir::pbc::mergeToFixedPoint(func::FuncOp func,

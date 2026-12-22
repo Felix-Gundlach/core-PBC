@@ -503,6 +503,9 @@ LogicalResult mlir::pbc::applyMCRWindow(func::FuncOp func,
   if (failed(absorbCliffordRotations(cliffords, rewriter))) {
     return failure();
   }
-  pruneLayers(func, rewriter);
+  // Only merges and absorption can leave empty layers and idle wires.
+  if (!step.merges.empty() || !cliffords.empty()) {
+    pruneLayers(func, rewriter);
+  }
   return success();
 }

@@ -37,6 +37,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Literal
 
+import numpy as np
 from PBC_Harness.Verification.qcec_circuit_comparison import EQUIVALENT_CRITERIA, QCECUnavailableError
 from PBC_Harness.Verification.qcec_circuit_comparison import compare_circuits as qcec_compare_circuits
 from qiskit import QuantumCircuit
@@ -164,6 +165,26 @@ def compare_circuits(qc1: QuantumCircuit, qc2: QuantumCircuit) -> tuple[bool, st
     return equivalent, f"QCEC: {qcec_result}; Qiskit Operator: {qiskit_result}"
 
 
+def _check_rotation(rotation: str, num_qubits: int) -> None:
+    """Check one rotation of a rotation list.
+
+    Args:
+        rotation: The rotation.
+        num_qubits: The number of qubits.
+
+    Raises:
+        ValueError: If the rotation is not ``+P`` or ``-P``, has another
+            length, or has only the letter ``I``.
+    """
+    sign, product = rotation[:1], rotation[1:]
+    if sign not in {"+", "-"} or len(product) != num_qubits or not set(product) <= PAULI_LETTERS:
+        msg = f"{rotation!r} is not a rotation +P or -P with {num_qubits} letters I, X, Y, or Z"
+        raise ValueError(msg)
+    if set(product) <= {"I"}:
+        msg = f"{rotation!r} has no letter other than I"
+        raise ValueError(msg)
+
+
 def rotation_list_circuit(rotations: Sequence[str], num_qubits: int) -> QuantumCircuit:
     """Build the circuit of a list of π/8 rotations.
 
@@ -180,26 +201,50 @@ def rotation_list_circuit(rotations: Sequence[str], num_qubits: int) -> QuantumC
         num_qubits: The number of qubits, the length of each product.
 
     Returns:
-        The circuit, with global phase 0.
-
-    Raises:
-        ValueError: If a rotation is not ``+P`` or ``-P``, has another length,
-            or has only the letter ``I``.
+        The circuit, with global phase 0. A rotation that is not ``+P`` or
+        ``-P``, has another length, or has only the letter ``I`` raises
+        ``ValueError``.
     """
     circuit = QuantumCircuit(num_qubits)
     for rotation in rotations:
+        _check_rotation(rotation, num_qubits)
         sign, product = rotation[:1], rotation[1:]
-        if sign not in {"+", "-"} or len(product) != num_qubits or not set(product) <= PAULI_LETTERS:
-            msg = f"{rotation!r} is not a rotation +P or -P with {num_qubits} letters I, X, Y, or Z"
-            raise ValueError(msg)
         support = [qubit for qubit, letter in enumerate(product) if letter != "I"]
-        if not support:
-            msg = f"{rotation!r} has no letter other than I"
-            raise ValueError(msg)
         label = "".join(product[qubit] for qubit in reversed(support))
         angle = math.pi / 4 if sign == "+" else -math.pi / 4
         circuit.append(PauliProductRotationGate(Pauli(label), angle), support)
     return circuit
+
+
+def rotation_list_operator(rotations: Sequence[str], num_qubits: int) -> Operator:
+    """Return the operator of a list of π/8 rotations.
+
+    The result equals ``Operator(rotation_list_circuit(rotations, num_qubits))``
+    up to rounding, including global phase. That call simulates the gates that
+    define each ``PauliProductRotationGate``. This function instead multiplies
+    the matrix ``M`` of the rotations so far with the next rotation ``±P``:
+    ``exp(∓iπ/8·P)·M = cos(π/8)·M ∓ i·sin(π/8)·P·M``. The matrix of ``P`` has
+    one entry in each row, so a rotation costs ``O(4^n)`` for ``n`` qubits.
+
+    Args:
+        rotations: The rotations in program order, in the form of
+            :func:`rotation_list_circuit`.
+        num_qubits: The number of qubits, the length of each product.
+
+    Returns:
+        The operator, a dense matrix with ``2^n`` rows and columns. A rotation
+        that is not valid raises the ``ValueError`` of
+        :func:`rotation_list_circuit`.
+    """
+    cosine, sine = math.cos(math.pi / 8), math.sin(math.pi / 8)
+    matrix = np.eye(2**num_qubits, dtype=complex)
+    for rotation in rotations:
+        _check_rotation(rotation, num_qubits)
+        # Letter i acts on qubit i, and Qiskit labels are little-endian.
+        pauli = Pauli(rotation[:0:-1]).to_matrix(sparse=True)
+        factor = -1j * sine if rotation[0] == "+" else 1j * sine
+        matrix = cosine * matrix + factor * (pauli @ matrix)
+    return Operator(matrix)
 
 
 def equal_up_to_clifford(
@@ -212,7 +257,7 @@ def equal_up_to_clifford(
     """Check that two rotation lists are equal up to a Clifford operation.
 
     Let ``U`` be the operator of ``reference`` and ``V`` that of ``result``, both
-    built with :func:`rotation_list_circuit`. With ``clifford="after"``, the
+    built with :func:`rotation_list_operator`. With ``clifford="after"``, the
     function checks that ``U = C·V`` for a Clifford operator ``C``, that is
     ``result`` followed by ``C`` in program order, which holds if ``U·V⁻¹`` is
     Clifford. The rotation pipelines of the harness give this form: they move
@@ -224,7 +269,7 @@ def equal_up_to_clifford(
     The check ignores global phase. It builds dense matrices with ``2^n`` rows
     and columns, so its time and memory grow as ``4^n`` for ``n`` qubits. A
     rotation of either list that is not valid raises the ``ValueError`` of
-    :func:`rotation_list_circuit`.
+    :func:`rotation_list_operator`.
 
     Args:
         reference: The rotations of the expected program in program order.
@@ -236,8 +281,8 @@ def equal_up_to_clifford(
     Returns:
         True if the lists are equal up to a Clifford operation on that side.
     """
-    expected = Operator(rotation_list_circuit(reference, num_qubits))
-    actual = Operator(rotation_list_circuit(result, num_qubits))
+    expected = rotation_list_operator(reference, num_qubits)
+    actual = rotation_list_operator(result, num_qubits)
     # Operator.dot is the matrix product: a.dot(b) applies b first.
     remainder = expected.dot(actual.adjoint()) if clifford == "after" else actual.adjoint().dot(expected)
     try:

@@ -33,7 +33,11 @@ from PBC_Harness.Benchmark.mcr_comparison import (
     read_dataset_file,
 )
 from PBC_Harness.harness_module import DEFAULT_MODULE_DIR
-from PBC_Harness.Verification.circuit_comparison import equal_up_to_clifford, rotation_list_circuit
+from PBC_Harness.Verification.circuit_comparison import (
+    equal_up_to_clifford,
+    rotation_list_circuit,
+    rotation_list_operator,
+)
 from qiskit.quantum_info import Operator, Pauli
 
 if TYPE_CHECKING:
@@ -89,12 +93,13 @@ def test_dataset_file_needs_products_of_its_qubit_count(tmp_path: Path) -> None:
 
 
 def test_variant_pipelines_use_the_authors_settings() -> None:
-    """The sweep runs seven sweeps, and both padded variants follow full_optimization(max_iter=n)."""
+    """The sweep runs seven sweeps, and both padded sweeps follow full_optimization(max_iter=n)."""
     assert {variant: harness_pipeline(variant, 5) for variant in HARNESS_VARIANTS} == {
         "pbc-sweep": "pbc-mcr-sweep{rounds=3}",
         "pbc-sweep-padded": "pbc-mcr-sweep{rounds=3 padding-attempts=5}",
         "pbc-merge": "pbc-mcr-merge",
         "pbc-merge-padded": "pbc-mcr-merge{rewrites=standard,endpoint,padded}",
+        "pbc-merge-sweep": "pbc-mcr-merge,pbc-mcr-sweep{rounds=3 padding-attempts=5}",
         "pbc-reduce": "pbc-reduce-layers",
     }
     with pytest.raises(ValueError, match="'authors-loop' is not a harness variant"):
@@ -125,6 +130,22 @@ def test_rotation_list_circuit_follows_the_convention() -> None:
     z_on_qubit_1 = Pauli("ZI").to_matrix()
     expected = (c * identity + 1j * s * z_on_qubit_1) @ (c * identity - 1j * s * x_on_qubit_0)
     assert Operator(rotation_list_circuit(["+XI", "-IZ"], 2)) == Operator(expected)  # spellchecker:disable-line
+
+
+def test_rotation_list_operator_equals_the_circuit_operator() -> None:
+    """The matrix products give Qiskit's operator of the circuit, including global phase, and depend on each sign."""
+    rotations = ["+XYZI", "-ZIXY", "+IIYX", "-YYII", "+ZXIZ", "-IZXY", "+XYZI"]
+    expected = Operator(rotation_list_circuit(rotations, 4))
+    assert rotation_list_operator(rotations, 4) == expected
+    flipped = [*rotations[:3], "+YYII", *rotations[4:]]
+    assert rotation_list_operator(flipped, 4) != expected
+
+
+@pytest.mark.parametrize("rotation", ["XYZ", "+XY", "+XQZ", "-III"])
+def test_rotation_list_operator_rejects_invalid_rotations(rotation: str) -> None:
+    """A rotation without a sign, of another length, with another letter, or with only I raises ValueError."""
+    with pytest.raises(ValueError, match=r"is not a rotation|has no letter other than I"):
+        rotation_list_operator([rotation], 3)
 
 
 @pytest.mark.parametrize(

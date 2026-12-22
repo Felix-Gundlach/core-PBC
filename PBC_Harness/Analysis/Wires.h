@@ -18,6 +18,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -55,6 +56,15 @@ struct WireOrigin {
 /// slot assignment at each point of the traversal.
 class WireNumbering {
 public:
+  /// Reserves space for @p numValues qubit values.
+  ///
+  /// The numbering stores every qubit value that it visits. A caller that
+  /// knows roughly how many values follow avoids most of the rehashing. The
+  /// numbering does not depend on this call.
+  void reserve(size_t numValues) {
+    wires_.reserve(static_cast<unsigned>(numValues));
+  }
+
   /// Records the wires of the values that @p op defines.
   ///
   /// \returns Failure, with a diagnostic, for a `qtensor.extract` at an index

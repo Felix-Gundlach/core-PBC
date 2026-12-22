@@ -261,10 +261,10 @@ protected:
     unpadded.padded = false;
     while (true) {
       LayerReductionCounts reduction;
-      ASSERT_TRUE(succeeded(mergeWithinLayers(main, rewriter, reduction)));
-      check();
-      auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+      const auto layering = mergeWithinLayers(main, rewriter, reduction);
       ASSERT_TRUE(succeeded(layering));
+      check();
+      expectExplicitLayering(main, *layering);
       auto step = findMCRMergeStep(*layering, unpadded);
       if (!step) {
         auto regrouped = regroupLayers(main, rewriter);

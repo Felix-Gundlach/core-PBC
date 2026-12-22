@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "Analysis/Layering.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
 #include "Transforms/LayerOptimization.h"
@@ -104,11 +105,11 @@ struct LayerReductionCounts : LayerOptimizationCounts {
 /// Each round reads the layers of the IR
 /// (`computeRotationLayering(func, LayeringKind::Explicit)`), merges each
 /// group of `findMergeGroups` whose sum has fewer non-Clifford rotations
-/// (`mergeRotationGroup`), and absorbs the Clifford rotations of the sums
-/// (`absorbCliffordRotations`). A group whose Clifford rotation cannot reach
-/// the end of its qubits (`pbc::reachesQubitEnd`) stays and counts as skipped.
-/// After the last merge, the function removes the empty layers and the wires
-/// on which no member acts (`pruneLayers`), and an odd number of factors `−I`
+/// (`mergeRotationGroup`), absorbs the Clifford rotations of the sums
+/// (`absorbCliffordRotations`), and removes the empty layers and the wires on
+/// which no member acts (`pruneLayers`). A group whose Clifford rotation
+/// cannot reach the end of its qubits (`pbc::reachesQubitEnd`) stays and
+/// counts as skipped. After the last round, an odd number of factors `−I`
 /// becomes one `qco.gphase(π)` at the start of the body.
 ///
 /// The result stays in layered normal form, but the layers need not be the
@@ -123,12 +124,13 @@ struct LayerReductionCounts : LayerOptimizationCounts {
 /// \param counts Gets the merges of this call added to `numMerges`, and the
 ///               groups that its last round skipped in `numSkippedMerges`.
 ///               The other counts do not change.
-/// \returns Failure, after a partial rewrite, with a diagnostic if
-///          `computeRotationLayering` fails or if the absorption of a merge
-///          is blocked.
-[[nodiscard]] LogicalResult mergeWithinLayers(func::FuncOp func,
-                                              RewriterBase& rewriter,
-                                              LayerReductionCounts& counts);
+/// \returns The explicit layering of the changed function, so a caller that
+///          continues on the layers need not compute it again. Failure, after
+///          a partial rewrite, with a diagnostic if `computeRotationLayering`
+///          fails or if the absorption of a merge is blocked.
+[[nodiscard]] FailureOr<RotationLayering>
+mergeWithinLayers(func::FuncOp func, RewriterBase& rewriter,
+                  LayerReductionCounts& counts);
 
 /// Merges the rotations with equal axes of @p func in place and regroups it,
 /// until the layers are the fixed point and no merge applies.

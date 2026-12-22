@@ -38,6 +38,8 @@ Variants (``--variants`` selects a subset):
 - ``pbc-sweep-padded``: ``pbc-mcr-sweep{rounds=3 padding-attempts=n}``.
 - ``pbc-merge``: ``pbc-mcr-merge``.
 - ``pbc-merge-padded``: ``pbc-mcr-merge{rewrites=standard,endpoint,padded}``.
+- ``pbc-merge-sweep``: ``pbc-mcr-merge`` and then the pass of
+  ``pbc-sweep-padded`` on its result.
 - ``pbc-reduce``: ``pbc-reduce-layers``, merging without MCR.
 
 The script writes ``results.csv`` (one row for each circuit and variant),
@@ -94,7 +96,14 @@ PI_8_EXPONENT = 3
 SWEEP_ROUNDS = 3
 
 AUTHORS_VARIANTS = {"authors-loop": "loop", "authors-full": "full"}
-HARNESS_VARIANTS = ("pbc-sweep", "pbc-sweep-padded", "pbc-merge", "pbc-merge-padded", "pbc-reduce")
+HARNESS_VARIANTS = (
+    "pbc-sweep",
+    "pbc-sweep-padded",
+    "pbc-merge",
+    "pbc-merge-padded",
+    "pbc-merge-sweep",
+    "pbc-reduce",
+)
 VARIANTS = (*AUTHORS_VARIANTS, *HARNESS_VARIANTS)
 MCR_VARIANTS = tuple(variant for variant in VARIANTS if variant != "pbc-reduce")
 
@@ -104,6 +113,9 @@ COMPARED_PAIRS = (
     ("pbc-sweep-padded", "authors-full"),
     ("pbc-merge", "pbc-sweep"),
     ("pbc-merge-padded", "pbc-merge"),
+    ("pbc-merge-sweep", "authors-full"),
+    ("pbc-merge-sweep", "pbc-merge"),
+    ("pbc-merge-sweep", "pbc-sweep-padded"),
     *(("pbc-reduce", variant) for variant in MCR_VARIANTS),
 )
 # The pairs whose differences --dump-mismatches writes. The pairs with pbc-reduce differ on almost every
@@ -159,11 +171,13 @@ def harness_pipeline(variant: str, num_qubits: int) -> str:
     Raises:
         ValueError: If ``variant`` is not a harness variant.
     """
+    padded_sweep = f"pbc-mcr-sweep{{rounds={SWEEP_ROUNDS} padding-attempts={padding_attempts(num_qubits)}}}"
     pipelines = {
         "pbc-sweep": f"pbc-mcr-sweep{{rounds={SWEEP_ROUNDS}}}",
-        "pbc-sweep-padded": f"pbc-mcr-sweep{{rounds={SWEEP_ROUNDS} padding-attempts={padding_attempts(num_qubits)}}}",
+        "pbc-sweep-padded": padded_sweep,
         "pbc-merge": "pbc-mcr-merge",
         "pbc-merge-padded": "pbc-mcr-merge{rewrites=standard,endpoint,padded}",
+        "pbc-merge-sweep": f"pbc-mcr-merge,{padded_sweep}",
         "pbc-reduce": "pbc-reduce-layers",
     }
     if variant not in pipelines:

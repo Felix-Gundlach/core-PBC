@@ -170,13 +170,14 @@ contract case for regrouping when stuck.
 4. **The analysis reads the layers of the IR; regrouping is shared.**
    - `computeRotationLayering` has the kind `LayeringKind::Explicit`, which
      reads the layers from the `pbc.layer` operations in block order and
-     requires every rotation in a layer. Both kinds share one scan for the
-     products, the per-wire lists, and the naive partition, so they cost the
-     same. `findMergeGroups` works on both: on the fixed point, its groups are
-     every group of TMerge; on explicit layers, the groups within a layer.
-     Rejected: a separate struct for explicit layers, which would need a second
-     implementation of `matchMCRMergeStep`, `findMCRMergeStep`, and
-     `findMergeGroups`.
+     requires every rotation in a layer. Both kinds compute the products. Only
+     the fixed point also has the per-wire lists and the naive partition, whose
+     scan compares rotations in pairs, so the explicit kind costs one linear
+     pass over the function. `findMergeGroups` works on both: on the fixed
+     point, its groups are every group of TMerge; on explicit layers, the groups
+     within a layer. Rejected: a separate struct for explicit layers, which
+     would need a second implementation of `matchMCRMergeStep`,
+     `findMCRMergeStep`, and `findMergeGroups`.
    - `regroupLayers` is the grouping of `pbc-group-layers`, shared by all three
      passes. It changes nothing if the layers already hold the fixed point, so
      the stop test of decision 3 and the idempotence of `pbc-group-layers` are
@@ -242,7 +243,8 @@ contract case for regrouping when stuck.
 
 7. **Plain merging within layers does not regroup.** `mergeWithinLayers` merges
    each group of one layer whose sum has fewer non-Clifford rotations, absorbs
-   the Clifford remainders, and prunes the layers, until no merge applies.
+   the Clifford remainders, and prunes the layers, until no merge applies. It
+   returns the explicit layering of its result, which its last round has read.
    Regrouping is left to the callers, so that `pbc-mcr-merge` can search for
    steps in the layers that the merges leave. The merge arithmetic and the skip
    rule of
@@ -372,11 +374,13 @@ run, because its compile database has no harness sources.
 
 ## Limitations and follow-ups
 
-- **Reading the layering costs a full scan for each step.** The explicit kind
-  still builds the products of all rotations, and the placement builds a map of
-  their handles. Updating them incrementally is hard, because absorption
-  conjugates every later rotation on the Clifford's qubits. Measure before
-  changing this.
+- **Reading the layering costs one linear pass for each step of
+  `pbc-mcr-merge`.** `mergeWithinLayers` builds the products of all rotations
+  once for each step, and the placement builds a map of their handles. The
+  exchanges of `pbc-mcr-sweep` without a split update the layering from their
+  window instead ([pbc-mcr-sweep.md](pbc-mcr-sweep.md#decisions), decision 6). A
+  merge step cannot do this as it is, because its merges remove rotations, and
+  the absorption of their Clifford rotations conjugates later rotations.
 - **The paper's sweep schedule** changes the layers in place, as the authors'
   code does, in the pass `pbc-mcr-sweep` ([pbc-mcr-sweep.md](pbc-mcr-sweep.md)).
 - **Local compaction.** Moving a layer's members into the layer before it, where
