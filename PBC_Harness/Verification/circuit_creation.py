@@ -42,7 +42,6 @@ imported.
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import re
 import sys
@@ -50,6 +49,7 @@ import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from PBC_Harness.harness_module import DEFAULT_MODULE_DIR, import_harness
 from PBC_Harness.pbc_to_qiskit import load_circuit as load_json_circuit
 from PBC_Harness.synthesize_clifford_t import load, synthesize_to_clifford_t
 from PBC_Harness.Verification.circuit_comparison import compare_circuits
@@ -60,8 +60,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from types import ModuleType
 
-# The build directory of the module _pbc_harness in the release preset.
-DEFAULT_MODULE_DIR = Path(__file__).resolve().parents[2] / "build" / "release" / "PBC_Harness" / "Python"
 STAGE = "pbc"
 PAIRS = (("reference", "json"), ("reference", "qasm"), ("json", "qasm"))
 
@@ -192,14 +190,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--save", type=Path, metavar="DIR", help="also write the exported circuits to DIR")
     args = parser.parse_args(argv)
 
-    sys.path.insert(0, str(args.module_dir))
     try:
-        harness = importlib.import_module("_pbc_harness")
+        harness = import_harness(args.module_dir)
     except ImportError as error:
-        sys.stderr.write(
-            f"Cannot import _pbc_harness from {args.module_dir}: {error}\n"
-            "Build the target pbc-harness-python; see PBC_Harness/LOCAL_BUILD.md.\n"
-        )
+        sys.stderr.write(f"{error}\n")
         return 2
 
     paths = synthesize_to_clifford_t(args.files, args.optimization_level, args.seed)

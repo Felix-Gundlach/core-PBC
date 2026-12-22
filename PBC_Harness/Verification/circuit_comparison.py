@@ -23,23 +23,33 @@ part, so the comparison does not apply to it. The ``absorbed``, ``layers``,
 ``reduced``, and ``mcr`` stages of the harness are such circuits: they keep the
 outcome distribution of the program, not its unitary.
 
+:func:`equal_up_to_clifford` checks a weaker relation for lists of π/8
+rotations without measurements, such as the results of ``run_rotation_pipeline``
+and of the MCR compiler of Mori, Hakoshima, and Fujii: the two lists must be
+equal up to a Clifford operation before or after the second list.
+
 Run the importing script with ``python -m`` from the repository root, so that
 ``PBC_Harness`` is importable.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import math
+from typing import TYPE_CHECKING, Literal
 
 from PBC_Harness.Verification.qcec_circuit_comparison import EQUIVALENT_CRITERIA, QCECUnavailableError
 from PBC_Harness.Verification.qcec_circuit_comparison import compare_circuits as qcec_compare_circuits
-from qiskit.quantum_info import Operator
+from qiskit import QuantumCircuit
+from qiskit.circuit.library import PauliProductRotationGate
+from qiskit.exceptions import QiskitError
+from qiskit.quantum_info import Clifford, Operator, Pauli
 
 if TYPE_CHECKING:
-    from qiskit import QuantumCircuit
+    from collections.abc import Sequence
 
 # The name of Qiskit's PauliProductMeasurement instruction.
 PAULI_PRODUCT_MEASUREMENT = "pauli_product_measurement"
+PAULI_LETTERS = frozenset("IXYZ")
 
 
 def split_final_measurements(circuit: QuantumCircuit) -> tuple[QuantumCircuit, frozenset[tuple[int, int]]]:
@@ -152,3 +162,87 @@ def compare_circuits(qc1: QuantumCircuit, qc2: QuantumCircuit) -> tuple[bool, st
         qiskit_result = "not equal"
     equivalent = qcec_accepts and operator1.equiv(operator2)
     return equivalent, f"QCEC: {qcec_result}; Qiskit Operator: {qiskit_result}"
+
+
+def rotation_list_circuit(rotations: Sequence[str], num_qubits: int) -> QuantumCircuit:
+    """Build the circuit of a list of π/8 rotations.
+
+    The list has the form of ``run_rotation_pipeline`` in ``_pbc_harness``. Each
+    rotation is ``+P`` or ``-P``, where ``P`` has one letter ``I``, ``X``,
+    ``Y``, or ``Z`` for each qubit, and letter ``i`` acts on qubit ``i``.
+    ``+P`` is the rotation ``exp(-iπ/8·P)`` and ``-P`` is ``exp(iπ/8·P)``. Each
+    rotation becomes a ``PauliProductRotationGate`` with the angle ``±π/4`` on
+    the qubits whose letter is not ``I``. Qiskit Pauli labels are little-endian,
+    so the label is the product on these qubits reversed.
+
+    Args:
+        rotations: The rotations in program order.
+        num_qubits: The number of qubits, the length of each product.
+
+    Returns:
+        The circuit, with global phase 0.
+
+    Raises:
+        ValueError: If a rotation is not ``+P`` or ``-P``, has another length,
+            or has only the letter ``I``.
+    """
+    circuit = QuantumCircuit(num_qubits)
+    for rotation in rotations:
+        sign, product = rotation[:1], rotation[1:]
+        if sign not in {"+", "-"} or len(product) != num_qubits or not set(product) <= PAULI_LETTERS:
+            msg = f"{rotation!r} is not a rotation +P or -P with {num_qubits} letters I, X, Y, or Z"
+            raise ValueError(msg)
+        support = [qubit for qubit, letter in enumerate(product) if letter != "I"]
+        if not support:
+            msg = f"{rotation!r} has no letter other than I"
+            raise ValueError(msg)
+        label = "".join(product[qubit] for qubit in reversed(support))
+        angle = math.pi / 4 if sign == "+" else -math.pi / 4
+        circuit.append(PauliProductRotationGate(Pauli(label), angle), support)
+    return circuit
+
+
+def equal_up_to_clifford(
+    reference: Sequence[str],
+    result: Sequence[str],
+    num_qubits: int,
+    *,
+    clifford: Literal["after", "before"],
+) -> bool:
+    """Check that two rotation lists are equal up to a Clifford operation.
+
+    Let ``U`` be the operator of ``reference`` and ``V`` that of ``result``, both
+    built with :func:`rotation_list_circuit`. With ``clifford="after"``, the
+    function checks that ``U = C·V`` for a Clifford operator ``C``, that is
+    ``result`` followed by ``C`` in program order, which holds if ``U·V⁻¹`` is
+    Clifford. The rotation pipelines of the harness give this form: they move
+    the Clifford rotations behind the π/8 rotations and remove them at the end.
+    With ``clifford="before"``, it checks ``U = V·C``, that is ``C`` followed by
+    ``result``, which holds if ``V⁻¹·U`` is Clifford. The MCR compiler of the
+    authors gives this form: it moves the Clifford rotations to the front.
+
+    The check ignores global phase. It builds dense matrices with ``2^n`` rows
+    and columns, so its time and memory grow as ``4^n`` for ``n`` qubits. A
+    rotation of either list that is not valid raises the ``ValueError`` of
+    :func:`rotation_list_circuit`.
+
+    Args:
+        reference: The rotations of the expected program in program order.
+        result: The rotations of the result in program order.
+        num_qubits: The number of qubits of both lists.
+        clifford: Where the Clifford operation stands relative to ``result``
+            in program order.
+
+    Returns:
+        True if the lists are equal up to a Clifford operation on that side.
+    """
+    expected = Operator(rotation_list_circuit(reference, num_qubits))
+    actual = Operator(rotation_list_circuit(result, num_qubits))
+    # Operator.dot is the matrix product: a.dot(b) applies b first.
+    remainder = expected.dot(actual.adjoint()) if clifford == "after" else actual.adjoint().dot(expected)
+    try:
+        # Raises QiskitError for an operator that is not Clifford.
+        Clifford.from_operator(remainder)
+    except QiskitError:
+        return False
+    return True

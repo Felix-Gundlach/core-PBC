@@ -477,15 +477,26 @@ pre-commit hooks pass on the changed files (see the harness lint notes in
   programs and is worse on one (14 against 12). Both passes leave 134
   fixed-point layers in total. Padding lowers none of these programs; with one
   attempt, 29 attempts are kept at an equal count and one is discarded.
-- **Comparison with the paper.** The Table 1 procedure of
-  [pbc-mcr-merge.md](pbc-mcr-merge.md#limitations-and-follow-ups) applies, now
-  with both passes and with `padding-attempts=3`, the authors' value. It stays
-  outside the repository, as the
-  [performance evidence guidance](../../AGENTS.md#performance-evidence)
-  requires.
+- **Comparison with the paper.** Done in
+  [pbc-mcr-benchmark.md](pbc-mcr-benchmark.md#results), with
+  `padding-attempts=n`, the setting of the authors' `mcr_compiler/benchmark.py`
+  (3 is the default of their `full_optimization`). On the data of Table 1, the
+  pass leaves 1.00 to 1.52 π/8 rotations on average for `n = 2, …, 9`, where the
+  authors' compiler leaves 1.00 to 1.80; on the data of Table 2, both leave
+  1.00. The T counts differ on 360 of the 1 600 published circuits without
+  padding and on 15 with padding; the harness is better on 162 and 8 of them.
+  Besides the two differences of decision 4, two differences that this record
+  does not list contribute: `mergeToFixedPoint` merges within the layers that
+  the exchanges of a sweep leave and regroups afterwards, where the authors'
+  `loop_optimization` regroups first, and `sumAngles` writes three equal π/8
+  rotations as `P_{π/2}·P_{−π/8}`, where the authors write `P_{π/4}·P_{π/8}`.
+  Each needs its own change with a regression test.
 - **Default of `padding-attempts`.** It stays 0, so that the pass output does
-  not change. Switch it only if the Table 1 comparison shows that padding is
-  needed to match the paper.
+  not change. The comparison shows that padding is needed to come near the
+  paper: on the data of Table 1, the pass leaves 1.20 to 31.76 π/8 rotations on
+  average without padding and 1.00 to 1.52 with `padding-attempts=n`. A change
+  of the default is open; the authors' benchmark lets the number grow with the
+  qubit count.
 - **Harness stage.** `pbc-simple-setup` runs `pbc-mcr-merge` in its last stage,
   `mcr`, and has no stage for `pbc-mcr-sweep`. The stages run in a line, so a
   stage after `mcr` would sweep the output of `pbc-mcr-merge` and not compare

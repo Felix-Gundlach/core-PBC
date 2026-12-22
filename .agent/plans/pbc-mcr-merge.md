@@ -423,18 +423,15 @@ harness lint notes in
 
 ## Limitations and follow-ups
 
-- **Comparison with the paper** (deferred; outside the repository, per the
-  [performance evidence guidance](../../AGENTS.md#performance-evidence)). The
-  authors' data in `mcr_compiler/circuit_data/with_swap/<n>/*.txt` holds 100
-  programs for each `n`. Each line is one signed product, with `_` for I, and is
-  one π/8 rotation in harness terms. Check the reading order against the loader
-  in `mcr/rotation_circuit.py`. For `n` from 2 to 5, convert the programs into
-  PBC programs with all qubits measured. Run `pbc-reduce-layers` alone and
-  `pbc-mcr-merge`, and compare the mean π/8 counts with Table 1. There, TMerge
-  and MCR Compiler give 32.68 and 1.00 for `n = 2` (from 46.78), and 295.96 and
-  1.16 for `n = 5` (from 298.14). The strategy differs from Algorithm 2, so the
-  results can differ in both directions. Record the revision, environment,
-  results, and limits here.
+- **Comparison with the paper.** Done in
+  [pbc-mcr-benchmark.md](pbc-mcr-benchmark.md#results) on all published
+  programs. On the data of Table 1, `pbc-reduce-layers` alone gives the TMerge
+  column (32.68 for `n = 2`, 295.96 for `n = 5`). `pbc-mcr-merge` leaves 2.36,
+  6.10, 3.44, and 1.44 π/8 rotations on average for `n = 2, …, 5`, where the
+  authors' compiler leaves 1.00 to 1.16, and reaches the optimum on every
+  program from `n = 6` to 9, where the authors' compiler misses it on one to
+  four programs for each `n`. `rewrites=standard,endpoint,padded` lowers four of
+  the 1 600 programs.
 - **Steps that pay off later.** The search finds only windows that enable a
   merge at once. It misses windows whose merge appears only after several
   exchanges, or only after the Clifford rotation of a split conjugates the later

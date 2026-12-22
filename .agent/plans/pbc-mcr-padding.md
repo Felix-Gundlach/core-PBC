@@ -376,9 +376,16 @@ resolve; the benchmark comparison is the deferred Table 1 comparison of
    strictly. The strict drop guarantees termination. The cost is one full run
    per candidate. This copy guards an optimization trial, not an absorption (see
    decision 6 of [pbc-mcr-merge.md](pbc-mcr-merge.md#decisions)), so it needs an
-   explicit decision. Recommendation: decide after the deferred Table 1
-   comparison shows how far the current pass is from the paper. `pbc-mcr-sweep`
-   has the authors' padding as its option `padding-attempts`
+   explicit decision. The comparison with the paper
+   ([pbc-mcr-benchmark.md](pbc-mcr-benchmark.md#results)) shows where the
+   current pass is far from it: on the data of Table 1, `pbc-mcr-merge` leaves
+   2.36 to 6.10 π/8 rotations on average for `n = 2, 3, 4`, and 7 to 25 of the
+   100 programs of each `n` end above the optimum, where the authors' padded
+   schedule misses it on at most one. From `n = 6` on, the pass reaches the
+   optimum on every program. Padded steps that pay off at once lower only four
+   of the 1 600 programs. Speculative padding would thus target the small
+   programs; the decision stays open. `pbc-mcr-sweep` has the authors' padding
+   as its option `padding-attempts`
    ([pbc-mcr-sweep.md](pbc-mcr-sweep.md#decisions), decision 10), whose schedule
    it fits.
 2. **Default of `rewrites`.** It stays `standard,endpoint`, so the `mcr` stage

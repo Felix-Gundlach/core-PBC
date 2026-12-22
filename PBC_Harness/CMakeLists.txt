@@ -21,12 +21,13 @@ if(BUILD_MQT_CORE_TESTS)
   add_subdirectory(test)
 endif()
 
-# The stages, inputs, and exports of the harness, shared by pbc-simple-setup and the Python module.
+# The stages, inputs, and exports of the harness, shared by pbc-simple-setup and the Python module,
+# and the rotation pipeline of the Python module.
 add_library(
   PBCHarnessRuntime
   STATIC
-    Runtime/pipeline.cpp Runtime/qasm_provider.cpp Runtime/stage_export.cpp
-    Runtime/write_outputs.cpp)
+    Runtime/pipeline.cpp Runtime/qasm_provider.cpp Runtime/rotation_pipeline.cpp
+    Runtime/stage_export.cpp Runtime/write_outputs.cpp)
 target_link_libraries(
   PBCHarnessRuntime
   PUBLIC MLIRPass

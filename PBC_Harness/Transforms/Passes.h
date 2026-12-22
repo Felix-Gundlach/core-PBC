@@ -11,10 +11,12 @@
 #pragma once
 
 #include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassRegistry.h" // IWYU pragma: keep
 
 #include <memory>
 
 namespace mlir::pbc {
 #define GEN_PASS_DECL
+#define GEN_PASS_REGISTRATION
 #include "Transforms/Passes.h.inc" // IWYU pragma: export
 } // namespace mlir::pbc

@@ -458,6 +458,194 @@ Programs with resets, classical control, or physical qubits such as `$0` fail in
 the harness, and the script reports its diagnostic. `Operator` needs memory that
 grows as `4^n` for `n` qubits, so keep the programs to about 12 qubits.
 
+## Rotation pipelines
+
+Benchmarks of the layer optimizations start from a list of π/8 rotations, such
+as the circuits of the MCR compiler (Mori, Hakoshima, and Fujii,
+arXiv:2509.20052), not from an OpenQASM program. The function
+`run_rotation_pipeline` of `_pbc_harness` (`Runtime/rotation_pipeline.h`) builds
+a PBC program from such a list, runs an MLIR pass pipeline on it, and returns
+the result. It needs no OpenQASM translation, `qco-to-pbc`, or Clifford
+absorption, and it writes no file:
+
+```python
+result = _pbc_harness.run_rotation_pipeline(
+    ["+ZZ", "-XY", "+YX"], pipeline="pbc-mcr-sweep{rounds=3 padding-attempts=2}"
+)
+result.rotations_per_exponent  # {3: 3}: the number of rotations for each k of π/2^k
+result.circuit_json  # the result in the format of pbc_to_qiskit.py
+result.seconds  # the time of the pass run alone
+```
+
+Each rotation is a string `+P` or `-P`. `P` has one letter `I`, `X`, `Y`, or `Z`
+for each qubit, at least one of them not `I`, and letter `i` acts on qubit `i`.
+All products have the same length, which is the number of qubits. `+P` is the
+rotation `exp(−iπ/8·P)`, that is `pbc.ppr P pi_8`, and `-P` is `exp(iπ/8·P)`.
+Other angles and measurements are not supported. The authors' files write `_`
+for `I`; the caller converts it.
+
+The program is the entry function `@main` without arguments or results. It
+allocates each qubit with `qco.alloc`, applies the rotations in list order, each
+on the qubits whose letter is not `I`, and ends each qubit at `qco.sink`. The
+program is flat and in PBC normal form, so the layer optimizations accept it
+without `pbc-group-layers`, and because the qubits end without a measurement,
+the passes may absorb the Clifford rotations of their merges and splits. The
+absorbed Clifford rotations then disappear at the sinks: the result equals the
+input only up to a Clifford operation after the rotations. To check a result,
+test that the operator of the input times the inverse of the operator of the
+result is a Clifford operator, for example with Qiskit's
+`Clifford.from_operator`. In the circuit JSON, qubit `i` is the register `q<i>`
+of size one.
+
+`pipeline` is an MLIR textual pass pipeline on `builtin.module`, such as
+`pbc-reduce-layers` or `pbc-group-layers,pbc-mcr-merge{rewrites=standard}`. It
+can use the passes of `Transforms/Passes.td`, `Conversion/QCOToPBC.td`, and
+`Conversion/PBCToQCO.td`, `canonicalize`, and `cse`. The empty string runs no
+pass. The pipeline must leave a PBC program in normal form, flat or in layers.
+
+`seconds` is the wall-clock time of the pass run alone, on one thread and
+without the verifier of the pass manager, as the authors' compiler is
+single-threaded. It does not include building, checking, or exporting the
+program. After the run, the function checks the result with the MLIR verifier,
+`pbc::verifyNormalForm`, which runs `qco::verifyLinearity`, and
+`pbc::verifyLayers`. The result also has `num_layers` and `num_layer_ops` from
+`pbc::summarizeLayers`, `statistics` with the statistics of the top-level passes
+as `{"<pass>.<statistic>": value}`, and, with `emit_ir=True`, the IR as text in
+`ir`. The statistics are nonzero only in builds with `LLVM_ENABLE_STATS`, as for
+`--statistics` of `pbc-simple-setup`.
+
+The function raises `ValueError` for an invalid rotation list or pipeline text,
+with the reason. For an invalid option value, such as `rounds=x`, the message
+names only the pass and its options: the MLIR option parser prints the reason to
+stderr. A pass that checks its options when it runs, such as `pbc-mcr-merge` for
+`rewrites`, raises `RuntimeError` instead. The function raises `RuntimeError`
+with the MLIR diagnostics if a pass fails, if the result fails a check, or if
+the export fails. A diagnostic at rotation `i` (counted from 1) has the location
+`<rotations>:<i>:1` and shows the rotation. Each call uses its own MLIR context
+and releases the GIL while it runs.
+
+## MCR benchmark
+
+`Benchmark/mcr_comparison.py` compares the MCR passes of the harness with the
+MCR compiler of Mori, Hakoshima, and Fujii (arXiv:2509.20052) on the circuits of
+the authors' _circuit unoptimization_. Such a circuit is the rotation `+Z⋯Z`
+with inserted identities, so its optimal π/8 count (T count) is 1. The benchmark
+reports the T count, the T depth, and the compile time of each compiler, and it
+checks each result exactly. `.agent/plans/pbc-mcr-benchmark.md` records the
+design and the results.
+
+The authors' code is not part of this repository; their repository has no
+license. It needs Python 3.11, numpy 1.26, and Qiskit < 2, so it runs in its own
+environment. Clone [yforest-osaka/mcr](https://github.com/yforest-osaka/mcr)
+next to the repository root (the default of `--mcr-root` is `../mcr`) and make
+its environment with `uv sync` there. The Rust build of FastTODD in their
+repository is not needed. The benchmark also needs the module `_pbc_harness`
+(see [Verification](#verification)):
+
+```bash
+git clone https://github.com/yforest-osaka/mcr ../mcr
+(cd ../mcr && uv sync)
+.venv/bin/python -m PBC_Harness.Benchmark.mcr_comparison --mcr-root ../mcr \
+  --dataset published --swap with --qubits 2-4 --samples 10
+```
+
+The script runs these variants on each circuit; `--variants` selects a subset:
+
+| Variant            | Runs                                                       |
+| ------------------ | ---------------------------------------------------------- |
+| `authors-loop`     | `optimize_data_loop`: seven sweeps, no identity padding    |
+| `authors-full`     | `full_optimization(max_iter=n)`, as their `benchmark.py`   |
+| `pbc-sweep`        | `pbc-mcr-sweep{rounds=3}`: the same seven sweeps           |
+| `pbc-sweep-padded` | `pbc-mcr-sweep{rounds=3 padding-attempts=n}`               |
+| `pbc-merge`        | `pbc-mcr-merge`                                            |
+| `pbc-merge-padded` | `pbc-mcr-merge{rewrites=standard,endpoint,padded}`         |
+| `pbc-reduce`       | `pbc-reduce-layers`: merging without MCR                   |
+
+`n` is the number of qubits. The paper states no setting; the authors'
+`benchmark.py` uses `max_iter = n`, and the script has no option to change it,
+so both sides use the same settings. The harness variants run in the process of
+the script through `run_rotation_pipeline`. The authors' variants run in their
+environment through the adapter `Benchmark/mcr_authors.py`, which the script
+starts once for each variant, dataset, and number of qubits with
+`<mcr-root>/.venv/bin/python -I` (`--mcr-python` selects another interpreter).
+Both compilers get the same rotation list: the script reads each file with its
+own parser, which converts `_` to `I`, the adapter with the authors' loader, and
+a row fails if the two input counts differ.
+
+`--dataset published` (the default) reads the authors' published dataset,
+`<mcr-root>/mcr_compiler/circuit_data/{with_swap,without_swap}/<n>/<i>.txt` for
+`n = 2, …, 9`, 100 circuits each; `with_swap` is the data of Table 1 of the
+paper and `without_swap` that of Table 2. `--swap` selects one of them (default:
+both), `--qubits` the numbers of qubits, such as `2-4,7`, and `--samples` the
+first circuits of each `n`. The adapter also makes fresh circuits with the
+authors' generator, in the same layout:
+
+```bash
+../mcr/.venv/bin/python -I PBC_Harness/Benchmark/mcr_authors.py generate \
+  --qubits 5 --samples 100 --seed 0 [--iterations 25] [--swap with] --output-dir <dir>
+.venv/bin/python -m PBC_Harness.Benchmark.mcr_comparison --dataset <dir>
+```
+
+Sample `i` seeds Python's `random` and `numpy.random` with `seed + i`, so the
+same seed gives the same files. `--iterations` defaults to `n²`, as in the
+authors' `main.py`. `<dir>/manifest.json` records the parameters, the seeds, the
+start program, the authors' revision, and the samples for which the generator
+found no identity to insert; it has one entry for each `n` generated into the
+directory.
+
+Each run writes three files to its output directory, by default
+`PBC_Harness/benchmark_runs/<UTC time>`, which is excluded from Git locally
+through `.git/info/exclude`:
+
+- `results.csv`: one row for each circuit and variant, with `t_before` and
+  `t_after` (the π/8 counts of input and result), `depth_after` (the number of
+  fixed-point layers of the result; the authors' result is grouped with
+  `pbc-group-layers`), `seconds`, `verified`, `input_verified`, the pass
+  statistics of the harness as JSON, and `status`, which is `ok` or the reasons
+  of a failure.
+- `summary.md`: for each dataset, `n`, and variant, the mean, minimum, and
+  maximum of `t_after`, the mean reduction rate
+  `100·(t_before − t_after)/(t_before − 1)` (computed for each circuit and then
+  averaged, as `benchmark.py` does), the circuits at the optimum, the mean T
+  depth, the median and maximum time, and the build of the times. For each
+  compared pair, it counts the circuits where the first variant leaves fewer,
+  equally many, or more π/8 rotations.
+- `manifest.json`: the command line, the revisions of both repositories, the
+  build type and C++ flags of the harness build, the versions of both
+  environments, and the CPU model.
+
+`--dump-mismatches` also writes, for each circuit where a compared pair differs,
+the input, the outputs of both variants, and the IR of the harness results to
+`<output dir>/mismatches/<dataset>/<n>/<circuit>/`. It skips the pairs with
+`pbc-reduce`, which differ on almost every circuit because that pass applies no
+MCR.
+
+The check is exact. The harness moves the Clifford rotations of its merges
+behind the π/8 rotations and removes them at the end, so its result `R` must
+satisfy `R0·R⁻¹ ∈ Clifford`, where `R0` is the program before unoptimization
+(`+Z⋯Z`, or the start program of the manifest). The authors move them to the
+front, so their result must satisfy `R⁻¹·R0 ∈ Clifford`. `equal_up_to_clifford`
+in `Verification/circuit_comparison.py` builds both operators with Qiskit's
+`PauliProductRotationGate` and checks the remainder with
+`Clifford.from_operator`. It needs dense matrices, whose cost grows as `4^n`:
+one check takes a fraction of a second for `n = 8` and about ten seconds for
+`n = 10`, so `--verify-max-qubits` defaults to 8. Separately, up to
+`--verify-input-max-qubits` (default 6), the script checks that each input
+equals `R0` up to global phase, which validates the reading of the dataset and
+the rotation convention. A failed check marks the row; the script continues and
+exits with status 1. It exits with status 2 if it cannot start, for example
+without `_pbc_harness` or the authors' Python.
+
+`--repeat r` runs each variant `r` times on each circuit, reports the median
+time, and fails a row whose counts differ between the runs. The time is that of
+the optimizer alone: the timed pass run of `run_rotation_pipeline`, and
+`time.perf_counter()` around the authors' `optimize_data_loop` or
+`full_optimization`, without reading, converting, or the PyZX compilation of the
+Clifford part that the times of their `benchmark.py` include. The harness times
+come from the `release` build, which keeps assertions (`-UNDEBUG` from LLVM's
+CMake) and LLVM statistics on; the authors' times from CPython. Compare them
+only with these limits in mind.
+
 ## Tests
 
 `pbc-simple-setup` registers the dialect and runs the passes in its `absorbed`,
@@ -476,8 +664,8 @@ To run a subset, call the test binary directly with a GoogleTest filter:
 build/release/PBC_Harness/test/pbc-harness-unittests --gtest_filter='*Layer*'
 ```
 
-The tests of `pbc_to_qiskit.py`, of the module `_pbc_harness`, and of the
-verification helpers use pytest:
+The tests of `pbc_to_qiskit.py`, of the module `_pbc_harness`, of the
+verification helpers, and of the MCR benchmark driver use pytest:
 
 ```bash
 .venv/bin/python -m pytest PBC_Harness/test
@@ -487,7 +675,8 @@ verification helpers use pytest:
 `build/release/PBC_Harness/Python` and is skipped if it is not built there. A
 module that exists but cannot be loaded, for example one built for another
 Python, fails the tests instead. These tests compare circuits with Qiskit only,
-because QCEC needs `uv` and can download packages.
+because QCEC needs `uv` and can download packages. `test_mcr_benchmark.py` skips
+its pipeline tests in the same way; it does not need the authors' environment.
 
 ## Editor and lint setup
 
