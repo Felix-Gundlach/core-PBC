@@ -28,7 +28,7 @@ consumers, as Catalyst splits the work. Now:
   output holds the fixed-point layering, so `pbc-group-layers` afterwards
   changes nothing.
 - `pbc-simple-setup` groups before it reduces: the stages are `absorbed` →
-  `layers` → `reduced` → `mcr`.
+  `layers` → `reduced` → `mcr-merge`.
 
 The MCR strategy stays the one of
 [MCR-merge decision 9](pbc-mcr-merge.md#decisions): apply the first step in a
@@ -275,11 +275,11 @@ contract case for regrouping when stuck.
    equals the number of fixed-point layers (decision 3).
 
 10. **Pipeline.** The stages of `pbc-simple-setup` are `qc`, `qco`, `pbc`,
-    `absorbed`, `layers`, `reduced`, and `mcr` (`Stage` in `Runtime/stages.h`),
-    so reduction and MCR merging start from grouped input. For the `clifford-t`
-    program, the π/8 counts of `absorbed`, `layers`, `reduced`, and `mcr` are 6,
-    6, 4, and 4, the last three in two layers. The QASM export inlines layers,
-    and the JSON export writes them.
+    `absorbed`, `layers`, `reduced`, and `mcr-merge` (`Stage` in
+    `Runtime/stages.h`), so reduction and MCR merging start from grouped input.
+    For the `clifford-t` program, the π/8 counts of `absorbed`, `layers`,
+    `reduced`, and `mcr-merge` are 6, 6, 4, and 4, the last three in two layers.
+    The QASM export inlines layers, and the JSON export writes them.
 
 ## Validation
 
@@ -349,7 +349,7 @@ Commands, from the repository root:
 cmake --build --preset release --target pbc-harness-unittests pbc-simple-setup
 ctest --preset release -L pbc-harness
 build/release/PBC_Harness/test/pbc-harness-unittests --gtest_filter='*Layer*:*MCR*'
-build/release/PBC_Harness/pbc-simple-setup --program=clifford-t --stage=mcr
+build/release/PBC_Harness/pbc-simple-setup --program=clifford-t --stage=mcr-merge
 ```
 
 `pbc-simple-setup` deletes the previous contents of `PBC_Harness/outputs`. Copy
@@ -359,13 +359,13 @@ Latest local result (14 December 2026, `release` preset with Clang 23 and LLVM
 23.1 with assertions): all 248 harness tests pass, and each mutation check made
 the listed tests fail. The mutation checks of
 [MCR-merge Validation](pbc-mcr-merge.md#validation) still hold.
-`pbc-simple-setup --program=clifford-t --stage=mcr` gives the counts of decision
-10, and `inputs/fig8_input_clifford_t-synthesized.qasm`, the input of Fig. 8 of
-the MCR paper, keeps its 8 π/8 rotations in four layers through `reduced` and
-has none after `mcr`. The pytest tests of `PBC_Harness/test` pass. `clang-tidy`
-23 with `mlir/.clang-tidy` reports nothing in the changed harness sources and
-headers, apart from existing findings in the `NB_MODULE` macro of
-`Python/module.cpp`. The four source gates pass by hand, and
+`pbc-simple-setup --program=clifford-t --stage=mcr-merge` gives the counts of
+decision 10, and `inputs/fig8_input_clifford_t-synthesized.qasm`, the input of
+Fig. 8 of the MCR paper, keeps its 8 π/8 rotations in four layers through
+`reduced` and has none after `mcr-merge`. The pytest tests of `PBC_Harness/test`
+pass. `clang-tidy` 23 with `mlir/.clang-tidy` reports nothing in the changed
+harness sources and headers, apart from existing findings in the `NB_MODULE`
+macro of `Python/module.cpp`. The four source gates pass by hand, and
 `uvx prek run --files` passes on the changed files (see the harness lint notes
 in [pbc-dialect.md](pbc-dialect.md#validation)). `uvx nox -s cpp-lint` was not
 run, because its compile database has no harness sources.
