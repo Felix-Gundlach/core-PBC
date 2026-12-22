@@ -12,23 +12,25 @@
 #include "Analysis/NormalForm.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
+#include "Transforms/LayerEditing.h"
+#include "Transforms/LayerOptimization.h"
 #include "Transforms/Passes.h"
-#include "Transforms/RotationMotion.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
-#include "llvm/ADT/SmallVector.h"
-
 #include <cassert>
 #include <cstddef>
 
 namespace mlir::pbc {
-
 #define GEN_PASS_DEF_GROUPLAYERS
 #include "Transforms/Passes.h.inc"
+} // namespace mlir::pbc
+
+using namespace mlir;
+using namespace mlir::pbc;
 
 namespace {
 
@@ -62,15 +64,12 @@ static LogicalResult group(func::FuncOp func, LayerCounts& counts) {
 
 namespace {
 
-struct GroupLayers final : impl::GroupLayersBase<GroupLayers> {
+struct GroupLayers final : pbc::impl::GroupLayersBase<GroupLayers> {
   using GroupLayersBase::GroupLayersBase;
 
 protected:
   void runOnOperation() override {
-    SmallVector<func::FuncOp> functions;
-    getOperation().walk([&](func::FuncOp func) { functions.push_back(func); });
-    bool succeededAll = true;
-    for (func::FuncOp func : functions) {
+    auto groupFunction = [&](func::FuncOp func) -> LogicalResult {
       LayerCounts counts;
       if (failed(transformRotationsOnCopy(
               func, [&](func::FuncOp copy) -> FailureOr<bool> {
@@ -79,18 +78,16 @@ protected:
                 }
                 return true;
               }))) {
-        succeededAll = false;
-        continue;
+        return failure();
       }
       numNaiveLayers += counts.numNaiveLayers;
       numLayers += counts.numLayers;
-    }
-    if (!succeededAll) {
+      return success();
+    };
+    if (failed(transformEachFunction(getOperation(), groupFunction))) {
       signalPassFailure();
     }
   }
 };
 
 } // namespace
-
-} // namespace mlir::pbc

@@ -27,6 +27,15 @@
 
 namespace mlir::pbc {
 
+/// Returns the operation directly in the body of a `func.func` that is @p op or
+/// the `pbc.layer` whose body directly contains @p op.
+///
+/// The PBC transformations support rotations only in these two places.
+///
+/// \returns The operation, or null if @p op is neither directly in the body of
+///          a `func.func` nor directly in the body of a `pbc.layer` there.
+[[nodiscard]] Operation* getFunctionLevelOp(Operation* op);
+
 /// The layers of the rotations of one function.
 ///
 /// A layering gives each rotation a layer number. Rotations in one layer
@@ -98,9 +107,8 @@ enum class LayeringKind : uint8_t {
 /// each with its members in body order, and `layerOps` holds the operations.
 /// The function does not check that the members commute; the result is a
 /// valid layering if the layers pass `pbc::verifyLayers`, as in layered
-/// normal form (`pbc::verifyLayeredNormalForm`). Optimizations that work on
-/// the layers of the IR, such as `pbc-reduce-layers` and `pbc-mcr-merge`,
-/// read this layering.
+/// normal form (`pbc::verifyLayeredNormalForm`). The layer optimizations,
+/// which work on the layers of the IR, read this layering.
 ///
 /// Every `pbc.ppr` counts, whatever its angle exponent. Measurements and other
 /// operations do not constrain the layering. The layering is therefore a valid

@@ -57,7 +57,8 @@ describe its effect on layers.
 | `PBC_Harness/Analysis/Layering.{h,cpp}`                      | `computeRotationLayering`, `findMergeGroups`, `summarizeLayers`, `verifyLayers`              |
 | `PBC_Harness/Analysis/NormalForm.{h,cpp}`                    | Uses `WireNumbering`; accepts `pbc.layer`                                                    |
 | `PBC_Harness/IR/PBCOps.td`, `IR/PBCOps.cpp`                  | `pbc.layer`, `pbc.yield`, and the rotation matrix that `pbc.ppr` and `pbc.layer` share       |
-| `PBC_Harness/Transforms/RotationMotion.{h,cpp}`              | Reordering, grouping, inlining, splitting, and `transformRotationsOnCopy`                    |
+| `PBC_Harness/Transforms/RotationMotion.{h,cpp}`              | Reordering                                                                                   |
+| `PBC_Harness/Transforms/LayerEditing.{h,cpp}`                | Grouping, inlining, splitting, and `transformRotationsOnCopy`                                |
 | `PBC_Harness/Transforms/CliffordAbsorption.h`                | The absorption step and functions, and `reachesQubitEnd`                                     |
 | `PBC_Harness/Transforms/ReduceLayers.{h,cpp}`                | `pbc-reduce-layers` and `pbc::reduceLayers`                                                  |
 | `PBC_Harness/Transforms/GroupLayers.cpp`                     | `pbc-group-layers`                                                                           |

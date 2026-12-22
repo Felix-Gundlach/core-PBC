@@ -260,15 +260,14 @@ double PPROp::getAngle() {
 }
 
 size_t PPROp::getPauliWeight() {
-  return llvm::count_if(getPaulis().getAsValueRange<PauliAttr, Pauli>(),
+  return llvm::count_if(getLetters(),
                         [](Pauli pauli) { return pauli != Pauli::I; });
 }
 
 qco::DynamicMatrix PPROp::getUnitaryMatrix() {
   const size_t numQubits = getQubitsIn().size();
   PauliMasks masks;
-  for (auto [i, pauli] :
-       llvm::enumerate(getPaulis().getAsValueRange<PauliAttr, Pauli>())) {
+  for (auto [i, pauli] : llvm::enumerate(getLetters())) {
     masks.add(pauli, numQubits, i);
   }
   return applyRotation(identityOn(numQubits), masks, getAngle());
@@ -369,23 +368,6 @@ LogicalResult LayerOp::verifyRegions() {
   return success();
 }
 
-Value LayerOp::getInputForOutput(Value output) {
-  if (auto result = dyn_cast<OpResult>(output);
-      result && result.getOwner() == getOperation()) {
-    return getQubitsIn()[result.getResultNumber()];
-  }
-  llvm::reportFatalUsageError("Given qubit is not an output of the operation");
-}
-
-Value LayerOp::getOutputForInput(Value input) {
-  for (auto [in, out] : llvm::zip_equal(getQubitsIn(), getQubitsOut())) {
-    if (in == input) {
-      return out;
-    }
-  }
-  llvm::reportFatalUsageError("Given qubit is not an input of the operation");
-}
-
 iterator_range<Block::op_iterator<PPROp>> LayerOp::getMembers() {
   return getBody()->getOps<PPROp>();
 }
@@ -416,9 +398,8 @@ SmallVector<size_t> LayerOp::getSupport() {
   const DenseMap<Value, size_t> indices = getQubitIndices();
   SmallVector<bool> used(getQubitsIn().size(), false);
   for (PPROp member : getMembers()) {
-    for (auto [qubit, pauli] : llvm::zip_equal(
-             member.getQubitsIn(),
-             member.getPaulis().getAsValueRange<PauliAttr, Pauli>())) {
+    for (auto [qubit, pauli] :
+         llvm::zip_equal(member.getQubitsIn(), member.getLetters())) {
       if (pauli != Pauli::I) {
         used[indices.at(qubit)] = true;
       }
@@ -440,9 +421,8 @@ qco::DynamicMatrix LayerOp::getUnitaryMatrix() {
   // A later member multiplies from the left.
   for (PPROp member : getMembers()) {
     PauliMasks masks;
-    for (auto [qubit, pauli] : llvm::zip_equal(
-             member.getQubitsIn(),
-             member.getPaulis().getAsValueRange<PauliAttr, Pauli>())) {
+    for (auto [qubit, pauli] :
+         llvm::zip_equal(member.getQubitsIn(), member.getLetters())) {
       masks.add(pauli, numQubits, indices.at(qubit));
     }
     matrix = applyRotation(matrix, masks, member.getAngle());

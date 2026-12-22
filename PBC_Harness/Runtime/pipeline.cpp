@@ -65,16 +65,12 @@ void addStagePasses(PassManager& pm, Stage stage, bool simplify) {
     pm.addPass(pbc::createAbsorbCliffordRotations());
     break;
   case Stage::Layers:
-    // The statistics go to stderr after the run.
-    // pm.enableStatistics();
     pm.addPass(pbc::createGroupLayers());
     break;
   case Stage::Reduced:
-    // pm.enableStatistics();
     pm.addPass(pbc::createReduceLayers());
     break;
   case Stage::MCR:
-    // pm.enableStatistics();
     pm.addPass(pbc::createMergeWithMCR());
     break;
   }
@@ -89,12 +85,16 @@ void addStagePasses(PassManager& pm, Stage stage, bool simplify) {
 }
 
 LogicalResult
-runStages(ModuleOp moduleOp, Stage lastStage, bool simplify,
+runStages(ModuleOp moduleOp, Stage lastStage, const StageOptions& options,
           llvm::function_ref<LogicalResult(ModuleOp, Stage)> afterStage) {
   for (size_t i = 0; i <= static_cast<size_t>(lastStage); ++i) {
     const auto stage = static_cast<Stage>(i);
     PassManager pm(moduleOp.getContext());
-    addStagePasses(pm, stage, simplify);
+    if (options.statistics) {
+      // The pass manager prints the statistics to stderr after the run.
+      pm.enableStatistics();
+    }
+    addStagePasses(pm, stage, options.simplify);
     if (failed(pm.run(moduleOp)) || failed(afterStage(moduleOp, stage))) {
       return failure();
     }

@@ -41,10 +41,9 @@ namespace mlir::pbc {
 #include "Conversion/PBCToQCO.h.inc"
 
 /// Returns the operand indices whose letter is not I, in operand order.
-static SmallVector<size_t> getSupport(ArrayAttr paulis) {
+static SmallVector<size_t> getSupport(ArrayRef<Pauli> letters) {
   SmallVector<size_t> support;
-  for (auto [i, letter] :
-       llvm::enumerate(paulis.getAsValueRange<PauliAttr, Pauli>())) {
+  for (auto [i, letter] : llvm::enumerate(letters)) {
     if (letter != Pauli::I) {
       support.push_back(i);
     }
@@ -75,10 +74,9 @@ namespace {
 class ProductBasis {
 public:
   ProductBasis(OpBuilder& builder, Location loc, ValueRange qubits,
-               ArrayAttr paulis)
-      : builder_(builder), loc_(loc), qubits_(qubits),
-        letters_(paulis.getAsValueRange<PauliAttr, Pauli>()),
-        support_(getSupport(paulis)) {}
+               ArrayRef<Pauli> letters)
+      : builder_(builder), loc_(loc), qubits_(qubits), letters_(letters),
+        support_(getSupport(letters)) {}
 
   /// Returns true if every letter is I.
   [[nodiscard]] bool isIdentity() const { return support_.empty(); }
@@ -174,7 +172,8 @@ struct PPRToGates final : OpConversionPattern<PPROp> {
   matchAndRewrite(PPROp op, OpAdaptor adaptor,
                   ConversionPatternRewriter& rewriter) const override {
     auto loc = op.getLoc();
-    ProductBasis basis(rewriter, loc, adaptor.getQubitsIn(), op.getPaulis());
+    ProductBasis basis(rewriter, loc, adaptor.getQubitsIn(),
+                       llvm::to_vector(op.getLetters()));
     if (basis.isIdentity()) {
       // A rotation whose letters are all I is the global phase e^{−iφ}.
       qco::GPhaseOp::create(rewriter, loc, -op.getAngle());
@@ -201,7 +200,8 @@ struct PPMToMeasurement final : OpConversionPattern<PPMOp> {
                   ConversionPatternRewriter& rewriter) const override {
     auto loc = op.getLoc();
     const bool minus = op.getSign() == Sign::Minus;
-    ProductBasis basis(rewriter, loc, adaptor.getQubitsIn(), op.getPaulis());
+    ProductBasis basis(rewriter, loc, adaptor.getQubitsIn(),
+                       llvm::to_vector(op.getLetters()));
     Value outcome;
     if (basis.isIdentity()) {
       // The outcome of measuring ±I is fixed: 1 for −I, 0 for +I.

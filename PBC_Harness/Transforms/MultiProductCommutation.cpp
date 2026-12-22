@@ -173,10 +173,7 @@ static WindowWires numberWindowWires(ArrayRef<PPROp> rotations) {
   DenseMap<Value, unsigned> wireOf;
   for (PPROp rotation : rotations) {
     SmallVector<unsigned>& wiresOfRotation = wires.wiresOf.emplace_back();
-    PauliString& product = wires.products.emplace_back();
-    for (auto [operand, letter] : llvm::zip_equal(
-             rotation.getQubitsIn(),
-             rotation.getPaulis().getAsValueRange<PauliAttr, Pauli>())) {
+    wires.products.push_back(getPauliProduct(rotation, [&](Value operand) {
       const auto [it, inserted] =
           wireOf.try_emplace(operand, wires.entries.size());
       if (inserted) {
@@ -184,8 +181,8 @@ static WindowWires numberWindowWires(ArrayRef<PPROp> rotations) {
         wires.exits.push_back(operand);
       }
       wiresOfRotation.push_back(it->second);
-      product.multiply(it->second, letter);
-    }
+      return it->second;
+    }));
     for (auto [wire, result] :
          llvm::zip_equal(wiresOfRotation, rotation.getQubitsOut())) {
       wireOf[result] = wire;
@@ -251,17 +248,7 @@ static FailureOr<Sign> getRelationSign(std::array<PPROp, 4> byRole,
   if (!sign) {
     return diagnoseRelation(byRole, products, rule);
   }
-  // σ = s_D·s·s_A·s_B·s_C.
-  bool negative = *sign == Sign::Minus;
-  for (PPROp rotation : byRole) {
-    negative = negative != (rotation.getSign() == Sign::Minus);
-  }
-  return negative ? Sign::Minus : Sign::Plus;
-}
-
-/// Returns the opposite sign.
-static Sign negateMCRSign(Sign sign) {
-  return sign == Sign::Plus ? Sign::Minus : Sign::Plus;
+  return getMultiProductRelationSign(*sign, byRole);
 }
 
 /// Applies @p rule to the rotations @p byRole, which are in role order.
@@ -315,8 +302,7 @@ applyMultiProductRewrite(std::array<PPROp, 4> byRole, const MCRRule& rule,
     PPROp original = byRole[role];
     SmallVector<Value> operands = llvm::map_to_vector(
         wiresOf[role], [&](unsigned wire) { return current[wire]; });
-    SmallVector<Pauli> letters = llvm::to_vector(
-        original.getPaulis().getAsValueRange<PauliAttr, Pauli>());
+    SmallVector<Pauli> letters = llvm::to_vector(original.getLetters());
     auto rotation = PPROp::create(rewriter, original.getLoc(), operands,
                                   letters, rotationSign, exponent);
     for (auto [wire, result] :
@@ -336,7 +322,7 @@ applyMultiProductRewrite(std::array<PPROp, 4> byRole, const MCRRule& rule,
     PPROp original = byRole[role];
     Sign rotationSign = original.getSign();
     if (splits && role == splitRole) {
-      rotationSign = negateMCRSign(rotationSign);
+      rotationSign = negate(rotationSign);
     }
     result.rotations[position] =
         create(role, rotationSign, original.getAngleExponent());
@@ -351,6 +337,15 @@ applyMultiProductRewrite(std::array<PPROp, 4> byRole, const MCRRule& rule,
     rewriter.replaceOp(byRole[role], replacements);
   }
   return result;
+}
+
+Sign mlir::pbc::getMultiProductRelationSign(Sign productSign,
+                                            ArrayRef<PPROp> rotations) {
+  Sign sign = productSign;
+  for (PPROp rotation : rotations) {
+    sign = multiply(sign, rotation.getSign());
+  }
+  return sign;
 }
 
 FailureOr<MultiProductRewrite>
@@ -413,11 +408,9 @@ mlir::pbc::applyPaddedStandardMCR(PPROp first, PPROp second, PPROp third,
   // In both cases, StandardMCR exchanges directly if X = −PQS for the
   // signed axes. With PQS = s_P·s_Q·s_S·sign·M, the sign of X is
   // −s_P·s_Q·s_S·sign.
-  Sign padSign = negateMCRSign(axis->sign);
+  Sign padSign = negate(axis->sign);
   for (const size_t position : {s, p, q}) {
-    if (window[position].getSign() == Sign::Minus) {
-      padSign = negateMCRSign(padSign);
-    }
+    padSign = multiply(padSign, window[position].getSign());
   }
   const SmallVector<unsigned> padWires = axis->product.getSupport();
   const SmallVector<Pauli> letters = llvm::map_to_vector(
@@ -437,7 +430,7 @@ mlir::pbc::applyPaddedStandardMCR(PPROp first, PPROp second, PPROp third,
     SmallVector<Value> entries = llvm::map_to_vector(
         padWires, [&](unsigned wire) { return wires.entries[wire]; });
     rewriter.setInsertionPoint(first);
-    PPROp compensation = createPad(entries, negateMCRSign(padSign));
+    PPROp compensation = createPad(entries, negate(padSign));
     PPROp pad = createPad(compensation.getQubitsOut(), padSign);
     for (auto [entry, padResult] :
          llvm::zip_equal(entries, pad.getQubitsOut())) {
@@ -461,7 +454,7 @@ mlir::pbc::applyPaddedStandardMCR(PPROp first, PPROp second, PPROp third,
       padWires, [&](unsigned wire) { return wires.exits[wire]; });
   rewriter.setInsertionPointAfter(third);
   PPROp pad = createPad(exits, padSign);
-  PPROp compensation = createPad(pad.getQubitsOut(), negateMCRSign(padSign));
+  PPROp compensation = createPad(pad.getQubitsOut(), negate(padSign));
   for (auto [exit, compensationResult] :
        llvm::zip_equal(exits, compensation.getQubitsOut())) {
     rewriter.replaceAllUsesExcept(exit, compensationResult, pad);

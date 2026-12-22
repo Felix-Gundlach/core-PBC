@@ -21,10 +21,11 @@
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
 #include "OutcomeSimulator.h"
+#include "PBCTestSupport.h"
 #include "Support/IRVerification.h"
 #include "Transforms/CliffordAbsorption.h"
+#include "Transforms/LayerEditing.h"
 #include "Transforms/Passes.h"
-#include "Transforms/RotationMotion.h"
 
 #include "gtest/gtest.h"
 
@@ -63,12 +64,12 @@
 #include <utility>
 
 using namespace mlir;
-using pbc::Pauli;
 using pbc::PPMOp;
 using pbc::PPROp;
-using pbc::Sign;
+using pbc::test::buildRandomCliffordProgram;
 using pbc::test::Distribution;
 using pbc::test::expectSameDistribution;
+using pbc::test::groupCommutingRuns;
 using pbc::test::simulateOutcomes;
 
 //===----------------------------------------------------------------------===//
@@ -113,16 +114,8 @@ static LogicalResult runAbsorption(ModuleOp moduleOp) {
 
 namespace {
 
-class CliffordAbsorptionTest : public testing::Test {
+class CliffordAbsorptionTest : public pbc::test::PBCHarnessTest {
 protected:
-  void SetUp() override {
-    DialectRegistry registry;
-    registry.insert<arith::ArithDialect, func::FuncDialect, pbc::PBCDialect,
-                    qco::QCODialect, qtensor::QTensorDialect>();
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
-  }
-
   /// Parses and verifies @p source and checks QCO linearity.
   OwningOpRef<ModuleOp> parseValid(StringRef source) {
     auto moduleOp = parseSourceString<ModuleOp>(source, &context);
@@ -163,8 +156,6 @@ protected:
     }
     return actual;
   }
-
-  MLIRContext context;
 };
 
 //===----------------------------------------------------------------------===//
@@ -467,108 +458,6 @@ TEST_F(CliffordAbsorptionTest, CliffordMemberMatchesFlatProgram) {
 
 } // namespace
 
-/// Returns a random program on three qubits.
-///
-/// The program applies ten random operations, each a measurement with
-/// probability 1/4 and otherwise a rotation with `k ∈ {1, 2, 3}`, then
-/// measures a random product on all three qubits. Each operation acts on a
-/// random nonempty subset of the qubits in random order, with random letters
-/// from I, X, Y, and Z and a random sign. `@main` returns every outcome.
-static OwningOpRef<ModuleOp> buildRandomProgram(MLIRContext* context,
-                                                std::mt19937& rng) {
-  static constexpr size_t NUM_QUBITS = 3;
-  static constexpr size_t NUM_OPERATIONS = 10;
-  static constexpr std::array LETTERS = {
-      Pauli::I,
-      Pauli::X,
-      Pauli::Y,
-      Pauli::Z,
-  };
-  // `std::uniform_int_distribution` differs between standard libraries.
-  auto random = [&](size_t n) { return static_cast<size_t>(rng() % n); };
-
-  OpBuilder builder(context);
-  auto loc = builder.getUnknownLoc();
-  OwningOpRef<ModuleOp> moduleOp = ModuleOp::create(loc);
-  builder.setInsertionPointToEnd(moduleOp->getBody());
-  auto main = func::FuncOp::create(builder, loc, "main",
-                                   builder.getFunctionType({}, {}));
-  builder.setInsertionPointToStart(main.addEntryBlock());
-
-  SmallVector<Value> qubits;
-  for (size_t i = 0; i < NUM_QUBITS; ++i) {
-    qubits.push_back(qco::AllocOp::create(builder, loc).getResult());
-  }
-  SmallVector<Value> outcomes;
-  for (size_t step = 0; step <= NUM_OPERATIONS; ++step) {
-    const bool last = step == NUM_OPERATIONS;
-    // A Fisher–Yates shuffle orders the qubits.
-    std::array<size_t, NUM_QUBITS> order = {0, 1, 2};
-    for (size_t i = NUM_QUBITS - 1; i > 0; --i) {
-      std::swap(order.at(i), order.at(random(i + 1)));
-    }
-    const size_t size = last ? NUM_QUBITS : 1 + random(NUM_QUBITS);
-    SmallVector<Value> operands;
-    SmallVector<Pauli> letters;
-    for (size_t i = 0; i < size; ++i) {
-      operands.push_back(qubits[order.at(i)]);
-      letters.push_back(LETTERS.at(random(LETTERS.size())));
-    }
-    const Sign sign = random(2) == 0 ? Sign::Plus : Sign::Minus;
-    SmallVector<Value> results;
-    if (last || random(4) == 0) {
-      auto measurement = PPMOp::create(builder, loc, operands, letters, sign);
-      outcomes.push_back(measurement.getResult());
-      llvm::append_range(results, measurement.getQubitsOut());
-    } else {
-      auto rotation =
-          PPROp::create(builder, loc, operands, letters, sign, 1 + random(3));
-      llvm::append_range(results, rotation.getQubitsOut());
-    }
-    for (size_t i = 0; i < size; ++i) {
-      qubits[order.at(i)] = results[i];
-    }
-  }
-  for (Value qubit : qubits) {
-    qco::SinkOp::create(builder, loc, qubit);
-  }
-  func::ReturnOp::create(builder, loc, outcomes);
-  main.setFunctionType(
-      builder.getFunctionType({}, ValueRange(outcomes).getTypes()));
-  return moduleOp;
-}
-
-/// Wraps each run of contiguous, pairwise commuting non-Clifford rotations
-/// of @p func in a `pbc.layer`.
-static void groupCommutingRuns(func::FuncOp func) {
-  auto layering = pbc::computeRotationLayering(func);
-  ASSERT_TRUE(succeeded(layering));
-  SmallVector<PPROp>& rotations = layering->rotations;
-  SmallVector<SmallVector<size_t>> runs;
-  for (size_t i = 0; i < rotations.size(); ++i) {
-    if (rotations[i].isClifford()) {
-      continue;
-    }
-    const bool extends =
-        !runs.empty() &&
-        rotations[runs.back().back()]->getNextNode() ==
-            rotations[i].getOperation() &&
-        llvm::none_of(runs.back(), [&](size_t j) {
-          return layering->products[i].anticommutes(layering->products[j]);
-        });
-    if (!extends) {
-      runs.emplace_back();
-    }
-    runs.back().push_back(i);
-  }
-  IRRewriter rewriter(func.getContext());
-  for (const auto& run : runs) {
-    SmallVector<PPROp> members =
-        llvm::map_to_vector(run, [&](size_t i) { return rotations[i]; });
-    EXPECT_TRUE(succeeded(pbc::groupLayer(members, rewriter)));
-  }
-}
-
 namespace {
 
 // Random products, operand orders, signs, and exponents check the sign and
@@ -580,7 +469,7 @@ TEST_F(CliffordAbsorptionTest, RandomProgramsKeepOutcomeDistribution) {
       SCOPED_TRACE(testing::Message()
                    << "seed " << seed << (layered ? ", layered" : ""));
       std::mt19937 rng(seed);
-      auto moduleOp = buildRandomProgram(&context, rng);
+      auto moduleOp = buildRandomCliffordProgram(&context, rng);
       if (layered) {
         groupCommutingRuns(moduleOp->lookupSymbol<func::FuncOp>("main"));
       }
@@ -662,7 +551,7 @@ TEST_F(CliffordAbsorptionTest, SeedOrderDoesNotChangeResult) {
       std::array<OwningOpRef<ModuleOp>, 2> modules;
       for (auto& moduleOp : modules) {
         std::mt19937 rng(seed);
-        moduleOp = buildRandomProgram(&context, rng);
+        moduleOp = buildRandomCliffordProgram(&context, rng);
         if (layered) {
           groupCommutingRuns(moduleOp->lookupSymbol<func::FuncOp>("main"));
         }
@@ -691,7 +580,7 @@ TEST_F(CliffordAbsorptionTest, PatternKeepsOutcomeDistribution) {
       SCOPED_TRACE(testing::Message()
                    << "seed " << seed << (layered ? ", layered" : ""));
       std::mt19937 rng(seed);
-      auto moduleOp = buildRandomProgram(&context, rng);
+      auto moduleOp = buildRandomCliffordProgram(&context, rng);
       if (layered) {
         groupCommutingRuns(moduleOp->lookupSymbol<func::FuncOp>("main"));
       }

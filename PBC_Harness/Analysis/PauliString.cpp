@@ -11,9 +11,15 @@
 #include "Analysis/PauliString.h"
 
 #include "IR/PBCDialect.h"
+#include "IR/PBCOps.h"
+
+#include "mlir/IR/Value.h"
+#include "mlir/Support/LLVM.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <algorithm>
@@ -127,6 +133,16 @@ void PauliString::resize(unsigned numWires) {
          "removed wires must have the letter I");
   x_.resize(numWires);
   z_.resize(numWires);
+}
+
+PauliString mlir::pbc::getPauliProduct(PPROp rotation,
+                                       function_ref<unsigned(Value)> wireOf) {
+  PauliString product;
+  for (auto [qubit, letter] :
+       llvm::zip_equal(rotation.getQubitsIn(), rotation.getLetters())) {
+    product.multiply(wireOf(qubit), letter);
+  }
+  return product;
 }
 
 std::optional<SignedPauliString>

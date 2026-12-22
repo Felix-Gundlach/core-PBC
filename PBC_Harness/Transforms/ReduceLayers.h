@@ -12,6 +12,7 @@
 
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
+#include "Transforms/LayerOptimization.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/PatternMatch.h"
@@ -78,29 +79,14 @@ struct AngleSum {
 PPROp mergeRotationGroup(ArrayRef<PPROp> members, const AngleSum& sum,
                          RewriterBase& rewriter);
 
-/// The counts of one `reduceLayers` call.
-///
-/// These are the statistics of `pbc-reduce-layers` for one function. Pass
-/// statistics sum over all functions and count only in builds with
-/// `LLVM_ENABLE_STATS`, so tests and tools read the counts here.
-struct LayerReductionCounts {
-  /// The number of rotations in the input.
-  size_t numRotationsBefore = 0;
-  /// The number of rotations in the output.
-  size_t numRotationsAfter = 0;
-  /// The number of fixed-point layers of the input.
-  size_t numLayersBefore = 0;
-  /// The number of `pbc.layer` operations of the output, which equals the
-  /// number of its fixed-point layers.
-  size_t numLayersAfter = 0;
+/// The counts of one `reduceLayers` call: the statistics of
+/// `pbc-reduce-layers` for one function.
+struct LayerReductionCounts : LayerOptimizationCounts {
   /// The number of merged groups of rotations with equal axes.
   size_t numMerges = 0;
   /// The number of groups in the output that the pass did not merge, because
   /// the Clifford rotation of their sum cannot be absorbed.
   size_t numSkippedMerges = 0;
-  /// The number of regroupings to the fixed-point layering that changed the
-  /// IR, including the grouping of flat input.
-  size_t numRegroups = 0;
 };
 
 /// Reduces the layers of @p func, as `pbc-reduce-layers` does.
@@ -128,8 +114,8 @@ struct LayerReductionCounts {
 /// The result stays in layered normal form, but the layers need not be the
 /// fixed point: a merge can empty a layer or let a later rotation commute with
 /// a whole earlier layer, and absorption conjugates later rotations. The
-/// function does not regroup; `pbc-reduce-layers` and `pbc-mcr-merge` call
-/// `regroupLayers` when no merge applies. It does not check its input.
+/// function does not regroup; the layer optimizations call `regroupLayers`
+/// when they need the fixed point. It does not check its input.
 ///
 /// \param func A function in layered normal form
 ///             (`pbc::verifyLayeredNormalForm`).

@@ -35,3 +35,17 @@
 
 #define GET_ATTRDEF_CLASSES
 #include "IR/PBCAttributes.h.inc" // IWYU pragma: export
+
+namespace mlir::pbc {
+
+/// Returns the opposite sign.
+[[nodiscard]] inline Sign negate(Sign sign) {
+  return sign == Sign::Plus ? Sign::Minus : Sign::Plus;
+}
+
+/// Returns the product of two signs.
+[[nodiscard]] inline Sign multiply(Sign a, Sign b) {
+  return a == b ? Sign::Plus : Sign::Minus;
+}
+
+} // namespace mlir::pbc

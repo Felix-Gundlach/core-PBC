@@ -36,7 +36,7 @@ can choose the steps in another way.
 | `PBC_Harness/Transforms/MCRMerge.{h,cpp}`     | `matchMCRMergeStep`, `findMCRMergeStep`, `applyMCRMergeStep`, `mergeWithMCR`, and the pass                                        |
 | `PBC_Harness/Transforms/ReduceLayers.{h,cpp}` | The shared merge code: `Angle`, `AngleSum`, `sumAngles`, `mergeRotationGroup`, `mergeWithinLayers`                                |
 | `PBC_Harness/Transforms/Passes.td`            | The description of `pbc-mcr-merge` (def `MergeWithMCR`), the reference for its behavior, input, and failures                      |
-| `PBC_Harness/test/test_pbc_mcr.cpp`           | The tests of the step and the pass (fixture `MCRMergeTest`), after the tests of the rewrites (`MCRRewriteTest`)                   |
+| `PBC_Harness/test/test_pbc_mcr_merge.cpp`     | The tests of the step and the pass (fixture `MCRMergeTest`)                                                                       |
 
 `pbc-simple-setup` runs the pass in its last stage, `mcr`, after `reduced`.
 [pbc-mcr-padding.md](pbc-mcr-padding.md) later added identity padding as a third
@@ -278,14 +278,15 @@ Qiskit.
    acceptable for the paper's benchmark sizes (at most five qubits and about 300
    rotations); it is not measured.
 
-10. **API and code layout.** `Transforms/MCRMerge.h` declares `MCRRewrite`
-    (`Standard`, `Endpoint`), `MCRMergeStep`, `MCRMergeOptions`,
-    `MCRMergeCounts`, and the four functions `matchMCRMergeStep`,
-    `findMCRMergeStep`, `applyMCRMergeStep`, and `mergeWithMCR`. A step holds
-    the rewrite, the window as indices into `RotationLayering::rotations` in the
-    parameter order of the rewrite, whether the rewrite splits a rotation, and
-    for each enabled merge the window position of the rotation (for a split, its
-    rest) and the index of its partner.
+10. **API and code layout.** `Transforms/MCRWindows.h` declares `MCRRewrite` and
+    the window type `MCRWindow`, which `pbc-mcr-sweep` shares.
+    `Transforms/MCRMerge.h` declares `MCRMergeOptions`, `MCRMergeCounts`, and
+    the four functions `matchMCRMergeStep`, `findMCRMergeStep`,
+    `applyMCRMergeStep`, and `mergeWithMCR`. A step holds the rewrite, the
+    window as indices into `RotationLayering::rotations` in the parameter order
+    of the rewrite, whether the rewrite splits a rotation, and for each enabled
+    merge the window position of the rotation (for a split, its rest) and the
+    index of its partner.
 
     `matchMCRMergeStep` checks decisions 3 and 4 for a window that the caller
     chooses and does not change the IR. A later analysis can use it in place of
@@ -334,7 +335,7 @@ The library runs also check that each step removes at least two π/8 rotations
 and that a disabled rewrite takes no step. The exact unitary of each rewrite is
 tested in [pbc-mcr-rewrites.md](pbc-mcr-rewrites.md#validation).
 
-Cases in `PBC_Harness/test/test_pbc_mcr.cpp` (fixture `MCRMergeTest`):
+Cases in `PBC_Harness/test/test_pbc_mcr_merge.cpp` (fixture `MCRMergeTest`):
 
 1. **Fig. 6** (`RemovesAllRotationsOfFig6`). Two measured qubits with
    `XX, YY, XY, YX, XX, YY, XY, YX`, all `+π/8`. `pbc-reduce-layers` alone keeps

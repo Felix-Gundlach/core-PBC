@@ -13,11 +13,14 @@ add_public_tablegen_target(PBCHarnessTransformsIncGen)
 add_library(
   PBCHarnessTransforms
   STATIC
-    AbsorbCliffordRotations.cpp
+    CliffordAbsorption.cpp
     GroupLayers.cpp
     InlineLayers.cpp
+    LayerEditing.cpp
+    LayerOptimization.cpp
     MCRMerge.cpp
     MCRSweep.cpp
+    MCRWindows.cpp
     MultiProductCommutation.cpp
     ReduceLayers.cpp
     RotationMotion.cpp)

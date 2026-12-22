@@ -36,7 +36,7 @@ The harness has:
 | `PBC_Harness/Transforms/MultiProductCommutation.{h,cpp}` | `PaddedMultiProductRewrite`, `applyPaddedStandardMCR`                                        |
 | `PBC_Harness/Transforms/MCRMerge.{h,cpp}`                | `MCRRewrite::Padded`, `NO_MCR_ROTATION`, `MCRMergeOptions::padded`, `numPaddedSteps`, search |
 | `PBC_Harness/Transforms/Passes.td`                       | `padded` in the `rewrites` option, the strategy text, and the statistic `num-padded-steps`   |
-| `PBC_Harness/test/test_pbc_mcr.cpp`                      | Rewrite tests (`MCRRewriteTest`) and step and pass tests (`MCRMergeTest`)                    |
+| `PBC_Harness/test/test_pbc_mcr_{rewrites,merge}.cpp`     | Rewrite tests (`MCRRewriteTest`) and step and pass tests (`MCRMergeTest`)                    |
 
 The API comments in `MultiProductCommutation.h` and `MCRMerge.h` and the pass
 description are the reference for the supported windows, the results, and the
@@ -128,7 +128,7 @@ This resolves the follow-up "Larger middle layers for EndpointMCR" of
 A brute-force search over 3-qubit Pauli products found a program that the pass
 without padding cannot reduce at all, but that a padded step can. Execution
 order, all `+π/8`, the letter of qubit 0 first (the order of the test helper
-`makeMCRRotation`):
+`makeTestRotation`):
 
 ```text
 YYY, IXX, IIX, XII, IIY, IXY, YII, IXX
@@ -198,9 +198,9 @@ and `YII`): 8 → 6. The reverse program has the fixed-point layers
    rewrite, `matchMCRMergeStep`, and `applyMCRMergeStep` use it for the pad
    axis.
 
-5. **Step representation.** For `MCRRewrite::Padded`, `MCRMergeStep::window`
-   holds the three rotations in program order and `NO_MCR_ROTATION` in position
-   3, and `splits` is false. `merges` uses window positions 0 to 2 for the three
+5. **Step representation.** For `MCRRewrite::Padded`, `MCRWindow::window` holds
+   the three rotations in program order and `NO_MCR_ROTATION` in position 3, and
+   `splits` is false. `merges` uses window positions 0 to 2 for the three
    rotations, 3 for `X`, and 4 for `Y`. The step derives the side from the
    layers: the pad goes before the window if the first two window rotations are
    in different layers. Changing `window` to a `SmallVector` would touch every

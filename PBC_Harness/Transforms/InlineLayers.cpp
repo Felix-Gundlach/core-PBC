@@ -9,20 +9,23 @@
  */
 
 #include "IR/PBCDialect.h"
+#include "Transforms/LayerEditing.h"
 #include "Transforms/Passes.h"
-#include "Transforms/RotationMotion.h"
 
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Support/LLVM.h"
 
 namespace mlir::pbc {
-
 #define GEN_PASS_DEF_INLINELAYERS
 #include "Transforms/Passes.h.inc"
+} // namespace mlir::pbc
+
+using namespace mlir;
+using namespace mlir::pbc;
 
 namespace {
 
-struct InlineLayers final : impl::InlineLayersBase<InlineLayers> {
+struct InlineLayers final : pbc::impl::InlineLayersBase<InlineLayers> {
   using InlineLayersBase::InlineLayersBase;
 
 protected:
@@ -35,5 +38,3 @@ protected:
 };
 
 } // namespace
-
-} // namespace mlir::pbc

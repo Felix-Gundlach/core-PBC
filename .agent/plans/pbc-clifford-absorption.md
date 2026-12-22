@@ -18,13 +18,13 @@ Bell-state program of `pbc-simple-setup`, only `pbc.ppm X` on `q[0]` and
 `pbc-simple-setup --stage=absorbed` runs the pass after `qco-to-pbc` and
 `normalize-global-phases`.
 
-| Path                                                 | Contents                                                       |
-| ---------------------------------------------------- | -------------------------------------------------------------- |
-| `PBC_Harness/Transforms/Passes.td`                   | Pass definition; its description is the reference              |
-| `PBC_Harness/Transforms/AbsorbCliffordRotations.cpp` | Pauli algebra, rewrite pattern, and pass driver                |
-| `PBC_Harness/Transforms/Passes.h`, `CMakeLists.txt`  | `GEN_PASS_DECL` in `mlir::pbc`; library `PBCHarnessTransforms` |
-| `PBC_Harness/test/test_pbc_clifford_absorption.cpp`  | Workflow tests with a measurement-statistics oracle            |
-| `PBC_Harness/LOCAL_BUILD.md`                         | User guide for the pass and the `absorbed` stage               |
+| Path                                                | Contents                                                       |
+| --------------------------------------------------- | -------------------------------------------------------------- |
+| `PBC_Harness/Transforms/Passes.td`                  | Pass definition; its description is the reference              |
+| `PBC_Harness/Transforms/CliffordAbsorption.cpp`     | Pauli algebra, rewrite pattern, and pass driver                |
+| `PBC_Harness/Transforms/Passes.h`, `CMakeLists.txt` | `GEN_PASS_DECL` in `mlir::pbc`; library `PBCHarnessTransforms` |
+| `PBC_Harness/test/test_pbc_clifford_absorption.cpp` | Workflow tests with a measurement-statistics oracle            |
+| `PBC_Harness/LOCAL_BUILD.md`                        | User guide for the pass and the `absorbed` stage               |
 
 Not supported: merging adjacent rotations, moving measurements, magic states,
 Clifford rotations inside regions (for example the `qco.if` branches that

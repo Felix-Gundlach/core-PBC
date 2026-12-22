@@ -16,6 +16,7 @@
 
 #include "Export/CircuitJSON.h"
 #include "IR/PBCDialect.h"
+#include "PBCTestSupport.h"
 
 #include "gtest/gtest.h"
 
@@ -44,17 +45,8 @@ namespace json = llvm::json;
 
 namespace {
 
-class CircuitJSONTest : public testing::Test {
+class CircuitJSONTest : public pbc::test::PBCHarnessTest {
 protected:
-  void SetUp() override {
-    DialectRegistry registry;
-    registry.insert<arith::ArithDialect, cbit::CBitDialect, func::FuncDialect,
-                    mqt::MQTDialect, pbc::PBCDialect, qco::QCODialect,
-                    qtensor::QTensorDialect>();
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
-  }
-
   /// Parses and verifies @p source and checks QCO linearity.
   OwningOpRef<ModuleOp> parseValid(StringRef source) {
     auto moduleOp = parseSourceString<ModuleOp>(source, &context);
@@ -83,8 +75,6 @@ protected:
     }
     return std::move(*value);
   }
-
-  MLIRContext context;
 };
 
 } // namespace

@@ -14,7 +14,7 @@
 ///
 /// A sweep applies one rewrite, StandardMCR or EndpointMCR, to the pairs or
 /// triples of adjacent T layers, in layer order, whether or not a merge
-/// follows (`applyMCRExchange` in `MCRMerge.h`). The schedule alternates the
+/// follows (`applyMCRExchange`). The schedule alternates the
 /// two rewrites, starting and ending with EndpointMCR, and merges the
 /// rotations with equal axes after each sweep (`mergeToFixedPoint`).
 /// `pbc-mcr-merge` uses the same rewrites with another strategy: it applies a
@@ -33,7 +33,9 @@
 
 #pragma once
 
-#include "Transforms/MCRMerge.h"
+#include "Analysis/Layering.h"
+#include "Transforms/LayerOptimization.h"
+#include "Transforms/MCRWindows.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/PatternMatch.h"
@@ -58,23 +60,12 @@ struct MCRSweepOptions {
 };
 
 /// The counts of one `sweepWithMCR` call, or the counts that `runMCRSweep`
-/// adds.
+/// adds: the statistics of `pbc-mcr-sweep` for one function.
 ///
-/// These are the statistics of `pbc-mcr-sweep` for one function. Pass
-/// statistics count only in builds with `LLVM_ENABLE_STATS`, so tests and
-/// tools read the counts here. The counts describe the result: they include
-/// the sweeps, exchanges, and merges of the kept padding attempts, and a
-/// discarded attempt adds only to `numPaddingAttempts`.
-struct MCRSweepCounts {
-  /// The number of rotations in the input.
-  size_t numRotationsBefore = 0;
-  /// The number of rotations in the output.
-  size_t numRotationsAfter = 0;
-  /// The number of fixed-point layers of the input.
-  size_t numLayersBefore = 0;
-  /// The number of `pbc.layer` operations of the output, which equals the
-  /// number of its fixed-point layers.
-  size_t numLayersAfter = 0;
+/// The counts describe the result: they include the sweeps, exchanges, and
+/// merges of the kept padding attempts, and a discarded attempt adds only to
+/// `numPaddingAttempts`.
+struct MCRSweepCounts : LayerOptimizationCounts {
   /// The number of sweeps that ran.
   size_t numSweeps = 0;
   /// The number of exchanges with StandardMCR.
@@ -89,9 +80,6 @@ struct MCRSweepCounts {
   size_t numSkippedTriples = 0;
   /// The number of merged groups of `mergeToFixedPoint` after the sweeps.
   size_t numMerges = 0;
-  /// The number of regroupings to the fixed-point layering that changed the
-  /// IR, including the grouping of flat input.
-  size_t numRegroups = 0;
   /// The number of padding attempts, kept or discarded.
   size_t numPaddingAttempts = 0;
   /// The number of padding attempts whose result replaced the function.
@@ -100,6 +88,61 @@ struct MCRSweepCounts {
   /// π/8 rotations.
   size_t numPads = 0;
 };
+
+/// Where `applyMCRExchange` put the trailing rotations of an exchange.
+///
+/// The trailing rotations are the rotations that the exchange moves to the
+/// end of the window: `A'` and `B'` for StandardMCR and `C'` for EndpointMCR.
+/// The remainder is the layer of the other members of the last window layer.
+struct MCRExchangePlacement {
+  /// The index of the layer of the trailing rotations in the explicit
+  /// layering after the exchange.
+  unsigned trailingLayer;
+  /// True if the remainder has members and a trailing rotation anticommutes
+  /// with one of them. The remainder is then the layer after the trailing
+  /// layer. Otherwise the trailing layer holds the trailing rotations and
+  /// the remainder.
+  bool remainderSeparate;
+};
+
+/// Applies the MCR exchange @p step to the layers of @p func.
+///
+/// The function applies the rewrite with `applyMCRWindow`, without merges,
+/// and puts the result into layers without changing the order of the
+/// rotations:
+///
+/// - StandardMCR, `C', D', A', B'`: `C'` and `D'` form a new layer. `A'` and
+///   `B'` join the remainder at its start if both commute with each of its
+///   members, and otherwise form a new layer before it.
+/// - EndpointMCR, `D', A', B', C'`: `D'` forms a new layer, `A'` and `B'` form
+///   a new layer, and `C'` joins the remainder under the same rule.
+///
+/// The other members of the first window layer stay a layer before the
+/// window. No rotation of the result joins a layer outside the window, so
+/// the layers before and after the window keep their members. The function
+/// then absorbs the Clifford rotation of a split
+/// (`absorbCliffordRotations`), which conjugates the rotations after it, and
+/// removes the wires on which no member acts (`pruneLayers`).
+///
+/// The exchange keeps the number of π/8 rotations, the measurement outcomes,
+/// and their probabilities. It keeps the unitary, including global phase,
+/// unless it absorbs a Clifford rotation. The result is in layered normal
+/// form. It has the layers of @p layering, plus one if the first window layer
+/// has other members, and plus one if the remainder stays separate.
+///
+/// \param func A function in layered normal form
+///             (`pbc::verifyLayeredNormalForm`).
+/// \param layering The explicit layering of @p func, without a change to
+///                 @p func since it was computed.
+/// \param step A window that `matchMCRExchange` or `findMCRExchange` returned
+///             for @p layering.
+/// \param rewriter The rewriter that makes and reports every change.
+/// \returns The placement of the trailing rotations. Failure, with a
+///          diagnostic and after a partial rewrite, if the Clifford rotation
+///          of a split cannot be absorbed, as for `applyMCRWindow`.
+[[nodiscard]] FailureOr<MCRExchangePlacement>
+applyMCRExchange(func::FuncOp func, const RotationLayering& layering,
+                 const MCRWindow& step, RewriterBase& rewriter);
 
 /// Runs one sweep of @p rewrite over the layers of @p func.
 ///

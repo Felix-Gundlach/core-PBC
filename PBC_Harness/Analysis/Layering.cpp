@@ -23,7 +23,6 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
-#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -37,15 +36,13 @@
 using namespace mlir;
 using namespace mlir::pbc;
 
-/// Returns the Pauli product of @p rotation over the wires of @p wires.
-static PauliString productOf(PPROp rotation, WireNumbering& wires) {
-  PauliString product;
-  for (auto [qubit, pauli] : llvm::zip_equal(
-           rotation.getQubitsIn(),
-           rotation.getPaulis().getAsValueRange<PauliAttr, Pauli>())) {
-    product.multiply(wires.getWire(qubit), pauli);
+Operation* mlir::pbc::getFunctionLevelOp(Operation* op) {
+  Operation* parent = op->getParentOp();
+  if (isa_and_present<LayerOp>(parent)) {
+    op = parent;
+    parent = parent->getParentOp();
   }
-  return product;
+  return isa_and_present<func::FuncOp>(parent) ? op : nullptr;
 }
 
 /// Collects the rotations of @p func in program order with their products.
@@ -58,10 +55,8 @@ static LogicalResult collectRotations(func::FuncOp func, LayeringKind kind,
         "must have one block for the layer analysis of its rotations");
   }
   const auto nested = func.walk([&](PPROp rotation) {
-    Operation* parent = rotation->getParentOp();
-    if (parent == func.getOperation() ||
-        (isa<LayerOp>(parent) &&
-         parent->getParentOp() == func.getOperation())) {
+    Operation* outer = getFunctionLevelOp(rotation);
+    if (outer != nullptr && outer->getParentOp() == func.getOperation()) {
       return WalkResult::advance();
     }
     rotation.emitOpError(
@@ -78,7 +73,8 @@ static LogicalResult collectRotations(func::FuncOp func, LayeringKind kind,
   WireNumbering wires;
   auto add = [&](PPROp rotation) {
     layering.rotations.push_back(rotation);
-    layering.products.push_back(productOf(rotation, wires));
+    layering.products.push_back(getPauliProduct(
+        rotation, [&](Value qubit) { return wires.getWire(qubit); }));
     return wires.visit(rotation);
   };
   const bool explicitLayers = kind == LayeringKind::Explicit;
@@ -199,17 +195,15 @@ mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
 
 SmallVector<SmallVector<unsigned>>
 mlir::pbc::findMergeGroups(const RotationLayering& layering) {
-  using Axis = std::pair<llvm::BitVector, llvm::BitVector>;
   SmallVector<SmallVector<unsigned>> groups;
   for (const auto& layer : layering.layers) {
     // The groups of this layer in order of their first rotation, with the
     // index of each group by axis.
     SmallVector<SmallVector<unsigned>> layerGroups;
-    DenseMap<Axis, size_t> groupOf;
+    DenseMap<PauliString, size_t> groupOf;
     for (const unsigned rotation : layer) {
-      const PauliString& product = layering.products[rotation];
-      auto [it, inserted] = groupOf.try_emplace(
-          Axis{product.getX(), product.getZ()}, layerGroups.size());
+      auto [it, inserted] =
+          groupOf.try_emplace(layering.products[rotation], layerGroups.size());
       if (inserted) {
         layerGroups.emplace_back();
       }
@@ -281,13 +275,9 @@ LogicalResult mlir::pbc::verifyLayers(Operation* root) {
             "layer must have an angle exponent of at least 3");
         return WalkResult::interrupt();
       }
-      PauliString product;
-      for (auto [qubit, pauli] : llvm::zip_equal(
-               member.getQubitsIn(),
-               member.getPaulis().getAsValueRange<PauliAttr, Pauli>())) {
-        product.multiply(indices.at(qubit), pauli);
-      }
-      products.push_back(std::move(product));
+      products.push_back(getPauliProduct(member, [&](Value qubit) {
+        return static_cast<unsigned>(indices.at(qubit));
+      }));
     }
     for (size_t j = 0; j < members.size(); ++j) {
       for (size_t i = 0; i < j; ++i) {

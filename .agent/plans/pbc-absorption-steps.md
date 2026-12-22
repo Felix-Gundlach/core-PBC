@@ -6,11 +6,11 @@ harness. [pbc-mcr-merge.md](pbc-mcr-merge.md) builds on it.
 ## Outcome and scope
 
 `pbc-absorb-clifford-rotations`
-(`PBC_Harness/Transforms/AbsorbCliffordRotations.cpp`) moves each Pauli or
-Clifford rotation (`pbc.ppr` with `k ≤ 2`) past the later measurements,
-non-Clifford rotations, and layers on its qubits, and removes it where all its
-qubits end. The description of the pass in `Transforms/Passes.td` stays the
-reference for what a rotation can move past and where a qubit ends.
+(`PBC_Harness/Transforms/CliffordAbsorption.cpp`) moves each Pauli or Clifford
+rotation (`pbc.ppr` with `k ≤ 2`) past the later measurements, non-Clifford
+rotations, and layers on its qubits, and removes it where all its qubits end.
+The description of the pass in `Transforms/Passes.td` stays the reference for
+what a rotation can move past and where a qubit ends.
 
 Before this change, one MLIR pattern held the rewrite, and
 `pbc::absorbCliffordRotations(seeds)` ran it with the greedy pattern driver. A

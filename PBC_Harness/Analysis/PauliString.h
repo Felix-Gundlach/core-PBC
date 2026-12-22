@@ -11,12 +11,19 @@
 #pragma once
 
 #include "IR/PBCDialect.h"
+#include "IR/PBCOps.h"
+
+#include "mlir/IR/Value.h"
+#include "mlir/Support/LLVM.h"
 
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMapInfo.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstddef>
 #include <optional>
+#include <utility>
 
 namespace mlir::pbc {
 
@@ -77,6 +84,14 @@ private:
   llvm::BitVector z_;
 };
 
+/// Returns the Pauli product of @p rotation over wire numbers.
+///
+/// Letter `i` of @p rotation goes to the wire `wireOf(operand i)`. The
+/// function calls @p wireOf once for each operand, in operand order, also for
+/// the operands with the letter I. Two operands must not have the same wire.
+[[nodiscard]] PauliString getPauliProduct(PPROp rotation,
+                                          function_ref<unsigned(Value)> wireOf);
+
 /// A Pauli product with a sign.
 struct SignedPauliString {
   PauliString product;
@@ -130,3 +145,16 @@ getMultiProductAxis(const PauliString& a, const PauliString& b,
                                                       const PauliString& d);
 
 } // namespace mlir::pbc
+
+/// Keys a `DenseMap` by the axis of a Pauli product. Products of different
+/// sizes are different keys.
+template <> struct llvm::DenseMapInfo<mlir::pbc::PauliString> {
+  static unsigned getHashValue(const mlir::pbc::PauliString& product) {
+    return DenseMapInfo<std::pair<BitVector, BitVector>>::getHashValuePiecewise(
+        product.getX(), product.getZ());
+  }
+  static bool isEqual(const mlir::pbc::PauliString& lhs,
+                      const mlir::pbc::PauliString& rhs) {
+    return lhs == rhs;
+  }
+};

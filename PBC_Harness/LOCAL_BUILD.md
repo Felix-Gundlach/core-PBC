@@ -19,8 +19,13 @@ Build with `CMAKE_BUILD_PARALLEL_LEVEL=5` (4 if other heavy programs are open).
 
 ## Running the harness
 
-To build the harness with `-DMQT_BUILD_PBC_HARNESS=ON`, `pbc: configure` task is
-run.
+The harness builds only if CMake is configured with
+`-DMQT_BUILD_PBC_HARNESS=ON`:
+
+```bash
+cmake --preset release -DMQT_BUILD_PBC_HARNESS=ON
+cmake --build --preset release --target pbc-simple-setup
+```
 
 `pbc-simple-setup` translates a qasm program to the QC dialect and then runs the
 stages up to the one that `--stage` selects. `--program` selects the program:
@@ -32,15 +37,21 @@ file that `--input=<file>` names; a relative path is relative to
 stderr, so a launch config can always pass it. Each stage starts from the IR of
 the stage before it:
 
-| `--stage`      | Passes of the stage                          | Output stem |
-| -------------- | -------------------------------------------- | ----------- |
-| `qc` (default) | canonicalize and CSE, only with `--simplify` | `qc`        |
-| `qco`          | `qc-to-qco`                                  | `qco`       |
-| `pbc`          | `qco-to-pbc`, `normalize-global-phases`      | `pbc`       |
-| `absorbed`     | `pbc-absorb-clifford-rotations`              | `absorbed`  |
-| `layers`       | `pbc-group-layers`                           | `layers`    |
-| `reduced`      | `pbc-reduce-layers`                          | `reduced`   |
-| `mcr`          | `pbc-mcr-merge`                              | `mcr`       |
+| `--stage`      | Passes of the stage                     | Output stem |
+| -------------- | --------------------------------------- | ----------- |
+| `qc` (default) | none                                    | `qc`        |
+| `qco`          | `qc-to-qco`                             | `qco`       |
+| `pbc`          | `qco-to-pbc`, `normalize-global-phases` | `pbc`       |
+| `absorbed`     | `pbc-absorb-clifford-rotations`         | `absorbed`  |
+| `layers`       | `pbc-group-layers`                      | `layers`    |
+| `reduced`      | `pbc-reduce-layers`                     | `reduced`   |
+| `mcr`          | `pbc-mcr-merge`                         | `mcr`       |
+
+`--simplify` adds canonicalize and CSE after the passes of every stage, also
+after the `qc` stage, which has no pass of its own. `--statistics` prints the
+statistics of the passes of each stage to stderr after the stage. The counts are
+nonzero only in builds with `LLVM_ENABLE_STATS`, which requires that `NDEBUG` is
+undefined, as in the `release` preset, or that `LLVM_FORCE_ENABLE_STATS` is set.
 
 `--emit` takes a comma-separated list of outputs:
 
@@ -54,15 +65,15 @@ the stage before it:
 
 `<dialect>` is `qc`, `qco`, or `pbc`; the `absorbed`, `layers`, `reduced`, and
 `mcr` stages write `<stem>-output.pbc.mlir`. The `layers`, `reduced`, and `mcr`
-stages also print the statistics of their pass and the counts of
-`pbc::summarizeLayers` for each function to stderr, so stdout keeps only the IR.
-`json` writes nothing for the `qc` and `qco` stages; see
-[Qiskit circuits](#qiskit-circuits) and [OpenQASM circuits](#openqasm-circuits).
-Before the first stage, the harness deletes the `.mlir`, `.dot`, `.png`,
-`.pbc.json`, and `.qasm` files of all stages, so `outputs` contains only the
-files of the current run. If a stage fails, the files of the stages before it
-remain. Files always go to `PBC_Harness/outputs`. It is excluded from Git
-locally through `.git/info/exclude`.
+stages also print the counts of `pbc::summarizeLayers` for each function to
+stderr, so stdout keeps only the IR. `json` writes nothing for the `qc` and
+`qco` stages; see [Qiskit circuits](#qiskit-circuits) and
+[OpenQASM circuits](#openqasm-circuits). Before the first stage, the harness
+deletes the `.mlir`, `.dot`, `.png`, `.pbc.json`, and `.qasm` files of all
+stages, so `outputs` contains only the files of the current run. If a stage
+fails, the files of the stages before it remain. Files always go to
+`PBC_Harness/outputs`. It is excluded from Git locally through
+`.git/info/exclude`.
 
 `.vscode/launch.json` has two launch configs for the harness. Both build it, run
 it under `gdb` with `--simplify --emit=stdout,file,dot`, and then run the task
@@ -203,10 +214,10 @@ layering also has only members with `k ≥ 3` that commute in pairs;
 `pbc::verifyLayers` checks this, because the commutation check is quadratic in
 the member count. Clifford members exist only while Clifford absorption moves
 them through the body. `Transforms/RotationMotion.h` reorders the rotations of a
-function (`pbc::reorderRotations`), wraps contiguous rotations in a layer
-(`pbc::groupLayer`), inlines a layer, splits a layer into consecutive layers,
-for example for a scheduler with hardware limits, and regroups a function into
-its fixed-point layers (`pbc::regroupLayers`).
+function (`pbc::reorderRotations`). `Transforms/LayerEditing.h` wraps contiguous
+rotations in a layer (`pbc::groupLayer`), inlines a layer, splits a layer into
+consecutive layers, for example for a scheduler with hardware limits, and
+regroups a function into its fixed-point layers (`pbc::regroupLayers`).
 
 The `pbc.layer` operations are the working representation of the optimizations.
 A function is in _layered normal form_ (`pbc::verifyLayeredNormalForm` in
@@ -246,18 +257,18 @@ point. The passes:
   `pbc-simple-setup`. `.agent/plans/pbc-mcr-sweep.md` records the design.
 - `pbc-inline-layers` (`pbc::createInlineLayers()`) removes the layers again.
 
-`pbc-reduce-layers`, `pbc-mcr-merge`, and `pbc-mcr-sweep` accept a function in
-layered normal form or a flat function in normal form whose rotations can be
-reordered (`pbc::checkReorderable`); they group the flat function first. Their
-output is in layered normal form with one fixed-point layer in each `pbc.layer`,
-so `pbc-group-layers` afterwards changes nothing. Other input, for example
-layers with an operation between them, fails without a change.
-`pbc-reduce-layers` and `pbc-group-layers` change a copy of each function and
-replace the function only if all steps succeed (`pbc::transformRotationsOnCopy`
-in `Transforms/RotationMotion.h`), so a failure leaves the function unchanged.
-`pbc-mcr-merge` and `pbc-mcr-sweep` work in place.
-`pbc-absorb-clifford-rotations` moves Clifford rotations through layers: a
-rotation enters a layer, moves past its members, and leaves it. A member that
+The _layer optimizations_ `pbc-reduce-layers`, `pbc-mcr-merge`, and
+`pbc-mcr-sweep` accept a function in layered normal form or a flat function in
+normal form whose rotations can be reordered (`pbc::checkReorderable`); they
+group the flat function first. Their output is in layered normal form with one
+fixed-point layer in each `pbc.layer`, so `pbc-group-layers` afterwards changes
+nothing. Other input, for example layers with an operation between them, fails
+without a change. `pbc-reduce-layers` and `pbc-group-layers` change a copy of
+each function and replace the function only if all steps succeed
+(`pbc::transformRotationsOnCopy` in `Transforms/LayerEditing.h`), so a failure
+leaves the function unchanged. `pbc-mcr-merge` and `pbc-mcr-sweep` work in
+place. `pbc-absorb-clifford-rotations` moves Clifford rotations through layers:
+a rotation enters a layer, moves past its members, and leaves it. A member that
 anticommutes with the rotation also acts on the rotation's other qubits, so the
 layer can act on more qubits. The layering stays valid but need not be the fixed
 point. The pass descriptions in `Transforms/Passes.td` are the reference.
@@ -477,3 +488,54 @@ verification helpers use pytest:
 module that exists but cannot be loaded, for example one built for another
 Python, fails the tests instead. These tests compare circuits with Qiskit only,
 because QCEC needs `uv` and can download packages.
+
+## Editor and lint setup
+
+The harness libraries and tests are unity builds, so
+`build/release/compile_commands.json` has one entry for each
+`Unity/unity_*_cxx.cxx` file and none for the harness sources. clangd then finds
+no compile flags for a harness file. Keep a `PBC_Harness/.clangd` with the
+include directories of the build; it holds paths of one machine, so Git ignores
+it:
+
+```yaml
+CompileFlags:
+  Add:
+    - -std=c++20
+    - -I<repository>/mlir/include
+    - -I<repository>/build/release/mlir/include
+    - -I<repository>/PBC_Harness
+    - -I<repository>/build/release/PBC_Harness
+    - -isystem<LLVM prefix>/include
+    - -DPBC_HARNESS_INPUT_DIR="<repository>/PBC_Harness/inputs"
+    - -DPBC_HARNESS_OUTPUT_DIR="<repository>/PBC_Harness/outputs"
+```
+
+`uvx nox -s cpp-lint` does not build the harness and does not check its files.
+For clang-tidy, derive a compile database with one entry for each harness source
+from the unity entries, and run clang-tidy with the configuration of `mlir/`.
+The root `.clang-tidy` asks for `const Value`, which the
+[C++ rules](../AGENTS.md#c-and-mlir) forbid. Run from the repository root after
+a build:
+
+```bash
+python3 - <<'PY'
+import json, pathlib, re
+
+build = pathlib.Path("build/release")
+entries = []
+for entry in json.loads((build / "compile_commands.json").read_text()):
+    unity = entry["file"]
+    if "/PBC_Harness/" not in unity:
+        continue
+    text = pathlib.Path(unity).read_text()
+    for source in re.findall(r'#include "(.+/PBC_Harness/.+\.cpp)"', text):
+        command = entry["command"].replace(unity, source)
+        entries.append({**entry, "file": source, "command": command})
+out = pathlib.Path("build/pbc-clang-tidy")
+out.mkdir(exist_ok=True)
+(out / "compile_commands.json").write_text(json.dumps(entries, indent=1))
+PY
+clang-tidy-23 -p build/pbc-clang-tidy --config-file=mlir/.clang-tidy \
+  PBC_Harness/Transforms/MCRMerge.cpp
+```

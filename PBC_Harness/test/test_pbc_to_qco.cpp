@@ -19,6 +19,7 @@
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
 #include "OutcomeSimulator.h"
+#include "PBCTestSupport.h"
 #include "Transforms/Passes.h"
 
 #include "gtest/gtest.h"
@@ -180,16 +181,8 @@ static OwningOpRef<ModuleOp> buildMeasurementProgram(MLIRContext* context,
 
 namespace {
 
-class LoweringTest : public testing::Test {
+class LoweringTest : public pbc::test::PBCHarnessTest {
 protected:
-  void SetUp() override {
-    DialectRegistry registry;
-    registry.insert<arith::ArithDialect, func::FuncDialect, pbc::PBCDialect,
-                    qco::QCODialect>();
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
-  }
-
   /// Parses and verifies @p source and checks QCO linearity.
   OwningOpRef<ModuleOp> parseValid(StringRef source) {
     auto moduleOp = parseSourceString<ModuleOp>(source, &context);
@@ -211,8 +204,6 @@ protected:
     EXPECT_EQ(countLoweredOps(*lowered, isPBCOp), 0U) << printLowered(*lowered);
     return lowered;
   }
-
-  MLIRContext context;
 };
 
 //===----------------------------------------------------------------------===//

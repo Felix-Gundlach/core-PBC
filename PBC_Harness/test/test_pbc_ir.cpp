@@ -16,6 +16,7 @@
 #include "ExactUnitaryTest.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
+#include "PBCTestSupport.h"
 
 #include "gtest/gtest.h"
 
@@ -97,16 +98,8 @@ static std::string singleOpModule(StringRef op, size_t numQubits,
 
 namespace {
 
-class PBCTest : public testing::Test {
+class PBCTest : public pbc::test::PBCHarnessTest {
 protected:
-  void SetUp() override {
-    DialectRegistry registry;
-    registry.insert<PBCDialect, qco::QCODialect, qtensor::QTensorDialect,
-                    arith::ArithDialect, func::FuncDialect, scf::SCFDialect>();
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
-  }
-
   OwningOpRef<ModuleOp> parse(StringRef source) {
     return parseSourceString<ModuleOp>(source, &context);
   }
@@ -123,8 +116,6 @@ protected:
     EXPECT_FALSE(parse(source));
     return diagnostics;
   }
-
-  MLIRContext context;
 };
 
 //===----------------------------------------------------------------------===//

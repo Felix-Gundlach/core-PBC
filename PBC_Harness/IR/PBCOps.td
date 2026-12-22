@@ -39,17 +39,18 @@ def PBC_AngleExponentAttr
 class PBCOp<string mnemonic, list<Trait> traits = []>
     : Op<PBCDialect, mnemonic, traits>;
 
-// Accessors for `WireOpInterface`. Operand `i` and result `i` are one wire.
+// Accessors for `WireOpInterface`. Operand `i` and result `i` are one wire,
+// and the qubit results come first.
 defvar PBC_WireAccessors = [{
   Value getInputQubit(size_t i) { return getQubitsIn()[i]; }
   OperandRange getInputQubits() { return getQubitsIn(); }
   Value getOutputQubit(size_t i) { return getQubitsOut()[i]; }
   ResultRange getOutputQubits() { return getQubitsOut(); }
   Value getInputForOutput(Value output) {
-    for (auto [in, out] : llvm::zip_equal(getQubitsIn(), getQubitsOut())) {
-      if (out == output) {
-        return in;
-      }
+    if (auto result = dyn_cast<OpResult>(output);
+        result && result.getOwner() == getOperation() &&
+        result.getResultNumber() < getQubitsIn().size()) {
+      return getQubitsIn()[result.getResultNumber()];
     }
     llvm::reportFatalUsageError(
         "Given qubit is not an output of the operation");
@@ -61,6 +62,43 @@ defvar PBC_WireAccessors = [{
       }
     }
     llvm::reportFatalUsageError("Given qubit is not an input of the operation");
+  }
+}];
+
+// Accessors for `UnitaryOpInterface` of an operation without controls and
+// parameters, whose operands are all targets.
+defvar PBC_UncontrolledAccessors = [{
+  size_t getNumQubits() { return getNumTargets(); }
+  size_t getNumTargets() { return getQubitsIn().size(); }
+  static size_t getNumControls() { return 0; }
+  Value getInputTarget(size_t i) { return getQubitsIn()[i]; }
+  OperandRange getInputTargets() { return getQubitsIn(); }
+  Value getOutputTarget(size_t i) { return getQubitsOut()[i]; }
+  ResultRange getOutputTargets() { return getQubitsOut(); }
+  static Value getInputControl(size_t /*i*/) {
+    llvm::reportFatalUsageError(getOperationName() + " cannot be controlled");
+  }
+  static OperandRange getInputControls() { return {nullptr, 0}; }
+  static Value getOutputControl(size_t /*i*/) {
+    llvm::reportFatalUsageError(getOperationName() + " cannot be controlled");
+  }
+  static ResultRange getOutputControls() { return {nullptr, 0}; }
+  static size_t getNumParams() { return 0; }
+  static Value getParameter(size_t /*i*/) {
+    llvm::reportFatalUsageError(getOperationName() + " has no parameters");
+  }
+  static OperandRange getParameters() { return {nullptr, 0}; }
+  [[nodiscard]] static bool hasCompileTimeKnownUnitaryMatrix() {
+    return true;
+  }
+}];
+
+// Accessors for the Pauli product of `pbc.ppr` and `pbc.ppm`.
+defvar PBC_ProductAccessors = [{
+  /// Returns the letters of the Pauli product. Letter `i` acts on operand
+  /// `i`.
+  [[nodiscard]] auto getLetters() {
+    return getPaulis().getAsValueRange<PauliAttr, Pauli>();
   }
 }];
 
@@ -107,31 +145,9 @@ def PPROp
     type($qubits_in)
   }];
 
-  let extraClassDeclaration = PBC_WireAccessors#[{
-    size_t getNumQubits() { return getNumTargets(); }
-    size_t getNumTargets() { return getQubitsIn().size(); }
-    static size_t getNumControls() { return 0; }
-    Value getInputTarget(size_t i) { return getQubitsIn()[i]; }
-    OperandRange getInputTargets() { return getQubitsIn(); }
-    Value getOutputTarget(size_t i) { return getQubitsOut()[i]; }
-    ResultRange getOutputTargets() { return getQubitsOut(); }
-    static Value getInputControl(size_t /*i*/) {
-      llvm::reportFatalUsageError("PPROp cannot be controlled");
-    }
-    static OperandRange getInputControls() { return {nullptr, 0}; }
-    static Value getOutputControl(size_t /*i*/) {
-      llvm::reportFatalUsageError("PPROp cannot be controlled");
-    }
-    static ResultRange getOutputControls() { return {nullptr, 0}; }
-    static size_t getNumParams() { return 0; }
-    static Value getParameter(size_t /*i*/) {
-      llvm::reportFatalUsageError("PPROp has no parameters");
-    }
-    static OperandRange getParameters() { return {nullptr, 0}; }
+  let extraClassDeclaration = !strconcat(
+      PBC_WireAccessors, PBC_UncontrolledAccessors, PBC_ProductAccessors, [{
     [[nodiscard]] static StringRef getBaseSymbol() { return "ppr"; }
-    [[nodiscard]] static bool hasCompileTimeKnownUnitaryMatrix() {
-      return true;
-    }
 
     /// Returns the signed angle `s·π/2^k` in radians.
     [[nodiscard]] double getAngle();
@@ -145,7 +161,7 @@ def PPROp
     ///
     /// Operand 0 labels the most significant basis bit, as in QCO.
     [[nodiscard]] ::mlir::qco::DynamicMatrix getUnitaryMatrix();
-  }];
+  }]);
 
   let builders = [OpBuilder<(ins "ValueRange":$qubits,
       "ArrayRef<Pauli>":$paulis, "Sign":$sign, "uint64_t":$angleExponent)>];
@@ -186,7 +202,8 @@ def PPMOp
     `:` type($qubits_in)
   }];
 
-  let extraClassDeclaration = PBC_WireAccessors;
+  let extraClassDeclaration =
+      !strconcat(PBC_WireAccessors, PBC_ProductAccessors);
 
   let builders = [OpBuilder<(ins "ValueRange":$qubits,
       "ArrayRef<Pauli>":$paulis, "Sign":$sign)>];
@@ -220,10 +237,10 @@ def LayerOp
     Layers are the working representation of the layer optimizations of the
     harness. `pbc-group-layers` creates them in layered normal form
     (`pbc::verifyLayeredNormalForm` in `Analysis/NormalForm.h`): every
-    rotation is a member of a layer, and the layers are consecutive.
-    `pbc-reduce-layers` and `pbc-mcr-merge` merge rotations within a layer,
-    split layers, and move rotations between neighbouring layers in place;
-    the layers they leave need not have the fewest layers. Consumers such as
+    rotation is a member of a layer, and the layers are consecutive. The
+    layer optimizations merge rotations within a layer, split layers, and
+    move rotations between neighbouring layers in place; the layers they
+    leave need not have the fewest layers. Consumers such as
     schedulers, resource estimates, and exports read the same operations, and
     consecutive layers can also be a schedule that splits a layer for hardware
     limits.
@@ -261,37 +278,9 @@ def LayerOp
     ( `:` `{` type($qubits_in)^ `}` `->` `{` type($qubits_out) `}` )?
   }];
 
-  let extraClassDeclaration = [{
-    size_t getNumQubits() { return getNumTargets(); }
-    size_t getNumTargets() { return getQubitsIn().size(); }
-    static size_t getNumControls() { return 0; }
-    Value getInputQubit(size_t i) { return getQubitsIn()[i]; }
-    OperandRange getInputQubits() { return getQubitsIn(); }
-    Value getOutputQubit(size_t i) { return getQubitsOut()[i]; }
-    ResultRange getOutputQubits() { return getQubitsOut(); }
-    Value getInputTarget(size_t i) { return getQubitsIn()[i]; }
-    OperandRange getInputTargets() { return getQubitsIn(); }
-    Value getOutputTarget(size_t i) { return getQubitsOut()[i]; }
-    ResultRange getOutputTargets() { return getQubitsOut(); }
-    Value getInputForOutput(Value output);
-    Value getOutputForInput(Value input);
-    static Value getInputControl(size_t /*i*/) {
-      llvm::reportFatalUsageError("LayerOp cannot be controlled");
-    }
-    static OperandRange getInputControls() { return {nullptr, 0}; }
-    static Value getOutputControl(size_t /*i*/) {
-      llvm::reportFatalUsageError("LayerOp cannot be controlled");
-    }
-    static ResultRange getOutputControls() { return {nullptr, 0}; }
-    static size_t getNumParams() { return 0; }
-    static Value getParameter(size_t /*i*/) {
-      llvm::reportFatalUsageError("LayerOp has no parameters");
-    }
-    static OperandRange getParameters() { return {nullptr, 0}; }
+  let extraClassDeclaration =
+      !strconcat(PBC_WireAccessors, PBC_UncontrolledAccessors, [{
     [[nodiscard]] static StringRef getBaseSymbol() { return "layer"; }
-    [[nodiscard]] static bool hasCompileTimeKnownUnitaryMatrix() {
-      return true;
-    }
 
     /// Returns the member rotations in body order.
     [[nodiscard]] iterator_range<Block::op_iterator<PPROp>> getMembers();
@@ -314,7 +303,7 @@ def LayerOp
     ///
     /// Operand 0 labels the most significant basis bit, as in QCO.
     [[nodiscard]] ::mlir::qco::DynamicMatrix getUnitaryMatrix();
-  }];
+  }]);
 
   let builders = [OpBuilder<(ins "ValueRange":$qubits)>];
 

@@ -17,6 +17,7 @@
 #include "Conversion/QCOToPBC.h"
 #include "ExactUnitaryTest.h"
 #include "IR/PBCDialect.h"
+#include "PBCTestSupport.h"
 #include "Support/IRVerification.h"
 
 #include "gtest/gtest.h"
@@ -65,16 +66,8 @@ static std::string printModule(ModuleOp moduleOp) {
 
 namespace {
 
-class QCOToPBCTest : public testing::Test {
+class QCOToPBCTest : public pbc::test::PBCHarnessTest {
 protected:
-  void SetUp() override {
-    DialectRegistry registry;
-    registry.insert<arith::ArithDialect, func::FuncDialect, pbc::PBCDialect,
-                    qco::QCODialect>();
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
-  }
-
   /// Parses and verifies @p source and checks QCO linearity.
   OwningOpRef<ModuleOp> parseValid(StringRef source) {
     auto moduleOp = parseSourceString<ModuleOp>(source, &context);
@@ -97,8 +90,6 @@ protected:
     EXPECT_TRUE(succeeded(qco::verifyLinearity(*moduleOp)));
     return moduleOp;
   }
-
-  MLIRContext context;
 };
 
 //===----------------------------------------------------------------------===//

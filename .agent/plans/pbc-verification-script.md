@@ -1,7 +1,6 @@
 # PBC harness verification script
 
-Status: complete on 2026-12-07 (uncommitted at handoff). Covers the `pbc` stage
-only; later stages are a follow-up.
+Status: complete. Covers the `pbc` stage only; later stages are a follow-up.
 
 ## Goal and scope
 
@@ -113,7 +112,8 @@ written paths.
 
 ## Validation
 
-Local, on 2026-12-07, clang 23, Qiskit 2.6.2, QCEC 3.12 through `uv`:
+Historical result of the completed change, with clang 23, Qiskit 2.6.2, and QCEC
+3.12 through `uv`:
 
 ```bash
 cmake --build --preset release --target pbc-simple-setup pbc-harness-python pbc-harness-unittests

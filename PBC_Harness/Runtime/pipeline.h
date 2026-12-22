@@ -27,6 +27,17 @@ namespace mlir::pbc::harness {
 /// \param registry The registry that receives the dialects.
 void registerHarnessDialects(DialectRegistry& registry);
 
+/// The options of `runStages`.
+struct StageOptions {
+  /// Run canonicalize and CSE after the passes of each stage.
+  bool simplify = false;
+  /// Print the statistics of the passes of each stage to stderr after the
+  /// stage. Pass statistics count only in builds with `LLVM_ENABLE_STATS`,
+  /// which requires that `NDEBUG` is undefined or that
+  /// `LLVM_FORCE_ENABLE_STATS` is set.
+  bool statistics = false;
+};
+
 /// Adds the passes of one stage to a pass manager.
 ///
 /// The `qc` stage has no pass of its own. With @p simplify, every stage then
@@ -46,12 +57,12 @@ void addStagePasses(PassManager& pm, Stage stage, bool simplify);
 ///
 /// \param moduleOp The module. The stages change it in place.
 /// \param lastStage The last stage to run.
-/// \param simplify True to run canonicalize and CSE in each stage.
+/// \param options The options of each stage.
 /// \param afterStage The callback after each stage. A failure stops the run.
 /// \returns Failure if a pass or @p afterStage fails. A failed pass reports
 ///          its diagnostics through the context of @p moduleOp.
 [[nodiscard]] LogicalResult
-runStages(ModuleOp moduleOp, Stage lastStage, bool simplify,
+runStages(ModuleOp moduleOp, Stage lastStage, const StageOptions& options,
           llvm::function_ref<LogicalResult(ModuleOp, Stage)> afterStage);
 
 } // namespace mlir::pbc::harness

@@ -25,7 +25,7 @@ when it enables a merge, and absorbs the Clifford rotations that result.
 | -------------------------------------------------------- | -------------------------------------------------------------------------------- |
 | `PBC_Harness/Analysis/PauliString.{h,cpp}`               | `PauliString::multiplyWithPhase`, `pbc::getMultiProductSign`                     |
 | `PBC_Harness/Transforms/MultiProductCommutation.{h,cpp}` | `pbc::applyStandardMCR`, `pbc::applyEndpointMCR`, library `PBCHarnessTransforms` |
-| `PBC_Harness/test/test_pbc_mcr.cpp`                      | Tests in `pbc-harness-unittests`                                                 |
+| `PBC_Harness/test/test_pbc_mcr_rewrites.cpp`             | Tests in `pbc-harness-unittests`                                                 |
 
 The API comments in `MultiProductCommutation.h` and `PauliString.h` are the
 reference for the supported rotations, the window condition, the result, and the
@@ -211,8 +211,7 @@ identities, and the direct exchanges with the exponents 3 and 4 (see
    joins `PBCHarnessTransforms` (it already links `PBCHarnessAnalysis`). The
    harness libraries and the test target are unity builds, so static helpers,
    file-scope constants, and anonymous-namespace structs need names that no
-   other file of the target uses (`AbsorbCliffordRotations.cpp` already defines
-   `multiply(Sign, Sign)`). The new names therefore carry `MCR`.
+   other file of the target uses. The new names therefore carry `MCR`.
 
 ## Validation
 
@@ -228,7 +227,7 @@ ctest --preset release -L pbc-harness
 build/release/PBC_Harness/test/pbc-harness-unittests --gtest_filter='*MCR*'
 ```
 
-The tests in `PBC_Harness/test/test_pbc_mcr.cpp`:
+The tests in `PBC_Harness/test/test_pbc_mcr_rewrites.cpp`:
 
 1. **The four cases on Fig. 6.** Two qubits. StandardMCR on `XX, YY, XY, YX`,
    which has `D = −ABC`, gives `XY, YX, XX, YY`. With `D` negated it splits

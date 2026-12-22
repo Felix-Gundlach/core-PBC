@@ -30,12 +30,15 @@
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/ViewOpGraph.h"
 
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <array>
 #include <cassert>
 #include <string>
 #include <system_error>
@@ -43,40 +46,43 @@
 
 namespace mlir::pbc::harness {
 
-namespace {
-
 // Returns the path of an output file in PBC_HARNESS_OUTPUT_DIR.
-llvm::SmallString<128> outputPath(const StageInfo& stage, StringRef suffix) {
+static llvm::SmallString<128> outputPath(const StageInfo& stage,
+                                         StringRef suffix) {
   llvm::SmallString<128> path(PBC_HARNESS_OUTPUT_DIR);
   llvm::sys::path::append(path, stage.name + "-output" + suffix);
   return path;
 }
 
-llvm::SmallString<16> mlirSuffix(const StageInfo& stage) {
+static llvm::SmallString<16> mlirSuffix(const StageInfo& stage) {
   return llvm::SmallString<16>({".", stage.dialect, ".mlir"});
 }
 
 // Removes the IR, graph, image, circuit, and OpenQASM file of the stage. Files
 // that do not exist are ignored.
-bool removeOutputs(const StageInfo& stage) {
-  for (const auto& path : {
-           outputPath(stage, mlirSuffix(stage)),
-           outputPath(stage, ".dot"),
-           outputPath(stage, ".png"),
-           outputPath(stage, ".pbc.json"),
-           outputPath(stage, ".qasm"),
-       }) {
+static bool removeOutputs(const StageInfo& stage) {
+  const std::array paths = {
+      outputPath(stage, mlirSuffix(stage)),
+      outputPath(stage, ".dot"),
+      outputPath(stage, ".png"),
+      outputPath(stage, ".pbc.json"),
+      outputPath(stage, ".qasm"),
+  };
+  return llvm::all_of(paths, [](const llvm::SmallString<128>& path) {
     if (std::error_code ec =
             llvm::sys::fs::remove(path, /*IgnoreNonExisting=*/true)) {
       llvm::errs() << "Cannot remove " << path << ": " << ec.message() << "\n";
       return false;
     }
-  }
-  return true;
+    return true;
+  });
 }
 
-// Writes the text to the output file of the stage with the suffix.
-bool writeTextFile(const StageInfo& stage, StringRef suffix, StringRef text) {
+// Opens the output file of the stage with the suffix and passes its stream to
+// the callback, which writes the content and returns false on failure.
+static bool
+writeOutputFile(const StageInfo& stage, StringRef suffix,
+                llvm::function_ref<bool(llvm::raw_ostream&)> write) {
   auto path = outputPath(stage, suffix);
   std::error_code ec;
   llvm::raw_fd_ostream os(path, ec);
@@ -84,11 +90,17 @@ bool writeTextFile(const StageInfo& stage, StringRef suffix, StringRef text) {
     llvm::errs() << "Cannot open " << path << ": " << ec.message() << "\n";
     return false;
   }
-  os << text;
-  return true;
+  return write(os);
 }
 
-} // namespace
+// Writes the text to the output file of the stage with the suffix.
+static bool writeTextFile(const StageInfo& stage, StringRef suffix,
+                          StringRef text) {
+  return writeOutputFile(stage, suffix, [&](llvm::raw_ostream& os) {
+    os << text;
+    return true;
+  });
+}
 
 FailureOr<std::string> exportCircuitJSONText(ModuleOp moduleOp, Stage stage) {
   const auto& info = stageInfo(stage);
@@ -135,40 +147,26 @@ bool prepareOutputDirectory() {
                  << ec.message() << "\n";
     return false;
   }
-  for (const auto& stage : STAGES) {
-    if (!removeOutputs(stage)) {
-      return false;
-    }
-  }
-  return true;
+  return llvm::all_of(STAGES, removeOutputs);
 }
 
 bool writeOutputs(ModuleOp moduleOp, Stage stage, const OutputKinds& kinds) {
   const auto& info = stageInfo(stage);
-  if (kinds.file) {
-    auto path = outputPath(info, mlirSuffix(info));
-    std::error_code ec;
-    llvm::raw_fd_ostream os(path, ec);
-    if (ec) {
-      llvm::errs() << "Cannot open " << path << ": " << ec.message() << "\n";
-      return false;
-    }
-    moduleOp->print(os);
+  if (kinds.file &&
+      !writeOutputFile(info, mlirSuffix(info), [&](llvm::raw_ostream& os) {
+        moduleOp->print(os);
+        return true;
+      })) {
+    return false;
   }
-  if (kinds.dot) {
-    auto path = outputPath(info, ".dot");
-    std::error_code ec;
-    llvm::raw_fd_ostream os(path, ec);
-    if (ec) {
-      llvm::errs() << "Cannot open " << path << ": " << ec.message() << "\n";
-      return false;
-    }
-    // The pass does not change the IR. It only prints the graph to the stream.
-    auto pm = PassManager::on<ModuleOp>(moduleOp.getContext());
-    pm.addPass(createViewOpGraphPass(os));
-    if (failed(pm.run(moduleOp.getOperation()))) {
-      return false;
-    }
+  if (kinds.dot && !writeOutputFile(info, ".dot", [&](llvm::raw_ostream& os) {
+        // The pass does not change the IR. It only prints the graph to the
+        // stream.
+        auto pm = PassManager::on<ModuleOp>(moduleOp.getContext());
+        pm.addPass(createViewOpGraphPass(os));
+        return succeeded(pm.run(moduleOp.getOperation()));
+      })) {
+    return false;
   }
   if (kinds.json && isPBCStage(info)) {
     auto text = exportCircuitJSONText(moduleOp, stage);

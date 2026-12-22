@@ -148,9 +148,9 @@ private:
 } // namespace
 
 /// Returns the letters of a Pauli product, in the order of the operands.
-static std::string getPauliString(ArrayAttr paulis) {
+template <typename OpTy> static std::string getPauliString(OpTy op) {
   std::string letters;
-  for (auto pauli : paulis.getAsValueRange<PauliAttr, Pauli>()) {
+  for (auto pauli : op.getLetters()) {
     letters += stringifyPauli(pauli);
   }
   return letters;
@@ -298,7 +298,7 @@ FailureOr<llvm::json::Value> CircuitExport::exportRotation(PPROp rotation) {
   }
   return llvm::json::Value(llvm::json::Object{
       {"kind", "ppr"},
-      {"paulis", getPauliString(rotation.getPaulis())},
+      {"paulis", getPauliString(rotation)},
       {"qubits", std::move(*qubits)},
       {"sign", getSignValue(rotation.getSign())},
       {"angle_exponent", static_cast<int64_t>(rotation.getAngleExponent())},
@@ -307,7 +307,7 @@ FailureOr<llvm::json::Value> CircuitExport::exportRotation(PPROp rotation) {
 
 FailureOr<llvm::json::Value>
 CircuitExport::exportMeasurement(PPMOp measurement) {
-  if (llvm::all_of(measurement.getPaulis().getAsValueRange<PauliAttr, Pauli>(),
+  if (llvm::all_of(measurement.getLetters(),
                    [](Pauli pauli) { return pauli == Pauli::I; })) {
     return measurement.emitOpError(
         "measures a product of only I letters, which a Qiskit "
@@ -343,7 +343,7 @@ CircuitExport::exportMeasurement(PPMOp measurement) {
   }
   return llvm::json::Value(llvm::json::Object{
       {"kind", "ppm"},
-      {"paulis", getPauliString(measurement.getPaulis())},
+      {"paulis", getPauliString(measurement)},
       {"qubits", std::move(*qubits)},
       {"sign", getSignValue(measurement.getSign())},
       {"clbit", llvm::json::Array{reg->name, *index}},

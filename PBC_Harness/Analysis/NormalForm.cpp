@@ -138,7 +138,7 @@ private:
     const size_t id = measurements_.size();
     SmallVector<unsigned> wires = llvm::map_to_vector(
         measurement.getQubitsIn(), [&](Value q) { return wires_.getWire(q); });
-    auto letters = measurement.getPaulis().getAsValueRange<PauliAttr, Pauli>();
+    auto letters = measurement.getLetters();
 
     // For each earlier measurement, count the shared wires on which the
     // letters differ and neither letter is I. An odd count means that the
@@ -201,32 +201,47 @@ LogicalResult mlir::pbc::verifyNormalForm(Operation* root) {
   return failure(result.wasInterrupted());
 }
 
-/// Checks rules 2 and 3 of layered normal form for @p func, which is in
-/// normal form.
-static LogicalResult verifyConsecutiveLayers(func::FuncOp func) {
+BodyLayers mlir::pbc::scanBodyLayers(func::FuncOp func) {
+  BodyLayers result;
   if (func.isDeclaration()) {
-    return success();
+    return result;
   }
-  LayerOp previous;
   for (Operation& op : func.getBody().front()) {
-    if (auto rotation = dyn_cast<PPROp>(op)) {
-      return rotation.emitOpError(
-          "must be a member of a pbc.layer in layered normal form");
+    if (isa<PPROp>(op)) {
+      result.violation = &op;
+      return result;
     }
     auto layer = dyn_cast<LayerOp>(op);
     if (!layer) {
       continue;
     }
-    if (previous && previous->getNextNode() != layer.getOperation()) {
-      auto diagnostic = previous->getNextNode()->emitOpError(
-          "lies between two pbc.layer operations; in layered normal form, "
-          "the layers are consecutive");
-      diagnostic.attachNote(layer.getLoc()) << "next layer here";
-      return diagnostic;
+    if (!result.layers.empty() &&
+        result.layers.back()->getNextNode() != layer.getOperation()) {
+      result.violation = result.layers.back()->getNextNode();
+      result.nextLayer = layer;
+      return result;
     }
-    previous = layer;
+    result.layers.push_back(layer);
   }
-  return success();
+  return result;
+}
+
+/// Checks rules 2 and 3 of layered normal form for @p func, which is in
+/// normal form.
+static LogicalResult verifyConsecutiveLayers(func::FuncOp func) {
+  BodyLayers body = scanBodyLayers(func);
+  if (body.violation == nullptr) {
+    return success();
+  }
+  if (!body.nextLayer) {
+    return body.violation->emitOpError(
+        "must be a member of a pbc.layer in layered normal form");
+  }
+  auto diagnostic = body.violation->emitOpError(
+      "lies between two pbc.layer operations; in layered normal form, the "
+      "layers are consecutive");
+  diagnostic.attachNote(body.nextLayer.getLoc()) << "next layer here";
+  return diagnostic;
 }
 
 LogicalResult mlir::pbc::verifyLayeredNormalForm(Operation* root) {

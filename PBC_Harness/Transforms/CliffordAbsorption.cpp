@@ -8,16 +8,18 @@
  * Licensed under the MIT License
  */
 
+#include "Transforms/CliffordAbsorption.h"
+
 #include "mqt/Dialect/QCO/IR/QCOInterfaces.h"
 #include "mqt/Dialect/QCO/IR/QCOOps.h"
 #include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
 #include "mqt/Dialect/QTensor/IR/QTensorOps.h"
 
+#include "Analysis/Layering.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
-#include "Transforms/CliffordAbsorption.h"
+#include "Transforms/LayerEditing.h"
 #include "Transforms/Passes.h"
-#include "Transforms/RotationMotion.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -47,9 +49,12 @@
 #include <utility>
 
 namespace mlir::pbc {
-
 #define GEN_PASS_DEF_ABSORBCLIFFORDROTATIONS
 #include "Transforms/Passes.h.inc"
+} // namespace mlir::pbc
+
+using namespace mlir;
+using namespace mlir::pbc;
 
 //===----------------------------------------------------------------------===//
 // Pauli algebra
@@ -102,28 +107,9 @@ static bool anticommute(Pauli a, Pauli b) {
   return a != Pauli::I && b != Pauli::I && a != b;
 }
 
-/// Returns the product of two signs.
-static Sign multiply(Sign a, Sign b) {
-  return a == b ? Sign::Plus : Sign::Minus;
-}
-
-static SmallVector<Pauli> lettersOf(ArrayAttr paulis) {
-  return llvm::to_vector(paulis.getAsValueRange<PauliAttr, Pauli>());
-}
-
 //===----------------------------------------------------------------------===//
 // IR queries
 //===----------------------------------------------------------------------===//
-
-/// Returns true if @p op is directly in the body of a `func.func` or of a
-/// `pbc.layer` there.
-static bool isInFunctionOrLayerBody(Operation* op) {
-  Operation* parent = op->getParentOp();
-  if (isa_and_present<LayerOp>(parent)) {
-    parent = parent->getParentOp();
-  }
-  return isa_and_present<func::FuncOp>(parent);
-}
 
 /// Returns true if a Clifford rotation in @p block can move past @p op.
 ///
@@ -315,7 +301,7 @@ static LogicalResult checkMovable(PPROp rotation, Operation* next,
 ///          rotation, or null if @p rotation was removed.
 static std::optional<PPROp> dropIdentityQubits(PPROp rotation,
                                                RewriterBase& rewriter) {
-  SmallVector<Pauli> letters = lettersOf(rotation.getPaulis());
+  SmallVector<Pauli> letters = llvm::to_vector(rotation.getLetters());
   if (llvm::none_of(letters, [](Pauli p) { return p == Pauli::I; })) {
     return std::nullopt;
   }
@@ -357,13 +343,13 @@ template <typename OpTy>
 static PPROp moveRotationPast(PPROp rotation, OpTy next,
                               ArrayRef<Operation*> dependents,
                               RewriterBase& rewriter) {
-  SmallVector<Pauli> rotationLetters = lettersOf(rotation.getPaulis());
+  SmallVector<Pauli> rotationLetters = llvm::to_vector(rotation.getLetters());
   const size_t numRotationQubits = rotationLetters.size();
 
   // The operands and letters of the changed operation, and for each qubit of
   // `next` the rotation qubit that it continues, if any.
   SmallVector<Value> qubits;
-  SmallVector<Pauli> letters = lettersOf(next.getPaulis());
+  SmallVector<Pauli> letters = llvm::to_vector(next.getLetters());
   SmallVector<std::optional<size_t>> rotationQubitOf;
   // The operand of the changed operation for each rotation qubit, if any.
   SmallVector<std::optional<size_t>> positionOf(numRotationQubits);
@@ -385,7 +371,7 @@ static PPROp moveRotationPast(PPROp rotation, OpTy next,
   Sign sign = next.getSign();
   if (anticommutes && rotation.isPauli()) {
     // U†QU = −Q.
-    sign = multiply(sign, Sign::Minus);
+    sign = negate(sign);
   } else if (anticommutes) {
     // U†QU = i·s·P·Q. The leading i and the letter products give ±1, because
     // P and Q anticommute.
@@ -458,23 +444,23 @@ static PPROp moveRotationPast(PPROp rotation, OpTy next,
 static PPROp enterLayer(PPROp rotation, LayerOp layer,
                         ArrayRef<Operation*> dependents,
                         RewriterBase& rewriter) {
-  // The operands of the new layer, and the wire of each rotation qubit.
+  // The layer takes the input of each rotation qubit that it uses, and a new
+  // wire for each other one. The wire of each rotation qubit.
   const size_t numWires = layer.getNumQubits();
-  SmallVector<Value> operands(layer.getQubitsIn());
+  SmallVector<Value> added;
   SmallVector<size_t> wireOf;
   for (auto [in, out] :
        llvm::zip_equal(rotation.getQubitsIn(), rotation.getQubitsOut())) {
     OpOperand& use = *out.use_begin();
     if (use.getOwner() == layer) {
       wireOf.push_back(use.getOperandNumber());
-      operands[wireOf.back()] = in;
+      rewriter.modifyOpInPlace(layer, [&] { use.set(in); });
     } else {
-      wireOf.push_back(operands.size());
-      operands.push_back(in);
+      wireOf.push_back(numWires + added.size());
+      added.push_back(in);
     }
   }
-  LayerOp rebuilt =
-      rebuildLayer(layer, operands, BitVector(numWires), rewriter);
+  LayerOp rebuilt = rebuildLayer(layer, BitVector(numWires), added, rewriter);
   for (auto [wire, out] : llvm::zip_equal(wireOf, rotation.getQubitsOut())) {
     if (wire >= numWires) {
       rewriter.replaceAllUsesWith(out, rebuilt.getQubitsOut()[wire]);
@@ -486,7 +472,7 @@ static PPROp enterLayer(PPROp rotation, LayerOp layer,
       wireOf, [&](size_t wire) -> Value { return body->getArgument(wire); });
   rewriter.setInsertionPointToStart(body);
   auto moved = PPROp::create(rewriter, rotation.getLoc(), arguments,
-                             lettersOf(rotation.getPaulis()),
+                             llvm::to_vector(rotation.getLetters()),
                              rotation.getSign(), rotation.getAngleExponent());
   for (auto [argument, out] :
        llvm::zip_equal(arguments, moved.getQubitsOut())) {
@@ -521,20 +507,14 @@ static PPROp exitLayer(PPROp rotation, RewriterBase& rewriter) {
   }
   rewriter.setInsertionPointAfter(layer);
   auto moved = PPROp::create(rewriter, rotation.getLoc(), qubits,
-                             lettersOf(rotation.getPaulis()),
+                             llvm::to_vector(rotation.getLetters()),
                              rotation.getSign(), rotation.getAngleExponent());
   for (auto [qubit, out] : llvm::zip_equal(qubits, moved.getQubitsOut())) {
     rewriter.replaceAllUsesExcept(qubit, out, moved);
   }
   rewriter.replaceOp(rotation, rotation.getQubitsIn());
   if (removed.any()) {
-    SmallVector<Value> operands;
-    for (auto [i, operand] : llvm::enumerate(layer.getQubitsIn())) {
-      if (!removed.test(i)) {
-        operands.push_back(operand);
-      }
-    }
-    rebuildLayer(layer, operands, removed, rewriter);
+    rebuildLayer(layer, removed, /*added=*/{}, rewriter);
   }
   return moved;
 }
@@ -546,11 +526,11 @@ static PPROp exitLayer(PPROp rotation, RewriterBase& rewriter) {
 /// Returns true if @p rotation is a Pauli or Clifford rotation directly in the
 /// body of a `func.func` or of a `pbc.layer` there.
 static bool isSupported(PPROp rotation) {
-  return rotation.isClifford() && isInFunctionOrLayerBody(rotation);
+  return rotation.isClifford() && getFunctionLevelOp(rotation) != nullptr;
 }
 
-FailureOr<PPROp> advanceCliffordRotation(PPROp rotation,
-                                         RewriterBase& rewriter) {
+FailureOr<PPROp> mlir::pbc::advanceCliffordRotation(PPROp rotation,
+                                                    RewriterBase& rewriter) {
   if (!isSupported(rotation)) {
     return failure();
   }
@@ -607,7 +587,8 @@ static void emitBlockedRotation(PPROp rotation) {
   }
 }
 
-LogicalResult absorbCliffordRotation(PPROp rotation, RewriterBase& rewriter) {
+LogicalResult mlir::pbc::absorbCliffordRotation(PPROp rotation,
+                                                RewriterBase& rewriter) {
   if (!isSupported(rotation)) {
     emitUnsupportedRotation(rotation);
     return failure();
@@ -621,13 +602,6 @@ LogicalResult absorbCliffordRotation(PPROp rotation, RewriterBase& rewriter) {
     rotation = *next;
   }
   return success();
-}
-
-/// Returns the operation in the body of a `func.func` that is @p rotation or
-/// the layer that contains it.
-static Operation* getFunctionLevelOp(PPROp rotation) {
-  Operation* parent = rotation->getParentOp();
-  return isa<LayerOp>(parent) ? parent : rotation.getOperation();
 }
 
 /// Returns true if @p a comes before @p b in program order.
@@ -658,8 +632,8 @@ static bool isBeforeInProgram(PPROp a, PPROp b) {
   llvm_unreachable("both blocks are in the function body");
 }
 
-LogicalResult absorbCliffordRotations(ArrayRef<PPROp> seeds,
-                                      RewriterBase& rewriter) {
+LogicalResult mlir::pbc::absorbCliffordRotations(ArrayRef<PPROp> seeds,
+                                                 RewriterBase& rewriter) {
   // The supported seeds of each function, in the order of the first seed of
   // each function.
   llvm::MapVector<func::FuncOp, SmallVector<PPROp>> seedsOf;
@@ -706,11 +680,12 @@ struct AbsorbCliffordRotation final : OpRewritePattern<PPROp> {
 
 } // namespace
 
-void populateAbsorbCliffordRotationPatterns(RewritePatternSet& patterns) {
+void mlir::pbc::populateAbsorbCliffordRotationPatterns(
+    RewritePatternSet& patterns) {
   patterns.add<AbsorbCliffordRotation>(patterns.getContext());
 }
 
-bool reachesQubitEnd(Value qubit) {
+bool mlir::pbc::reachesQubitEnd(Value qubit) {
   while (qubit.hasOneUse()) {
     OpOperand& use = *qubit.use_begin();
     Operation* user = use.getOwner();
@@ -731,7 +706,7 @@ bool reachesQubitEnd(Value qubit) {
 namespace {
 
 struct AbsorbCliffordRotations final
-    : impl::AbsorbCliffordRotationsBase<AbsorbCliffordRotations> {
+    : pbc::impl::AbsorbCliffordRotationsBase<AbsorbCliffordRotations> {
   using AbsorbCliffordRotationsBase::AbsorbCliffordRotationsBase;
 
 protected:
@@ -749,7 +724,7 @@ protected:
       if (!rotation.isClifford()) {
         return;
       }
-      if (!isInFunctionOrLayerBody(rotation)) {
+      if (getFunctionLevelOp(rotation) == nullptr) {
         emitUnsupportedRotation(rotation);
         supported = false;
         return;
@@ -772,5 +747,3 @@ protected:
 };
 
 } // namespace
-
-} // namespace mlir::pbc

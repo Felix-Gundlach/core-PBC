@@ -18,7 +18,9 @@
 #include "ExactUnitaryTest.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
+#include "PBCTestSupport.h"
 #include "Support/IRVerification.h"
+#include "Transforms/LayerEditing.h"
 #include "Transforms/Passes.h"
 #include "Transforms/RotationMotion.h"
 
@@ -56,16 +58,13 @@
 
 using namespace mlir;
 using namespace mlir::pbc;
+using namespace mlir::pbc::test;
 
 static std::string printOp(Operation* op, bool generic = false) {
   std::string text;
   llvm::raw_string_ostream os(text);
   op->print(os, OpPrintingFlags().printGenericOpForm(generic));
   return text;
-}
-
-static func::FuncOp getMain(ModuleOp moduleOp) {
-  return moduleOp.lookupSymbol<func::FuncOp>("main");
 }
 
 // Litinski's Fig. 6 (arXiv:1808.02892 v3, p. 6): six π/8 rotations on four
@@ -113,16 +112,8 @@ static constexpr const char* FIG6_WITHOUT_IDENTITY_LETTERS = R"mlir(
 
 namespace {
 
-class LayerTest : public testing::Test {
+class LayerTest : public pbc::test::PBCHarnessTest {
 protected:
-  void SetUp() override {
-    DialectRegistry registry;
-    registry.insert<arith::ArithDialect, func::FuncDialect, PBCDialect,
-                    qco::QCODialect, qtensor::QTensorDialect>();
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
-  }
-
   /// Parses and verifies @p source and checks QCO linearity.
   OwningOpRef<ModuleOp> parseValid(StringRef source) {
     auto moduleOp = parseSourceString<ModuleOp>(source, &context);
@@ -195,8 +186,6 @@ protected:
     }
     return layers;
   }
-
-  MLIRContext context;
 };
 
 //===----------------------------------------------------------------------===//
@@ -284,8 +273,7 @@ TEST_F(LayerTest, GroupLayersPassGroupsLitinskiFig6) {
   for (LayerOp layer : layers) {
     for (PPROp member : layer.getMembers()) {
       std::string letters;
-      for (Pauli pauli :
-           member.getPaulis().getAsValueRange<PauliAttr, Pauli>()) {
+      for (Pauli pauli : member.getLetters()) {
         letters += stringifyPauli(pauli);
       }
       actual.push_back(letters);

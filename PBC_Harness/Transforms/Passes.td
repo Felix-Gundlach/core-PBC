@@ -11,6 +11,22 @@
 
 include "mlir/Pass/PassBase.td"
 
+// The statistics that every layer optimization reports
+// (`pbc::LayerOptimizationCounts`).
+defvar PBC_LayerOptimizationStatistics =
+    [Statistic<"numRotationsBefore", "num-rotations-before",
+               "Number of rotations in the input">,
+     Statistic<"numRotationsAfter", "num-rotations-after",
+               "Number of rotations in the output">,
+     Statistic<"numLayersBefore", "num-layers-before",
+               "Number of fixed-point layers of the input">,
+     Statistic<"numLayersAfter", "num-layers-after",
+               "Number of fixed-point layers of the output">,
+     Statistic<"numRegroups", "num-regroups",
+               "Number of regroupings to the fixed-point layering that changed "
+               "the IR">,
+];
+
 def AbsorbCliffordRotations
     : Pass<"pbc-absorb-clifford-rotations", "mlir::ModuleOp"> {
   let summary = "Move Clifford rotations to the end of their qubits and "
@@ -93,12 +109,11 @@ def AbsorbCliffordRotations
     A rotation stays when an operation that the pass cannot move it past
     blocks it, for example a QCO gate, a call, a region operation other than
     `pbc.layer`, a function result, or a register slot that the program
-    extracts again. A rotation
-    also stays when moving it would reorder operations with memory effects,
-    such as `qco.sink` and `cbit.store`. The pass then reports an error on
-    each Pauli or Clifford rotation that remains, with a note at the first
-    blocking user if there is one, and fails. In this case the IR is partially
-    transformed.
+    extracts again. A rotation also stays when moving it would reorder
+    operations with memory effects, such as `qco.sink` and `cbit.store`. The
+    pass then reports an error on each Pauli or Clifford rotation that
+    remains, with a note at the first blocking user if there is one, and
+    fails. In this case the IR is partially transformed.
   }];
 
   let dependentDialects = ["mlir::pbc::PBCDialect"];
@@ -203,22 +218,12 @@ def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
     one function in every build.
   }];
 
-  let statistics =
-      [Statistic<"numRotationsBefore", "num-rotations-before",
-                 "Number of rotations in the input">,
-       Statistic<"numRotationsAfter", "num-rotations-after",
-                 "Number of rotations in the output">,
-       Statistic<"numLayersBefore", "num-layers-before",
-                 "Number of fixed-point layers of the input">,
-       Statistic<"numLayersAfter", "num-layers-after",
-                 "Number of fixed-point layers of the output">,
-       Statistic<"numMerges", "num-merges", "Number of merged groups">,
+  let statistics = !listconcat(
+      PBC_LayerOptimizationStatistics,
+      [Statistic<"numMerges", "num-merges", "Number of merged groups">,
        Statistic<"numSkippedMerges", "num-skipped-merges",
                  "Number of groups whose Clifford rotation cannot be absorbed">,
-       Statistic<"numRegroups", "num-regroups",
-                 "Number of regroupings to the fixed-point layering that "
-                 "changed the IR">,
-  ];
+  ]);
 
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::pbc::PBCDialect",
                            "mlir::qco::QCODialect"];
@@ -355,30 +360,21 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
                      "list of them (default: standard,endpoint)">,
   ];
 
-  let statistics = [Statistic<"numRotationsBefore", "num-rotations-before",
-                              "Number of rotations in the input">,
-                    Statistic<"numRotationsAfter", "num-rotations-after",
-                              "Number of rotations in the output">,
-                    Statistic<"numLayersBefore", "num-layers-before",
-                              "Number of fixed-point layers of the input">,
-                    Statistic<"numLayersAfter", "num-layers-after",
-                              "Number of fixed-point layers of the output">,
-                    Statistic<"numStandardSteps", "num-standard-steps",
-                              "Number of steps with StandardMCR">,
-                    Statistic<"numEndpointSteps", "num-endpoint-steps",
-                              "Number of steps with EndpointMCR">,
-                    Statistic<"numPaddedSteps", "num-padded-steps",
-                              "Number of padded steps">,
-                    Statistic<"numSplits", "num-splits",
-                              "Number of steps that split a rotation">,
-                    Statistic<"numStepMerges", "num-step-merges",
-                              "Number of merges that the steps enabled">,
-                    Statistic<"numPlainMerges", "num-plain-merges",
-                              "Number of merged groups of the plain merging">,
-                    Statistic<"numRegroups", "num-regroups",
-                              "Number of regroupings to the fixed-point "
-                              "layering that changed the IR">,
-  ];
+  let statistics =
+      !listconcat(PBC_LayerOptimizationStatistics,
+                  [Statistic<"numStandardSteps", "num-standard-steps",
+                             "Number of steps with StandardMCR">,
+                   Statistic<"numEndpointSteps", "num-endpoint-steps",
+                             "Number of steps with EndpointMCR">,
+                   Statistic<"numPaddedSteps", "num-padded-steps",
+                             "Number of padded steps">,
+                   Statistic<"numSplits", "num-splits",
+                             "Number of steps that split a rotation">,
+                   Statistic<"numStepMerges", "num-step-merges",
+                             "Number of merges that the steps enabled">,
+                   Statistic<"numPlainMerges", "num-plain-merges",
+                             "Number of merged groups of the plain merging">,
+  ]);
 
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::pbc::PBCDialect",
                            "mlir::qco::QCODialect"];
@@ -557,16 +553,9 @@ def SweepWithMCR : Pass<"pbc-mcr-sweep", "mlir::ModuleOp"> {
                         "after the schedule (0 does not pad)">,
   ];
 
-  let statistics =
-      [Statistic<"numRotationsBefore", "num-rotations-before",
-                 "Number of rotations in the input">,
-       Statistic<"numRotationsAfter", "num-rotations-after",
-                 "Number of rotations in the output">,
-       Statistic<"numLayersBefore", "num-layers-before",
-                 "Number of fixed-point layers of the input">,
-       Statistic<"numLayersAfter", "num-layers-after",
-                 "Number of fixed-point layers of the output">,
-       Statistic<"numSweeps", "num-sweeps", "Number of sweeps that ran">,
+  let statistics = !listconcat(
+      PBC_LayerOptimizationStatistics,
+      [Statistic<"numSweeps", "num-sweeps", "Number of sweeps that ran">,
        Statistic<"numStandardExchanges", "num-standard-exchanges",
                  "Number of exchanges with StandardMCR">,
        Statistic<"numEndpointExchanges", "num-endpoint-exchanges",
@@ -576,20 +565,16 @@ def SweepWithMCR : Pass<"pbc-mcr-sweep", "mlir::ModuleOp"> {
        Statistic<"numSkippedPairs", "num-skipped-pairs",
                  "Number of pairs of layers that StandardMCR sweeps skipped">,
        Statistic<"numSkippedTriples", "num-skipped-triples",
-                 "Number of triples of layers that EndpointMCR sweeps "
-                 "skipped">,
+                 "Number of triples of layers that EndpointMCR sweeps skipped">,
        Statistic<"numMerges", "num-merges",
                  "Number of merged groups after the sweeps">,
-       Statistic<"numRegroups", "num-regroups",
-                 "Number of regroupings to the fixed-point layering that "
-                 "changed the IR">,
        Statistic<"numPaddingAttempts", "num-padding-attempts",
                  "Number of padding attempts, kept or discarded">,
        Statistic<"numKeptPaddingAttempts", "num-kept-padding-attempts",
                  "Number of padding attempts that replaced the function">,
        Statistic<"numPads", "num-pads",
                  "Number of identities that the kept attempts inserted">,
-  ];
+  ]);
 
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::pbc::PBCDialect",
                            "mlir::qco::QCODialect"];
@@ -614,11 +599,10 @@ def GroupLayers : Pass<"pbc-group-layers", "mlir::ModuleOp"> {
     both counts. The pass does not change any rotation.
 
     The layers are the working representation of the layer optimizations:
-    `pbc-reduce-layers` and `pbc-mcr-merge` merge and move rotations within
-    and between the `pbc.layer` operations in place, and regroup them with
-    the code of this pass (`pbc::regroupLayers`) when no merge or step
-    applies. Consumers such as schedulers, resource estimates, and exports
-    read the same operations.
+    they merge and move rotations within and between the `pbc.layer`
+    operations in place, and regroup them with the code of this pass
+    (`pbc::regroupLayers`). Consumers such as schedulers, resource estimates,
+    and exports read the same operations.
 
     The input is a function in PBC normal form (`pbc::verifyNormalForm`),
     with or without `pbc.layer`. If its layers already hold the fixed point,
@@ -640,8 +624,9 @@ def GroupLayers : Pass<"pbc-group-layers", "mlir::ModuleOp"> {
     not in normal form or fails the condition of `pbc::checkReorderable`,
     with each layer counted as a rotation on its qubits: no rotation may
     depend on another rotation through an operation that is not a rotation,
-    and reordering must not exchange two operations with memory effects. It works on a copy of each
-    function and changes a function only if every step succeeds.
+    and reordering must not exchange two operations with memory effects. It
+    works on a copy of each function and changes a function only if every
+    step succeeds.
 
     The statistics sum over all functions and count only in builds with
     `LLVM_ENABLE_STATS`. `pbc::summarizeLayers` returns the counts of one
@@ -666,8 +651,8 @@ def InlineLayers : Pass<"pbc-inline-layers", "mlir::ModuleOp"> {
     Replaces every `pbc.layer` with its members, in body order, at the
     position of the layer. The result applies the same unitary. Consumers
     that do not support layers, such as `pbc-to-qco`, need this flat form.
-    `pbc-group-layers` groups the rotations again, and `pbc-reduce-layers`
-    and `pbc-mcr-merge` group flat input before they work on its layers.
+    `pbc-group-layers` groups the rotations again, and the layer
+    optimizations group flat input before they work on its layers.
   }];
 
   let dependentDialects = ["mlir::pbc::PBCDialect"];

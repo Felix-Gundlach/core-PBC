@@ -27,7 +27,6 @@
 #include <cstdint>
 #include <string>
 
-// Namespaces
 using namespace mlir;
 using pbc::harness::Program;
 using pbc::harness::Stage;
@@ -39,32 +38,14 @@ enum class EmitKind : uint8_t { Stdout, File, Dot, Json, Qasm };
 enum class Source : uint8_t { Bell, CliffordT, File };
 } // namespace
 
-// me code :)
 int main(int argc, char** argv) {
-  /*
-   * Command Line Options
-   */
-  llvm::cl::opt<Stage> lastStage(
-      "stage", llvm::cl::desc("The last stage to run"),
-      llvm::cl::values(
-          clEnumValN(Stage::QC, "qc", "Translate the qasm program to QC"),
-          clEnumValN(Stage::QCO, "qco", "Then convert QC to QCO (qc-to-qco)"),
-          clEnumValN(Stage::PBC, "pbc",
-                     "Then convert the Clifford+T gates to Pauli product "
-                     "rotations (qco-to-pbc, normalize-global-phases)"),
-          clEnumValN(Stage::Absorbed, "absorbed",
-                     "Then remove the Clifford rotations "
-                     "(pbc-absorb-clifford-rotations)"),
-          clEnumValN(Stage::Layers, "layers",
-                     "Then group the non-Clifford rotations into layers "
-                     "(pbc-group-layers)"),
-          clEnumValN(Stage::Reduced, "reduced",
-                     "Then merge the non-Clifford rotations within the "
-                     "layers (pbc-reduce-layers)"),
-          clEnumValN(Stage::MCR, "mcr",
-                     "Then merge the pi/8 rotations after exchanges by the "
-                     "multi-product commutation relation (pbc-mcr-merge)")),
-      llvm::cl::init(Stage::QC));
+  llvm::cl::opt<Stage> lastStage("stage",
+                                 llvm::cl::desc("The last stage to run"),
+                                 llvm::cl::init(Stage::QC));
+  for (auto [i, info] : llvm::enumerate(pbc::harness::STAGES)) {
+    lastStage.getParser().addLiteralOption(info.name, static_cast<Stage>(i),
+                                           info.description);
+  }
   llvm::cl::opt<Source> source(
       "program", llvm::cl::desc("The qasm program to translate"),
       llvm::cl::values(
@@ -103,7 +84,15 @@ int main(int argc, char** argv) {
                      "Write each stage that ran as an OpenQASM 3 gate circuit "
                      "to PBC_Harness/outputs/<stage>-output.qasm")));
   llvm::cl::opt<bool> simplify(
-      "simplify", llvm::cl::desc("Run canonicalize and CSE on the QC IR"),
+      "simplify",
+      llvm::cl::desc("Run canonicalize and CSE after the passes of each stage"),
+      llvm::cl::init(false));
+  llvm::cl::opt<bool> statistics(
+      "statistics",
+      llvm::cl::desc("Print the statistics of the passes of each stage to "
+                     "stderr. The counts are nonzero only in builds with "
+                     "LLVM_ENABLE_STATS, which needs NDEBUG undefined or "
+                     "LLVM_FORCE_ENABLE_STATS"),
       llvm::cl::init(false));
   llvm::cl::ParseCommandLineOptions(argc, argv, "PBC simple setup harness\n");
   // --input alone selects the file. A built-in program ignores --input, so a
@@ -128,25 +117,16 @@ int main(int argc, char** argv) {
       .qasm = llvm::is_contained(emitKinds, EmitKind::Qasm),
   };
 
-  /*
-   * Output preparation
-   */
   if (!pbc::harness::prepareOutputDirectory()) {
     return 1;
   }
 
-  /*
-   * Preparing Dialects
-   */
   DialectRegistry registry;
   pbc::harness::registerHarnessDialects(registry);
   MLIRContext context;
   context.appendDialectRegistry(registry);
   context.loadAllAvailableDialects();
 
-  /*
-   * Stages
-   */
   OwningOpRef<ModuleOp> moduleOp =
       readFile ? pbc::harness::translateFile(inputFile, &context)
                : pbc::harness::translateProgram(source == Source::CliffordT
@@ -154,26 +134,26 @@ int main(int argc, char** argv) {
                                                     : Program::Bell,
                                                 &context);
   if (!moduleOp) {
-    // been told errors go to the context, so I shouldn't need to do stuff here
+    // The translation reports its diagnostics through the context.
     return 1;
   }
 
   auto afterStage = [&](ModuleOp stageModule, Stage stage) {
-    if ((stage == Stage::Layers || stage == Stage::Reduced ||
-         stage == Stage::MCR) &&
+    if (pbc::harness::stageInfo(stage).layered &&
         !pbc::harness::printLayerSummaries(stageModule)) {
       return failure();
     }
     return success(pbc::harness::writeOutputs(stageModule, stage, outputKinds));
   };
-  if (failed(pbc::harness::runStages(*moduleOp, lastStage, simplify,
+  const pbc::harness::StageOptions stageOptions{
+      .simplify = simplify,
+      .statistics = statistics,
+  };
+  if (failed(pbc::harness::runStages(*moduleOp, lastStage, stageOptions,
                                      afterStage))) {
     return 1;
   }
 
-  /*
-   * Output MLIR
-   */
   if (emitStdout) {
     moduleOp->print(llvm::outs());
   }

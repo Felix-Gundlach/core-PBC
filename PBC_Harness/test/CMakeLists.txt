@@ -10,12 +10,15 @@ set(pbc_test_target pbc-harness-unittests)
 add_executable(
   ${pbc_test_target}
   OutcomeSimulator.cpp
+  PBCTestSupport.cpp
   test_pbc_circuit_json.cpp
   test_pbc_clifford_absorption.cpp
   test_pbc_ir.cpp
   test_pbc_layer_reduction.cpp
   test_pbc_layers.cpp
-  test_pbc_mcr.cpp
+  test_pbc_mcr_merge.cpp
+  test_pbc_mcr_rewrites.cpp
+  test_pbc_mcr_sweep.cpp
   test_pbc_normal_form.cpp
   test_pbc_to_qco.cpp
   test_qco_to_pbc.cpp)

@@ -10,8 +10,13 @@
 
 #pragma once
 
+#include "IR/PBCOps.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/Support/LogicalResult.h"
+
+#include "llvm/ADT/SmallVector.h"
 
 namespace mlir::pbc {
 
@@ -54,9 +59,9 @@ namespace mlir::pbc {
 /// Check that every function under @p root is in layered normal form.
 ///
 /// Layered normal form is the contract between the passes that work on the
-/// layers of a function: `pbc-group-layers` produces it, and
-/// `pbc-reduce-layers` and `pbc-mcr-merge` change the layers in place and keep
-/// it. A function body is in layered normal form if:
+/// layers of a function: `pbc-group-layers` produces it, and the layer
+/// optimizations change the layers in place and keep it. A function body is in
+/// layered normal form if:
 ///
 /// 1. it is in PBC normal form (`verifyNormalForm`);
 /// 2. every `pbc.ppr` is a member of a `pbc.layer` directly in the body;
@@ -80,5 +85,30 @@ namespace mlir::pbc {
 ///             or a function.
 /// \returns Success if every function is in layered normal form.
 [[nodiscard]] LogicalResult verifyLayeredNormalForm(Operation* root);
+
+/// The `pbc.layer` operations directly in a function body, as
+/// `scanBodyLayers` finds them.
+struct BodyLayers {
+  /// The layers in block order, up to the first violation.
+  SmallVector<LayerOp> layers;
+  /// The first operation that breaks rule 2 or 3 of layered normal form
+  /// (`verifyLayeredNormalForm`): a `pbc.ppr` directly in the body, or an
+  /// operation between two layers. Null if there is none.
+  Operation* violation = nullptr;
+  /// The layer after `violation` if it lies between two layers, else null.
+  LayerOp nextLayer;
+};
+
+/// Scans the body of @p func in block order for its layers and for the first
+/// violation of rules 2 and 3 of layered normal form.
+///
+/// The scan stops at the first `pbc.ppr` directly in the body, or at the
+/// first layer that does not directly follow the previous layer. It does not
+/// check the members of the layers or any other rule, and it does not report
+/// a diagnostic. The cost is linear in the number of operations of the body.
+///
+/// \param func A function with one block, or a declaration, which has no
+///             layers.
+[[nodiscard]] BodyLayers scanBodyLayers(func::FuncOp func);
 
 } // namespace mlir::pbc

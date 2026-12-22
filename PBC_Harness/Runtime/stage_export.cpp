@@ -97,7 +97,7 @@ StageExport exportStage(StringRef qasm, StringRef stage, bool simplify) {
     return exportFailure("cannot translate the OpenQASM program to QC",
                          diagnostics);
   }
-  if (failed(runStages(*moduleOp, *lastStage, simplify,
+  if (failed(runStages(*moduleOp, *lastStage, {.simplify = simplify},
                        [](ModuleOp, Stage) { return success(); }))) {
     return exportFailure(("cannot run the stages up to " + info.name).str(),
                          diagnostics);

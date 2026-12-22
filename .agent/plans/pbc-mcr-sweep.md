@@ -29,12 +29,12 @@ of [pbc-mcr-merge.md](pbc-mcr-merge.md)) can use the paper's own schedule.
 
 | Path                                            | Contents                                                                                            |
 | ----------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `PBC_Harness/Transforms/MCRSweep.{h,cpp}`       | `MCRSweepOptions`, `MCRSweepCounts`, `runMCRSweep`, `padMCRSweepLayers`, `sweepWithMCR`, the pass   |
-| `PBC_Harness/Transforms/MCRMerge.{h,cpp}`       | `matchMCRExchange`, `findMCRExchange`, `applyMCRExchange`, `MCRExchangePlacement`; one window order |
+| `PBC_Harness/Transforms/MCRSweep.{h,cpp}`       | `applyMCRExchange`, `runMCRSweep`, `padMCRSweepLayers`, `sweepWithMCR`, their types, the pass       |
+| `PBC_Harness/Transforms/MCRWindows.{h,cpp}`     | `matchMCRExchange`, `findMCRExchange`; one window order for both strategies                         |
 | `PBC_Harness/Transforms/ReduceLayers.{h,cpp}`   | `mergeToFixedPoint`, the merge-and-regroup loop of `pbc-reduce-layers`                              |
-| `PBC_Harness/Transforms/RotationMotion.{h,cpp}` | `transformRotationsOnCopy` lets a transform discard its copy                                        |
+| `PBC_Harness/Transforms/LayerEditing.{h,cpp}`   | `transformRotationsOnCopy` lets a transform discard its copy                                        |
 | `PBC_Harness/Transforms/Passes.td`              | Def `SweepWithMCR` (flag `pbc-mcr-sweep`), the reference for behavior, input, and failures          |
-| `PBC_Harness/test/test_pbc_mcr.cpp`             | Fixture `MCRSweepTest`, after `MCRMergeTest`, which reuses its program builders and oracle          |
+| `PBC_Harness/test/test_pbc_mcr_sweep.cpp`       | Fixture `MCRSweepTest`; program builders and oracle in `PBCTestSupport.h`                           |
 | `PBC_Harness/LOCAL_BUILD.md`                    | One entry in the list of layer passes                                                               |
 
 Out of scope:
@@ -261,11 +261,11 @@ parts that the pass depends on, read at commit `4ab1e75`:
    - `sweepWithMCR(func, options) -> FailureOr<MCRSweepCounts>`: the pass for
      one function.
 
-   `MCRMerge.h` gains `matchMCRExchange`, `findMCRExchange`, `applyMCRExchange`,
-   and `MCRExchangePlacement`; they return or take an `MCRMergeStep` with an
-   empty `merges` list. `ReduceLayers.h` gains `mergeToFixedPoint`. The static
-   helpers in `MCRSweep.cpp` have names that are unique in the unity build of
-   `PBCHarnessTransforms`.
+   `MCRWindows.h` declares `matchMCRExchange` and `findMCRExchange`, and
+   `MCRSweep.h` declares `applyMCRExchange` and `MCRExchangePlacement`; they
+   return or take an `MCRWindow` with an empty `merges` list. `ReduceLayers.h`
+   gains `mergeToFixedPoint`. The static helpers in `MCRSweep.cpp` have names
+   that are unique in the unity build of `PBCHarnessTransforms`.
 
 9. **Input, output, and failure are those of `pbc-mcr-merge`.** The input is a
    function in layered normal form, or a flat function in PBC normal form that
@@ -376,7 +376,7 @@ The oracle and the checks of every result are those of
 rotation, and must give a structurally equal module, because the pass regroups
 first. The sweep count must stay within the bound of decisions 2 and 10.
 
-Cases in `PBC_Harness/test/test_pbc_mcr.cpp`, fixture `MCRSweepTest`:
+Cases in `PBC_Harness/test/test_pbc_mcr_sweep.cpp`, fixture `MCRSweepTest`:
 
 1. **Fig. 6, one StandardMCR sweep** (`StandardSweepGuardsMergeOfFig6`). On the
    fixed-point layers `{XX, YY}, {XY, YX}, {XX, YY}, {XY, YX}`,
@@ -415,7 +415,7 @@ Padding (decision 10):
    `makeMCRPaddingRotations`, the program that padded steps of `pbc-mcr-merge`
    lower, does not serve: its useful pair is in a layer of three rotations,
    which the authors do not pad, and padding leaves it at 8 rotations. The test
-   uses a program built from Section III.C, `XZ, YY, XX, XY, YX, XX` on two
+   uses a program built from Section III.3, `XZ, YY, XX, XY, YX, XX` on two
    qubits, with T layers `{XZ, YY} {XX} {XY, YX} {XX}` and no window. Without
    padding, all 6 rotations stay. With `padding-attempts=3`, through the library
    and the pass, the first StandardMCR sweep exchanges `XX` and the pad with
@@ -509,7 +509,7 @@ pre-commit hooks pass on the changed files (see the harness lint notes in
 - Y. Mori, H. Hakoshima, and K. Fujii, "Nontrivial multi-product commutation
   relation toward reducing T-count in sequential Pauli-based computation",
   [arXiv:2509.20052](https://arxiv.org/abs/2509.20052) v3 (1 June 2026):
-  Algorithms 1 and 2, Section III.C, Figs. 6 to 9, Tables I and II.
+  Algorithms 1 and 2, Section III.3, Figs. 6 to 9, Tables I and II.
 - Authors' implementation:
   [github.com/yforest-osaka/mcr](https://github.com/yforest-osaka/mcr), commit
   `4ab1e75`, `mcr/mcr_optimize.py` (`mcr_swap`, `three_layer_nontrivial_swap`,

@@ -18,8 +18,8 @@
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
 #include "Transforms/CliffordAbsorption.h"
+#include "Transforms/LayerEditing.h"
 #include "Transforms/Passes.h"
-#include "Transforms/RotationMotion.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h" // IWYU pragma: keep
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -45,9 +45,12 @@
 #include <utility>
 
 namespace mlir::pbc {
-
 #define GEN_PASS_DEF_REDUCELAYERS
 #include "Transforms/Passes.h.inc"
+} // namespace mlir::pbc
+
+using namespace mlir;
+using namespace mlir::pbc;
 
 //===----------------------------------------------------------------------===//
 // Merge arithmetic
@@ -58,7 +61,7 @@ namespace mlir::pbc {
 // gives the rotation `d·π/2^k` with `d = 2 − (n mod 4)`, which is the
 // non-adjacent form of `n`, cut off at `k = 3`. The rest is `m·π/4` with
 // `0 ≤ m ≤ 8`.
-AngleSum sumAngles(ArrayRef<PPROp> members) {
+AngleSum mlir::pbc::sumAngles(ArrayRef<PPROp> members) {
   uint64_t largest = 2;
   for (PPROp member : members) {
     largest = std::max(largest, member.getAngleExponent());
@@ -122,30 +125,26 @@ AngleSum sumAngles(ArrayRef<PPROp> members) {
 /// reaches its end through measurements and non-Clifford rotations.
 static bool canAbsorbOnQubits(PPROp rotation) {
   return llvm::all_of(
-      llvm::zip_equal(rotation.getQubitsOut(),
-                      rotation.getPaulis().getAsValueRange<PauliAttr, Pauli>()),
+      llvm::zip_equal(rotation.getQubitsOut(), rotation.getLetters()),
       [](auto pair) {
         auto [qubit, pauli] = pair;
         return pauli == Pauli::I || reachesQubitEnd(qubit);
       });
 }
 
-PPROp mergeRotationGroup(ArrayRef<PPROp> members, const AngleSum& sum,
-                         RewriterBase& rewriter) {
+PPROp mlir::pbc::mergeRotationGroup(ArrayRef<PPROp> members,
+                                    const AngleSum& sum,
+                                    RewriterBase& rewriter) {
   assert(members.size() >= 2 && "a merge needs two rotations");
   assert(llvm::all_of(members,
                       [](PPROp member) {
-                        Operation* parent = member->getParentOp();
-                        return isa<func::FuncOp>(isa<LayerOp>(parent)
-                                                     ? parent->getParentOp()
-                                                     : parent);
+                        return getFunctionLevelOp(member) != nullptr;
                       }) &&
          "each member is in a function body or in a layer body there");
   PPROp first = members.front();
   const Location loc = rewriter.getFusedLoc(llvm::map_to_vector(
       members, [](PPROp member) { return member.getLoc(); }));
-  SmallVector<Pauli> letters =
-      llvm::to_vector(first.getPaulis().getAsValueRange<PauliAttr, Pauli>());
+  SmallVector<Pauli> letters = llvm::to_vector(first.getLetters());
   SmallVector<Value> qubits(first.getQubitsIn());
   const OpBuilder::InsertionGuard guard(rewriter);
   rewriter.setInsertionPoint(first);
@@ -172,8 +171,9 @@ PPROp mergeRotationGroup(ArrayRef<PPROp> members, const AngleSum& sum,
   return clifford;
 }
 
-LogicalResult mergeWithinLayers(func::FuncOp func, RewriterBase& rewriter,
-                                LayerReductionCounts& counts) {
+LogicalResult mlir::pbc::mergeWithinLayers(func::FuncOp func,
+                                           RewriterBase& rewriter,
+                                           LayerReductionCounts& counts) {
   bool negates = false;
   bool merged = false;
   while (true) {
@@ -231,8 +231,9 @@ LogicalResult mergeWithinLayers(func::FuncOp func, RewriterBase& rewriter,
   return success();
 }
 
-LogicalResult mergeToFixedPoint(func::FuncOp func, RewriterBase& rewriter,
-                                LayerReductionCounts& counts) {
+LogicalResult mlir::pbc::mergeToFixedPoint(func::FuncOp func,
+                                           RewriterBase& rewriter,
+                                           LayerReductionCounts& counts) {
   // Merge within the layers of the IR, and regroup only when no merge
   // applies. Each merge removes a non-Clifford rotation, and a regroup that
   // changes the IR follows a merge, except for the first one, so the loop
@@ -256,35 +257,14 @@ LogicalResult mergeToFixedPoint(func::FuncOp func, RewriterBase& rewriter,
 /// a step fails.
 static LogicalResult reduce(func::FuncOp func, LayerReductionCounts& counts) {
   IRRewriter rewriter(func.getContext());
-  auto grouped = ensureLayeredNormalForm(func, rewriter);
-  if (failed(grouped)) {
+  if (failed(beginLayerOptimization(func, rewriter, counts)) ||
+      failed(mergeToFixedPoint(func, rewriter, counts))) {
     return failure();
   }
-  counts.numRegroups = *grouped ? 1 : 0;
-  // Grouping changes neither the rotations nor their fixed point.
-  auto before = computeRotationLayering(func);
-  if (failed(before)) {
-    return failure();
-  }
-  counts.numRotationsBefore = before->rotations.size();
-  counts.numLayersBefore = before->layers.size();
-
-  if (failed(mergeToFixedPoint(func, rewriter, counts))) {
-    return failure();
-  }
-
-  auto after = computeRotationLayering(func, LayeringKind::Explicit);
-  if (failed(after)) {
-    return failure();
-  }
-  counts.numRotationsAfter = after->rotations.size();
-  counts.numLayersAfter = after->layers.size();
-  assert(succeeded(verifyLayeredNormalForm(func)) &&
-         "the result is in layered normal form");
-  return success();
+  return endLayerOptimization(func, counts);
 }
 
-FailureOr<LayerReductionCounts> reduceLayers(func::FuncOp func) {
+FailureOr<LayerReductionCounts> mlir::pbc::reduceLayers(func::FuncOp func) {
   LayerReductionCounts counts;
   if (failed(transformRotationsOnCopy(
           func, [&](func::FuncOp copy) -> FailureOr<bool> {
@@ -304,19 +284,15 @@ FailureOr<LayerReductionCounts> reduceLayers(func::FuncOp func) {
 
 namespace {
 
-struct ReduceLayers final : impl::ReduceLayersBase<ReduceLayers> {
+struct ReduceLayers final : pbc::impl::ReduceLayersBase<ReduceLayers> {
   using ReduceLayersBase::ReduceLayersBase;
 
 protected:
   void runOnOperation() override {
-    SmallVector<func::FuncOp> functions;
-    getOperation().walk([&](func::FuncOp func) { functions.push_back(func); });
-    bool succeededAll = true;
-    for (func::FuncOp func : functions) {
+    auto reduceFunction = [&](func::FuncOp func) -> LogicalResult {
       auto counts = reduceLayers(func);
       if (failed(counts)) {
-        succeededAll = false;
-        continue;
+        return failure();
       }
       numRotationsBefore += counts->numRotationsBefore;
       numRotationsAfter += counts->numRotationsAfter;
@@ -325,13 +301,12 @@ protected:
       numMerges += counts->numMerges;
       numSkippedMerges += counts->numSkippedMerges;
       numRegroups += counts->numRegroups;
-    }
-    if (!succeededAll) {
+      return success();
+    };
+    if (failed(transformEachFunction(getOperation(), reduceFunction))) {
       signalPassFailure();
     }
   }
 };
 
 } // namespace
-
-} // namespace mlir::pbc

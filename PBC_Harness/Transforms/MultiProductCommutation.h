@@ -44,6 +44,19 @@
 
 namespace mlir::pbc {
 
+/// Returns the sign `σ` of the relation `D = σ·ABC` for the signed axes of
+/// four rotations.
+///
+/// For the signs `s_A`, `s_B`, `s_C`, and `s_D` of the rotations, `σ` is
+/// `s_D·s·s_A·s_B·s_C`, where `s` is the sign of `d = s·abc` for the unsigned
+/// products.
+///
+/// \param productSign The sign `s`, as `getMultiProductSign` returns it.
+/// \param rotations The rotations `A`, `B`, `C`, and `D`, in any order. Only
+///                  their signs count.
+[[nodiscard]] Sign getMultiProductRelationSign(Sign productSign,
+                                               ArrayRef<PPROp> rotations);
+
 /// The rotations that replace the window of an MCR rewrite.
 ///
 /// The rotations are contiguous in block order: first the Clifford rotation,

@@ -37,16 +37,16 @@ sweep schedule and identity padding, updating the products incrementally instead
 of reading them again for each step, hardware-aware splitting of layers, and
 measurement layers.
 
-| Path                                                         | Contents                                                                                       |
-| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `PBC_Harness/Analysis/Layering.{h,cpp}`                      | `LayeringKind`, `RotationLayering::layerOps`, and the explicit layering                        |
-| `PBC_Harness/Analysis/NormalForm.{h,cpp}`                    | `verifyLayeredNormalForm`                                                                      |
-| `PBC_Harness/Transforms/RotationMotion.{h,cpp}`              | `regroupLayers`, `ensureLayeredNormalForm`, `rebuildLayer`, and `pruneLayers`                  |
-| `PBC_Harness/Transforms/ReduceLayers.{h,cpp}`                | `mergeWithinLayers`, `mergeRotationGroup` across blocks, and the loop of `pbc-reduce-layers`   |
-| `PBC_Harness/Transforms/MCRMerge.{h,cpp}`                    | The layered `applyMCRMergeStep` and the loop of `pbc-mcr-merge`                                |
-| `PBC_Harness/Transforms/Passes.td`, `IR/PBCOps.td`           | The pass descriptions and the `pbc.layer` description, the reference for behavior and failures |
-| `PBC_Harness/Runtime/stages.h`, `simple_setup.cpp`           | The stage order, also in `Runtime/pipeline.cpp`, `Python/module.cpp`, and `LOCAL_BUILD.md`     |
-| `PBC_Harness/test/test_pbc_{layers,layer_reduction,mcr}.cpp` | The tests of [Validation](#validation)                                                         |
+| Path                                                               | Contents                                                                                       |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `PBC_Harness/Analysis/Layering.{h,cpp}`                            | `LayeringKind`, `RotationLayering::layerOps`, and the explicit layering                        |
+| `PBC_Harness/Analysis/NormalForm.{h,cpp}`                          | `verifyLayeredNormalForm`                                                                      |
+| `PBC_Harness/Transforms/LayerEditing.{h,cpp}`                      | `regroupLayers`, `ensureLayeredNormalForm`, `rebuildLayer`, and `pruneLayers`                  |
+| `PBC_Harness/Transforms/ReduceLayers.{h,cpp}`                      | `mergeWithinLayers`, `mergeRotationGroup` across blocks, and the loop of `pbc-reduce-layers`   |
+| `PBC_Harness/Transforms/MCRMerge.{h,cpp}`, `MCRWindows.{h,cpp}`    | The layered `applyMCRMergeStep` (`applyMCRWindow`) and the loop of `pbc-mcr-merge`             |
+| `PBC_Harness/Transforms/Passes.td`, `IR/PBCOps.td`                 | The pass descriptions and the `pbc.layer` description, the reference for behavior and failures |
+| `PBC_Harness/Runtime/stages.h`, `simple_setup.cpp`                 | The stage order, also in `Runtime/pipeline.cpp`, `Python/module.cpp`, and `LOCAL_BUILD.md`     |
+| `PBC_Harness/test/test_pbc_{layers,layer_reduction,mcr_merge}.cpp` | The tests of [Validation](#validation)                                                         |
 
 ## Background
 
@@ -314,7 +314,7 @@ same in a second run and under `pbc-group-layers`.
   `pbc-reduce-layers` rejects a `qtensor.extract` between two layers, which
   `pbc-group-layers` regroups.
 
-`PBC_Harness/test/test_pbc_mcr.cpp` (fixture `MCRMergeTest`):
+`PBC_Harness/test/test_pbc_mcr_merge.cpp` (fixture `MCRMergeTest`):
 
 - `runMergeWithMCR` runs every library case on flat input, on its fixed-point
   grouping, and on one layer per rotation; all three reach the same π/8 count.

@@ -14,6 +14,7 @@
 
 #include "Analysis/NormalForm.h"
 #include "IR/PBCDialect.h"
+#include "PBCTestSupport.h"
 #include "Support/IRVerification.h"
 
 #include "gtest/gtest.h"
@@ -47,13 +48,7 @@ struct NormalFormCase {
 
 class NormalFormTest : public testing::TestWithParam<NormalFormCase> {
 protected:
-  void SetUp() override {
-    DialectRegistry registry;
-    registry.insert<pbc::PBCDialect, qco::QCODialect, qtensor::QTensorDialect,
-                    arith::ArithDialect, func::FuncDialect, scf::SCFDialect>();
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
-  }
+  void SetUp() override { pbc::test::loadHarnessDialects(context); }
 
   /// Parses @p source and checks the preconditions of the normal-form check.
   OwningOpRef<ModuleOp> parseValid(StringRef source) {
