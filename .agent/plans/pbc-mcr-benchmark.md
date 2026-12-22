@@ -547,9 +547,9 @@ and all of them have the same T count, T depth, and pass statistics.
 - **One unexplained padded mismatch,** `with_swap/4/70.txt` (E2).
 - **Time growth of the harness passes.** Both passes are faster than the
   authors' code up to `n = 12`, but their time grows faster with the input (E5).
-  [pbc-mcr-performance.md](pbc-mcr-performance.md#later-improvements) lists the
-  remaining costs: the window search of `pbc-mcr-merge`, and the pairwise scan
-  of `regroupLayers`.
+  [pbc-mcr-performance.md](pbc-mcr-performance.md#limitations-and-follow-ups)
+  lists the remaining costs: the window search of `pbc-mcr-merge`, and the
+  pairwise scan of `regroupLayers`.
 - **Small programs.** `pbc-mcr-merge` stays above the optimum on 7 to 25 of the
   100 programs for each `n = 2, 3, 4`. Speculative padding would target these;
   the decision is open in [pbc-mcr-padding.md](pbc-mcr-padding.md). Running the

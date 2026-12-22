@@ -651,6 +651,135 @@ come from the `release` build, which keeps assertions (`-UNDEBUG` from LLVM's
 CMake) and LLVM statistics on; the authors' times from CPython. Compare them
 only with these limits in mind.
 
+## Performance
+
+The times of `Benchmark/mcr_comparison.py` vary by several percent or more on a
+desktop machine, and they do not say which function costs the time.
+`Benchmark/mcr_profile.py` counts the instructions of a pass instead, which
+repeat to about 1 in 10⁵, and runs single circuits for a profiler. It needs
+Linux, `perf`, and the module `_pbc_harness` (see
+[Verification](#verification)); callgrind and DHAT come with Valgrind. The
+target `pbc-harness-python` keeps the symbols of the module, so profilers can
+name its functions.
+
+To evaluate a change to a pass:
+
+1. **Record a baseline** before the change:
+
+   ```bash
+   .venv/bin/python -m PBC_Harness.Benchmark.mcr_profile count --output-dir <before>
+   ```
+
+2. **Find the cost,** if the change aims at performance. Look at the growth with
+   the input in `<before>/summary.md`, then
+   [profile single circuits](#profiling-one-circuit).
+3. **Change one thing,** build `pbc-harness-python`, and run the
+   [tests](#tests).
+4. **Compare:**
+
+   ```bash
+   .venv/bin/python -m PBC_Harness.Benchmark.mcr_profile count --baseline <before>
+   ```
+
+   The results must be identical unless the change is meant to alter them, and
+   the instruction count of a performance change must fall.
+5. **Confirm the time** of a performance change on an idle machine with the E5
+   command of `.agent/plans/pbc-mcr-benchmark.md`. Fewer instructions do not
+   prove less time: a change can add cache misses.
+6. **Record** the outcome of a performance change in
+   `.agent/plans/pbc-mcr-performance.md`: workload, revision, both numbers, and
+   limits.
+
+### Counting instructions
+
+`count` runs the first five published circuits with MCR-SWAP for `n = 6` to 9
+with `pbc-sweep`, `pbc-merge`, and `pbc-reduce`, which takes about 15 seconds.
+`--dataset`, `--qubits`, `--samples`, and `--variants` select other circuits and
+variants, as for `mcr_comparison.py`, but only the variants of the harness can
+run, and `published` means the circuits with MCR-SWAP. Give the same selection
+to the baseline and to the comparison. Generated circuits for `n = 10` to 12
+show the growth better; use them for performance work:
+
+```bash
+../mcr/.venv/bin/python -I PBC_Harness/Benchmark/mcr_authors.py generate \
+  --qubits <n> --samples 20 --seed 0 --swap with --output-dir <dataset>
+.venv/bin/python -m PBC_Harness.Benchmark.mcr_profile count --dataset <dataset>
+```
+
+Each run is a process of its own under `perf stat`, and several run at the same
+time. The count covers the call of `run_rotation_pipeline`, that is building the
+program, the passes, the checks, and the export, but not the start of Python.
+The output directory, by default `PBC_Harness/benchmark_runs/<UTC time>`, gets:
+
+- `counts.csv`: one row for each circuit and variant, with the number of input
+  rotations, the instructions, the T count, the T depth, the pass statistics, a
+  hash of the circuit JSON, and `status`, which is `ok` or the reason of a
+  failure.
+- `summary.md`: the means for each `n` and variant, and for each variant and
+  dataset the exponent `b` of the fit `instructions ≈ a·N^b`, where `N` is the
+  number of input rotations. With `--baseline`, also the comparison.
+- `manifest.json`: the command line, the revision and build settings of the
+  module, the versions of Python and `perf`, and the CPU model.
+
+The comparison lists each circuit whose T count, T depth, statistics, or circuit
+differs. A different circuit makes the exit status 1 unless
+`--allow-result-changes` is given. A higher cost does not, because it can be
+intended. The exit status is also 1 if a run fails, and 2 if `count` cannot
+start.
+
+A cost counts as changed from 1 %. The passes use hash tables with pointer keys,
+and a new build moves the addresses, so counts change a little without a real
+cause: moving the heap alone changed single circuits by up to 1.3 %. Trust the
+rows of the table, which add up several circuits, more than a single circuit,
+and treat a change of 1 to 2 % as uncertain. An edit of `mcr_profile.py` also
+moves the heap, so record a new baseline after it. Compare only runs from the
+same machine and toolchain; the comparison names differences in the CPU, Python,
+and the build settings.
+
+On WSL2, `/usr/bin/perf` is a wrapper that fails if no package matches the
+kernel. `count` takes the first program that works of `--perf`, or else of
+`perf` on `PATH` and the newest `/usr/lib/linux-tools/*/perf`. The manifest
+records the one it used; that is `<perf>` below.
+
+### Profiling one circuit
+
+`run` runs one variant on one circuit file `<circuit>`, such as
+`../mcr/mcr_compiler/circuit_data/with_swap/9/1.txt`, and prints the results as
+JSON. `--repeat` repeats the run for more samples. Choose the tool by the
+question:
+
+```bash
+# Own cost of each function, for large circuits
+<perf> record -F 999 -o perf.data .venv/bin/python -m \
+  PBC_Harness.Benchmark.mcr_profile run <circuit> --variant pbc-merge
+<perf> report -i perf.data --no-children
+
+# Callers, call counts, and inclusive cost, for n up to about 10
+PYTHONMALLOC=malloc valgrind --tool=callgrind --callgrind-out-file=callgrind.out \
+  --toggle-collect='mlir::PassManager::run(*' .venv/bin/python -m \
+  PBC_Harness.Benchmark.mcr_profile run <circuit> --variant pbc-merge
+kcachegrind callgrind.out
+
+# Allocations; open the file in Valgrind's dh_view.html
+PYTHONMALLOC=malloc valgrind --tool=dhat --dhat-out-file=dhat.json .venv/bin/python -m \
+  PBC_Harness.Benchmark.mcr_profile run <circuit> --variant pbc-merge
+```
+
+`perf` cannot follow the calls in this module, so use it only for the own cost.
+Its report and that of DHAT include the start of Python, with libraries such as
+OpenBLAS that Qiskit loads; callgrind collects only the pass run. For `n = 6`,
+callgrind takes about half a minute and DHAT about one minute.
+
+To read a profile:
+
+- A high share alone is not a defect. Look for work that repeats without need: a
+  call count that grows with the number of steps although its input barely
+  changes, or a computed field that no caller reads.
+- Check whether an expensive call sits inside an `assert`. The release build has
+  assertions on, so their cost is part of every number.
+- Before writing the full change, estimate its gain with a prototype that skips
+  the suspected work.
+
 ## Tests
 
 `pbc-simple-setup` registers the dialect and runs the passes in its `absorbed`,
@@ -670,7 +799,8 @@ build/release/PBC_Harness/test/pbc-harness-unittests --gtest_filter='*Layer*'
 ```
 
 The tests of `pbc_to_qiskit.py`, of the module `_pbc_harness`, of the
-verification helpers, and of the MCR benchmark driver use pytest:
+verification helpers, of the MCR benchmark driver, and of the instruction counts
+use pytest:
 
 ```bash
 .venv/bin/python -m pytest PBC_Harness/test
@@ -682,6 +812,8 @@ module that exists but cannot be loaded, for example one built for another
 Python, fails the tests instead. These tests compare circuits with Qiskit only,
 because QCEC needs `uv` and can download packages. `test_mcr_benchmark.py` skips
 its pipeline tests in the same way; it does not need the authors' environment.
+`test_mcr_profile.py` skips its test of `count` also without a `perf` that can
+count instructions.
 
 ## Editor and lint setup
 

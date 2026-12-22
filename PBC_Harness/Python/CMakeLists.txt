@@ -28,7 +28,9 @@ if(NOT BUILD_MQT_CORE_BINDINGS)
   find_package(nanobind CONFIG REQUIRED)
 endif()
 
-nanobind_add_module(pbc-harness-python NB_STATIC module.cpp)
+# NOSTRIP keeps the symbols, which nanobind removes from release modules, so that profilers can name
+# the functions of the harness.
+nanobind_add_module(pbc-harness-python NB_STATIC NOSTRIP module.cpp)
 set_target_properties(pbc-harness-python PROPERTIES OUTPUT_NAME _pbc_harness)
 target_link_libraries(pbc-harness-python PRIVATE PBCHarnessRuntime MQT::ProjectOptions)
 
