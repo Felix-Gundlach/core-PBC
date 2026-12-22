@@ -38,11 +38,11 @@ can choose the steps in another way.
 | `PBC_Harness/Transforms/Passes.td`            | The description of `pbc-mcr-merge` (def `MergeWithMCR`), the reference for its behavior, input, and failures                      |
 | `PBC_Harness/test/test_pbc_mcr_merge.cpp`     | The tests of the step and the pass (fixture `MCRMergeTest`)                                                                       |
 
-`pbc-simple-setup` runs the pass in its last stage, `mcr`, after `reduced`.
-[pbc-mcr-padding.md](pbc-mcr-padding.md) later added identity padding as a third
-kind of step (`rewrites=padded`, off by default). Out of scope: the paper's
-sweep schedule, steps that pay off only after several exchanges, rotations with
-`k ≠ 3`, and functions that return qubits (decision 6). The
+`pbc-simple-setup` runs the pass in its last stage, `mcr-merge`, after
+`reduced`. [pbc-mcr-padding.md](pbc-mcr-padding.md) later added identity padding
+as a third kind of step (`rewrites=padded`, off by default). Out of scope: the
+paper's sweep schedule, steps that pay off only after several exchanges,
+rotations with `k ≠ 3`, and functions that return qubits (decision 6). The
 [follow-ups](#limitations-and-follow-ups) describe these.
 
 ## Background

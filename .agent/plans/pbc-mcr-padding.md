@@ -45,8 +45,8 @@ failures.
 Out of scope: speculative padding (follow-up 1), padding for EndpointMCR windows
 (EndpointMCR already is padding, see
 [Background](#endpointmcr-is-a-padded-standardmcr)), rotations with `k ≠ 3` in
-steps, and a new `pbc-simple-setup` stage or flag. The `mcr` stage keeps the
-default options, so its output does not change.
+steps, and a new `pbc-simple-setup` stage or flag. The `mcr-merge` stage keeps
+the default options, so its output does not change.
 
 ## Background
 
@@ -388,9 +388,9 @@ resolve; the benchmark comparison is the deferred Table 1 comparison of
    as its option `padding-attempts`
    ([pbc-mcr-sweep.md](pbc-mcr-sweep.md#decisions), decision 10), whose schedule
    it fits.
-2. **Default of `rewrites`.** It stays `standard,endpoint`, so the `mcr` stage
-   of `pbc-simple-setup` keeps its output. Switching the default to include
-   `padded` is a one-line change once the comparison exists.
+2. **Default of `rewrites`.** It stays `standard,endpoint`, so the `mcr-merge`
+   stage of `pbc-simple-setup` keeps its output. Switching the default to
+   include `padded` is a one-line change once the comparison exists.
 3. **Other angles.** Steps use only π/8 rotations. The rewrite supports `k ≥ 3`;
    steps with other exponents need the merge checks described in
    [pbc-mcr-merge.md](pbc-mcr-merge.md#limitations-and-follow-ups).

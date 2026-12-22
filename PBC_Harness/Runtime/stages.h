@@ -24,7 +24,15 @@ namespace mlir::pbc::harness {
 ///
 /// The stages run in this order. Each stage starts from the IR of the stage
 /// before it. The value of a stage is its index in `STAGES`.
-enum class Stage : uint8_t { QC, QCO, PBC, Absorbed, Layers, Reduced, MCR };
+enum class Stage : uint8_t {
+  QC,
+  QCO,
+  PBC,
+  Absorbed,
+  Layers,
+  Reduced,
+  MCRMerge
+};
 
 /// The name, description, and outputs of a stage.
 struct StageInfo {
@@ -82,7 +90,7 @@ inline constexpr auto STAGES = std::to_array<StageInfo>({
         .layered = true,
     },
     {
-        .name = "mcr",
+        .name = "mcr-merge",
         .dialect = "pbc",
         .description = "Then merge the pi/8 rotations after exchanges by the "
                        "multi-product commutation relation (pbc-mcr-merge)",

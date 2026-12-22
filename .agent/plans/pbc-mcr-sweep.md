@@ -498,12 +498,12 @@ pre-commit hooks pass on the changed files (see the harness lint notes in
   of the default is open; the authors' benchmark lets the number grow with the
   qubit count.
 - **Harness stage.** `pbc-simple-setup` runs `pbc-mcr-merge` in its last stage,
-  `mcr`, and has no stage for `pbc-mcr-sweep`. The stages run in a line, so a
-  stage after `mcr` would sweep the output of `pbc-mcr-merge` and not compare
-  the two. When the comparison needs runs on the harness inputs, an option
-  `--mcr-strategy=merge|sweep` that selects the pass of the `mcr` stage fits
-  best; a stage `mcr-sweep` that starts from `reduced` would break the rule that
-  each stage starts from the one before it.
+  `mcr-merge`, and has no stage for `pbc-mcr-sweep`. The stages run in a line,
+  so a stage after `mcr-merge` would sweep the output of `pbc-mcr-merge` and not
+  compare the two. When the comparison needs runs on the harness inputs, an
+  option `--mcr-strategy=merge|sweep` that selects the pass of the `mcr-merge`
+  stage fits best; a stage `mcr-sweep` that starts from `reduced` would break
+  the rule that each stage starts from the one before it.
 - **The early end of the padded schedule** (decision 10) has no case. If the
   padded schedule always runs all its rounds, every test still passes. A case
   needs a program in which the first padded round does not drop below the padded

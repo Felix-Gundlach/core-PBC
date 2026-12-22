@@ -20,7 +20,7 @@ cannot install QCEC, the verdict reports this and Qiskit decides alone.
 
 A circuit that measures a qubit before a later operation on it has no unitary
 part, so the comparison does not apply to it. The ``absorbed``, ``layers``,
-``reduced``, and ``mcr`` stages of the harness are such circuits: they keep the
+``reduced``, and ``mcr-merge`` stages of the harness are such circuits: they keep the
 outcome distribution of the program, not its unitary.
 
 :func:`equal_up_to_clifford` checks a weaker relation for lists of π/8

@@ -70,7 +70,7 @@ void addStagePasses(PassManager& pm, Stage stage, bool simplify) {
   case Stage::Reduced:
     pm.addPass(pbc::createReduceLayers());
     break;
-  case Stage::MCR:
+  case Stage::MCRMerge:
     pm.addPass(pbc::createMergeWithMCR());
     break;
   }

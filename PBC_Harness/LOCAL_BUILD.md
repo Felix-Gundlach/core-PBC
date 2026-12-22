@@ -45,7 +45,7 @@ the stage before it:
 | `absorbed`     | `pbc-absorb-clifford-rotations`         | `absorbed`  |
 | `layers`       | `pbc-group-layers`                      | `layers`    |
 | `reduced`      | `pbc-reduce-layers`                     | `reduced`   |
-| `mcr`          | `pbc-mcr-merge`                         | `mcr`       |
+| `mcr-merge`    | `pbc-mcr-merge`                         | `mcr-merge` |
 
 `--simplify` adds canonicalize and CSE after the passes of every stage, also
 after the `qc` stage, which has no pass of its own. `--statistics` prints the
@@ -64,10 +64,10 @@ undefined, as in the `release` preset, or that `LLVM_FORCE_ENABLE_STATS` is set.
 | `qasm`             | Each stage that ran as an OpenQASM 3 gate circuit in `outputs/<stem>-output.qasm`    |
 
 `<dialect>` is `qc`, `qco`, or `pbc`; the `absorbed`, `layers`, `reduced`, and
-`mcr` stages write `<stem>-output.pbc.mlir`. The `layers`, `reduced`, and `mcr`
-stages also print the counts of `pbc::summarizeLayers` for each function to
-stderr, so stdout keeps only the IR. `json` writes nothing for the `qc` and
-`qco` stages; see [Qiskit circuits](#qiskit-circuits) and
+`mcr-merge` stages write `<stem>-output.pbc.mlir`. The `layers`, `reduced`, and
+`mcr-merge` stages also print the counts of `pbc::summarizeLayers` for each
+function to stderr, so stdout keeps only the IR. `json` writes nothing for the
+`qc` and `qco` stages; see [Qiskit circuits](#qiskit-circuits) and
 [OpenQASM circuits](#openqasm-circuits). Before the first stage, the harness
 deletes the `.mlir`, `.dot`, `.png`, `.pbc.json`, and `.qasm` files of all
 stages, so `outputs` contains only the files of the current run. If a stage
@@ -80,8 +80,8 @@ it under `gdb` with `--simplify --emit=stdout,file,dot`, and then run the task
 `pbc: render op graphs`:
 
 - `pbc-simple-setup (all stages)` runs all stages on the Bell program
-  (`--program=bell --stage=mcr`), so `outputs` then contains the `.mlir` file
-  and the `.png` graph of each of the seven stages.
+  (`--program=bell --stage=mcr-merge`), so `outputs` then contains the `.mlir`
+  file and the `.png` graph of each of the seven stages.
 - `pbc-simple-setup (pick program)` asks for the program (Bell pair, Clifford+T,
   or an OpenQASM file), then for the name of a file in `inputs` without `.qasm`
   (default `example`), and then for the last stage. It passes them as
@@ -278,9 +278,9 @@ naive partition of their order has three layers, and the `layers` stage groups
 them into two `pbc.layer` operations with four and two rotations. The two
 rotations on `q[0]` have equal axes and share the first layer, so the `reduced`
 stage merges them and absorbs the π/4 sum into the measurements, which leaves
-four rotations in two layers. The `mcr` stage finds no MCR merge step in these
-four rotations and keeps them. The Bell program has no T gate, so its `layers`,
-`reduced`, and `mcr` stages contain no rotation.
+four rotations in two layers. The `mcr-merge` stage finds no MCR merge step in
+these four rotations and keeps them. The Bell program has no T gate, so its
+`layers`, `reduced`, and `mcr-merge` stages contain no rotation.
 
 ## Qiskit circuits
 
@@ -323,8 +323,8 @@ shows `R_XZ` with `q[1]` as argument 0. Qiskit reduces the global phase modulo
 For the `clifford-t` program, the circuit of the `pbc` stage without its
 measurements has the same `Operator`, including global phase, as the input
 program without its measurements. The summary of the `layers` stage reports six
-π/8 rotations in two layers, and those of the `reduced` and `mcr` stages report
-four in two layers.
+π/8 rotations in two layers, and those of the `reduced` and `mcr-merge` stages
+report four in two layers.
 
 ## OpenQASM circuits
 
@@ -351,8 +351,9 @@ module. For a PBC stage, the copy runs `pbc-inline-layers`, `pbc-to-qco`, and
 `normalize-global-phases`; every stage after `qc` then runs `qco-to-qc`, and
 `qc::translateQCToOpenQASM3` writes `outputs/<stem>-output.qasm`. If a step
 fails, the harness reports the stage and exits with status 1. The lowered
-circuits are not optimized: in the `absorbed`, `layers`, `reduced`, and `mcr`
-stages, a measurement of `X` becomes `h`, `measure`, `h`, for example.
+circuits are not optimized: in the `absorbed`, `layers`, `reduced`, and
+`mcr-merge` stages, a measurement of `X` becomes `h`, `measure`, `h`, for
+example.
 
 Qiskit 2.6.2 cannot load the files unchanged with `qasm3.loads_experimental`,
 and the alternative importer `qasm3.loads` needs `qiskit_qasm3_import`, which
@@ -373,9 +374,10 @@ accepts both statements. `load_lowered_qasm` in
 
 For the `clifford-t` program, the circuits of all stages load this way. The
 `pbc` stage without its measurements has the `Operator` of the `qc` stage,
-including global phase. The `absorbed`, `layers`, `reduced`, and `mcr` stages
-measure in the middle of the circuit and change the unitary by design, but have
-the outcome distribution of the `qc` stage. Their T counts are 6, 6, 4, and 4.
+including global phase. The `absorbed`, `layers`, `reduced`, and `mcr-merge`
+stages measure in the middle of the circuit and change the unitary by design,
+but have the outcome distribution of the `qc` stage. Their T counts are 6, 6, 4,
+and 4.
 
 ## Verification
 
@@ -452,11 +454,12 @@ The pattern of failing pairs shows where a defect is, and the script prints it:
 | `reference/qasm` and `json/qasm`      | OpenQASM export: `pbc-to-qco`, `qco-to-qc`, or the translation to OpenQASM 3                  |
 
 Only the `pbc` stage keeps the unitary of the program. The `absorbed`, `layers`,
-`reduced`, and `mcr` stages measure in the middle of the circuit and keep only
-the outcome distribution, so `compare_circuits` raises `ValueError` for them.
-Programs with resets, classical control, or physical qubits such as `$0` fail in
-the harness, and the script reports its diagnostic. `Operator` needs memory that
-grows as `4^n` for `n` qubits, so keep the programs to about 12 qubits.
+`reduced`, and `mcr-merge` stages measure in the middle of the circuit and keep
+only the outcome distribution, so `compare_circuits` raises `ValueError` for
+them. Programs with resets, classical control, or physical qubits such as `$0`
+fail in the harness, and the script reports its diagnostic. `Operator` needs
+memory that grows as `4^n` for `n` qubits, so keep the programs to about 12
+qubits.
 
 ## Rotation pipelines
 
@@ -649,7 +652,7 @@ only with these limits in mind.
 ## Tests
 
 `pbc-simple-setup` registers the dialect and runs the passes in its `absorbed`,
-`layers`, `reduced`, and `mcr` stages. The unit tests need
+`layers`, `reduced`, and `mcr-merge` stages. The unit tests need
 `BUILD_MQT_CORE_TESTS`, which is on by default when MQT Core is the top-level
 project. Build and run them from the repository root:
 
