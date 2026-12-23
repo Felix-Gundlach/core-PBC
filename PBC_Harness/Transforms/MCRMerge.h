@@ -169,7 +169,8 @@ matchMCRMergeStep(const RotationLayering& layering, MCRRewrite rewrite,
 findMCRMergeStep(const RotationLayering& layering,
                  const MCRMergeOptions& options);
 
-/// Applies the MCR merge step @p step to the layers of @p func.
+/// Applies the MCR merge step @p step to the layers of @p func and updates
+/// @p layering.
 ///
 /// The step:
 ///
@@ -192,7 +193,10 @@ findMCRMergeStep(const RotationLayering& layering,
 /// 5. absorbs the Clifford rotation of a split and the Clifford rotations of
 ///    the merges (`absorbCliffordRotations`);
 /// 6. removes empty layers and the wires on which no member acts
-///    (`pruneLayers`).
+///    (`pruneLayers`): from all layers after an absorption, and otherwise only
+///    from the layers that the step changed;
+/// 7. updates @p layering from the changed layers, or computes it again after
+///    an absorption (`applyMCRWindow`).
 ///
 /// Each merge removes two π/8 rotations, so a step removes at least two,
 /// including the two of the pad of a padded step. The step keeps the
@@ -205,17 +209,20 @@ findMCRMergeStep(const RotationLayering& layering,
 ///             (`pbc::verifyLayeredNormalForm`).
 /// \param layering The explicit layering of @p func
 ///                 (`computeRotationLayering(func, LayeringKind::Explicit)`),
-///                 without a change to @p func since it was computed.
+///                 without a change to @p func since it was computed. On
+///                 success, it is the explicit layering of the changed
+///                 function, up to the wire numbers (`applyMCRWindow`).
 /// \param step A step that `matchMCRMergeStep` or `findMCRMergeStep`
 ///             returned for @p layering.
 /// \param rewriter The rewriter that makes and reports every change.
 /// \returns Failure, with a diagnostic, if a Clifford rotation cannot be
 ///          absorbed, for example because @p func returns its qubit. The
 ///          function is then changed and not in normal form, but it keeps the
-///          outcome distribution. Failure under the conditions above
-///          indicates a defect in the caller or in this function.
+///          outcome distribution. The layering is then not valid. Failure
+///          under the conditions above indicates a defect in the caller or in
+///          this function.
 [[nodiscard]] LogicalResult applyMCRMergeStep(func::FuncOp func,
-                                              const RotationLayering& layering,
+                                              RotationLayering& layering,
                                               const MCRWindow& step,
                                               RewriterBase& rewriter);
 

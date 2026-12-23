@@ -41,7 +41,6 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <optional>
 #include <utility>
 
@@ -113,76 +112,6 @@ static bool placeMCRExchangeRun(ArrayRef<MCRRunRotation> run,
   return !remainder.empty() && !joins;
 }
 
-/// Updates @p layering after an exchange without a split.
-///
-/// The exchange replaced the layers @p firstLayer to @p lastLayer of
-/// @p layering with @p numNewLayers layers that hold as many rotations. The
-/// function reads these layers from the IR. The other rotations of the old
-/// layers keep their handles and products.
-///
-/// \param firstOp The first new layer. The others directly follow it.
-/// \param step The window of the exchange, whose rotations are erased.
-/// \param run The result of the exchange, with products from @p layering.
-static void updateExchangedLayers(RotationLayering& layering,
-                                  unsigned firstLayer, unsigned lastLayer,
-                                  LayerOp firstOp, unsigned numNewLayers,
-                                  const MCRWindow& step,
-                                  ArrayRef<MCRRunRotation> run) {
-  // The handles of the window rotations are not valid, and a new rotation can
-  // have the address of an erased one, so the map must not contain them.
-  DenseMap<Operation*, const PauliString*> productOf;
-  for (unsigned layer = firstLayer; layer <= lastLayer; ++layer) {
-    for (const unsigned index : layering.layers[layer]) {
-      if (!llvm::is_contained(step.window, index)) {
-        productOf[layering.rotations[index]] = &layering.products[index];
-      }
-    }
-  }
-  for (const MCRRunRotation& item : run) {
-    productOf[item.rotation] = item.product;
-  }
-
-  // The rotations of consecutive layers have consecutive indices. The map
-  // points into the old products, so the new ones replace them at the end.
-  const unsigned begin = layering.layers[firstLayer].front();
-  const unsigned end = layering.layers[lastLayer].back() + 1;
-  SmallVector<PauliString> products;
-  SmallVector<SmallVector<unsigned>> layers;
-  SmallVector<LayerOp> layerOps;
-  unsigned index = begin;
-  Operation* op = firstOp;
-  for (unsigned layer = 0; layer < numNewLayers; ++layer) {
-    auto layerOp = cast<LayerOp>(op);
-    layerOps.push_back(layerOp);
-    layers.emplace_back();
-    for (PPROp member : layerOp.getMembers()) {
-      products.push_back(*productOf.at(member));
-      layering.rotations[index] = member;
-      layering.layerOf[index] = firstLayer + layer;
-      layers.back().push_back(index);
-      ++index;
-    }
-    op = op->getNextNode();
-  }
-  assert(index == end && "an exchange keeps the number of rotations");
-  llvm::move(products, layering.products.begin() + begin);
-
-  // The layers after the window keep their members and move back.
-  const unsigned numAdded = numNewLayers - (lastLayer - firstLayer + 1);
-  for (unsigned& layer :
-       MutableArrayRef<unsigned>(layering.layerOf).drop_front(end)) {
-    layer += numAdded;
-  }
-  auto replace = [&](auto& all, auto& replacement) {
-    auto* position =
-        all.erase(all.begin() + firstLayer, all.begin() + lastLayer + 1);
-    all.insert(position, std::make_move_iterator(replacement.begin()),
-               std::make_move_iterator(replacement.end()));
-  };
-  replace(layering.layers, layers);
-  replace(layering.layerOps, layerOps);
-}
-
 FailureOr<MCRExchangePlacement>
 mlir::pbc::applyMCRExchange(func::FuncOp func, RotationLayering& layering,
                             const MCRWindow& step, RewriterBase& rewriter) {
@@ -207,11 +136,9 @@ mlir::pbc::applyMCRExchange(func::FuncOp func, RotationLayering& layering,
   }
 
   bool remainderSeparate = false;
-  SmallVector<MCRRunRotation, 5> result;
   if (failed(applyMCRWindow(
           func, layering, step, rewriter, [&](ArrayRef<MCRRunRotation> run) {
             remainderSeparate = placeMCRExchangeRun(run, remainder, rewriter);
-            result.assign(run.begin(), run.end());
           }))) {
     return failure();
   }
@@ -220,32 +147,11 @@ mlir::pbc::applyMCRExchange(func::FuncOp func, RotationLayering& layering,
   // the layer C', D' of StandardMCR or the layers D' and A', B' of
   // EndpointMCR. Placement adds only layers with members, and absorption and
   // `pruneLayers` remove none of them.
-  const MCRExchangePlacement placement{
+  return MCRExchangePlacement{
       .trailingLayer =
           firstLayer + (keepsFirstRest ? 1U : 0U) + (standard ? 1U : 2U),
       .remainderSeparate = remainderSeparate,
   };
-  if (step.splits) {
-    // The absorbed Clifford rotation conjugated later rotations.
-    auto updated = computeRotationLayering(func, LayeringKind::Explicit);
-    if (failed(updated)) {
-      return failure();
-    }
-    layering = std::move(*updated);
-    return placement;
-  }
-
-  // The last rotation of the result is in the trailing layer, and the new
-  // layers are consecutive.
-  Operation* firstOp = result.back().rotation->getParentOp();
-  for (unsigned layer = firstLayer; layer < placement.trailingLayer; ++layer) {
-    firstOp = firstOp->getPrevNode();
-  }
-  const unsigned numNewLayers =
-      placement.trailingLayer - firstLayer + (remainderSeparate ? 2 : 1);
-  updateExchangedLayers(layering, firstLayer, lastLayer, cast<LayerOp>(firstOp),
-                        numNewLayers, step, result);
-  return placement;
 }
 
 //===----------------------------------------------------------------------===//

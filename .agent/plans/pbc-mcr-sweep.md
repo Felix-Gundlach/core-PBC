@@ -226,7 +226,7 @@ parts that the pass depends on, read at commit `4ab1e75`:
    none of them, so the index follows from the layering before the exchange.
    Case 11 checks it against a new layering.
 
-   The function also updates its layering argument, so a sweep computes the
+   `applyMCRWindow` also updates the layering argument, so a sweep computes the
    layering once. An exchange without a split permutes the rotations of the
    window layers and changes signs. It changes no axis, no rotation outside
    these layers, and no number of rotations. So the function reads only the

@@ -1,13 +1,12 @@
 # Update the layering after a merge step, and number wires by operation
 
-Status: proposed. A prototype of both parts meets the acceptance criteria;
-nothing is implemented in the source tree. Builds on
-[pbc-mcr-performance.md](pbc-mcr-performance.md) (decisions 2 to 4) and assumes
-that these plans are implemented first:
+Status: in progress. Part 1 is implemented and validated locally. Part 2 is
+proposed; a prototype meets its acceptance criterion. Builds on
+[pbc-mcr-performance.md](pbc-mcr-performance.md) (decisions 2 to 4),
 [pbc-fixed-point-search.md](pbc-fixed-point-search.md),
 [pbc-regroup-reuse.md](pbc-regroup-reuse.md), and
 [pbc-mcr-lazy-partner-scan.md](pbc-mcr-lazy-partner-scan.md). All numbers below
-are relative to that state unless they name the base revision.
+are relative to the state with these plans unless they name the base revision.
 
 ## Goal and scope
 
@@ -19,16 +18,17 @@ Two independent parts, each with its own commit and criterion:
    rotation or layer instead of one for each value, which makes every layering
    cheaper.
 
-Circuits, statistics, printed IR, and diagnostics stay the same. Implement part
-1 first: it has most of the gain for merging. Part 2 is the only one that helps
-`pbc-mcr-sweep` and `pbc-reduce-layers`.
+Circuits, statistics, printed IR, and diagnostics stay the same. Part 1 comes
+first, because it has most of the gain for merging. Part 2 is the only one that
+helps `pbc-mcr-sweep` and `pbc-reduce-layers`.
 
 ## Problem
 
-After each step, `mergeWithinLayers` computes the explicit layering of the whole
-function and hashes every product in `findMergeGroups`, and `applyMCRWindow`
-prunes every layer. For a circuit with `n = 12` and 3 453 rotations, these are
-862 steps, and `mergeWithinLayers` takes 87 % of the instructions of the pass.
+Before part 1, `mergeWithinLayers` computed the explicit layering of the whole
+function after each step and hashed every product in `findMergeGroups`, and
+`applyMCRWindow` pruned every layer. For a circuit with `n = 12` and 3 453
+rotations, these are 862 steps, and `mergeWithinLayers` took 87 % of the
+instructions of the pass.
 
 A step changes few layers. In 11 810 runs on published, fresh, and random
 programs, 99.3 % of 349 000 merge steps leave no Clifford rotation, because the
@@ -61,8 +61,8 @@ maps with one entry for each qubit value.
      are the new layers. Prune them if the step has merges, collect them again,
      and call `updateMCRLayers`.
    - Otherwise absorb, prune the whole function, and compute the layering again,
-     as today. Absorption conjugates later rotations and can replace every later
-     layer.
+     as before. Absorption conjugates later rotations and can replace every
+     later layer.
 
 2. **`updateMCRLayers(layering, firstLayer, lastLayer, newLayers, window, run)`**
    is `updateExchangedLayers` from `MCRSweep.cpp`, moved to `MCRWindows.cpp` and
@@ -84,9 +84,9 @@ maps with one entry for each qubit value.
      or insert only the rest, so that an exchange, which keeps the number of
      rotations, does not move the later products.
 
-3. **`applyMCRExchange`** loses its own update: remove `updateExchangedLayers`,
-   the recomputation after a split, and the search for the first new layer. It
-   only computes the placement.
+3. **`applyMCRExchange`** has no update of its own and only computes the
+   placement. `updateExchangedLayers`, the recomputation after a split, and the
+   search for the first new layer are gone.
 
 4. **`mergeWithinLayers(func, layering, rewriter, counts)`** returns
    `LogicalResult`. `layering` is the explicit layering of `func` before the
@@ -97,31 +97,24 @@ maps with one entry for each qubit value.
 5. **`mergeWithMCR`** computes the layering before the loop and after each
    regroup that changes the IR, and passes it through the steps and merges.
 
-   Layered input can have empty layers and idle wires. Today the first step or
-   merge removes them from the whole function, and input without either keeps
-   them. A local step prunes only its own layers, so after the first step,
+   Layered input can have empty layers and idle wires. The first step or merge
+   removes them from the whole function, and input without either keeps them. A
+   local step prunes only its own layers, so after the first step,
    `mergeWithMCR` calls `pruneLayers(func)` and computes the layering again. No
    later change leaves a layer to prune outside its range.
 
 6. **`pruneLayers(ArrayRef<LayerOp>, rewriter)`** in `LayerEditing.{h,cpp}` is
-   the present loop; `pruneLayers(func, rewriter)` calls it for all layers.
+   the previous loop; `pruneLayers(func, rewriter)` calls it for all layers.
 
 7. **`findMergeGroups` compares small layers in pairs.** Skip a layer with at
    most eight members if no two of its products are equal. All other layers use
-   the present code, so there is one way to build the groups. The function still
-   reads all layers, which takes 4 % of the pass afterwards. Without this
+   the previous code, so there is one way to build the groups. The function
+   still reads all layers, which takes 4 % of the pass afterwards. Without this
    change, the hashing would dominate the pass.
 
 **Complexity.** A step without a Clifford rotation costs the size of the layers
 in its range, plus `O(N)` cheap index updates and moves of the later products (8
-% of the pass afterwards). A step with one costs as much as today.
-
-**Documentation.** `applyMCRWindow`, `applyMCRMergeStep`, `applyMCRExchange`,
-`mergeWithinLayers`: the contracts above. The note on wire numbers moves from
-`applyMCRExchange` to `applyMCRWindow`. Update `pbc-mcr-performance.md`
-(decisions 2 to 4 and the last follow-up), `pbc-mcr-merge.md` (decisions 8 and
-9), and the first follow-up of `pbc-layered-optimization.md`, which says that a
-merge step cannot update the layering.
+% of the pass afterwards). A step with one costs as much as before.
 
 ## Part 2: number wires by operation
 
@@ -211,9 +204,9 @@ first layer each time, takes 48 % of `pbc-merge`, and the rewrite and its layers
 
 - **A stale layering gives a wrong circuit, not a crash.** This is the main risk
   of part 1. The range must cover every changed layer. The tests below compare
-  the updated layering with a new one after each step.
+  the updated layering with a new one after each step and each exchange.
 - **A future rewrite or placement that changes a layer outside the range**
-  breaks the update. State in the contract of `applyMCRWindow` that `place`
+  breaks the update. The contract of `MCRPlacement` states that a placement
   changes only the layers of the window and, for a step with merges, their
   direct neighbours.
 - **`numWires` can stay larger than in a new layering** if a merge removes the
@@ -222,29 +215,33 @@ first layer each time, takes 48 % of `pbc-merge`, and the rewrite and its layers
 
 ## Tests
 
-- `runMCRStepsChecked` in `test_pbc_mcr_merge.cpp`: call the new signatures, and
-  compare the layering with `expectExplicitLayering` after each step too, not
-  only after `mergeWithinLayers`.
-- `MCRMergeTest.StepsKeepLayeredNormalForm`: add a program with partners several
-  layers before and after the window. No present test notices a range that
-  ignores a partner after the window. Rotations on three qubits, grouped with
-  `groupCommutingRuns`, StandardMCR only, eight rotations left:
-  `−XYI, IIZ, IIX, IYZ, XXI, YYI, XYI, YXI, IXZ, IIX, IIZ, −XXI`.
-- `MCRMergeTest.StepRemovesIdleWiresOfAllLayers`, new, for the pruning after the
+- `runMCRStepsChecked` in `test_pbc_mcr_merge.cpp` compares the layering with
+  `expectExplicitLayering` after each step too, not only after
+  `mergeWithinLayers`.
+- `MCRMergeTest.StepsKeepLayeredNormalForm` has two more programs, because no
+  other test notices a range that ignores a partner after the window or the
+  layer directly after it. Both have three qubits, are grouped with
+  `groupCommutingRuns`, and use StandardMCR only:
+  - partners several layers before and after the window, eight rotations left:
+    `−XYI, IIZ, IIX, IYZ, XXI, YYI, XYI, YXI, IXZ, IIX, IIZ, −XXI`;
+  - a partner only before the window, and a result that joins the layer after
+    the window, four rotations left: `−XYI, XXI, YYI, XYI, YXI, XXZ`.
+- `MCRMergeTest.StepRemovesIdleWiresOfAllLayers` covers the pruning after the
   first step: the program `−XY, XX, YY, XY, YX, ZI, XI, ZI, XI, ZI` on two
   qubits in its fixed-point layers, with and without a third qubit that passes
   through every layer. With StandardMCR only, both give one step, no split, no
-  regroup, and equal modules. `MCRSweepTest.SweepRemovesIdleWires` adds such a
-  wire in the same way; move that loop to `PBCTestSupport` and use it twice.
+  regroup, and equal modules. `addIdleWire` in `PBCTestSupport` adds such a
+  wire, also for `MCRSweepTest.SweepRemovesIdleWires`.
 - Part 2 needs no new test. The layer, normal form, and export tests cover the
   numbering, and `LayerTest.RejectsRotationInOtherRegion` the third item.
 
-With the prototype and these tests, the suite fails for each of these mutations:
-no pruning after the first step, no extension by the neighbours, a range that
-ignores the partners before or after the window, no shift of the later layer
-numbers or indices, a local update despite an absorption without a split, no
-pruning of the changed layers, no new layering after a regroup, no search for
-rotations in other regions, and no groups in small layers.
+The suite fails for each of these mutations of part 1: no pruning after the
+first step, no extension by the layer before or by the layer after the window, a
+range that ignores the partners before or after the window, no shift of the
+later layer numbers or indices, a local update despite an absorption without a
+split, no pruning of the changed layers, no new layering after a regroup, and no
+groups in small layers. For part 2, the prototype fails without the search for
+rotations in other regions.
 
 ## Validation
 
@@ -260,16 +257,22 @@ ctest --preset release -L pbc-harness
 Compare circuit JSON, statistics, layer counts, and printed IR with the last
 accepted state on the published, fresh, and random programs, after each part.
 
-Results of the prototype:
+Results of part 1:
 
-- Both parts together give identical outputs on all 11 810 such runs. Part 1
-  alone was compared on 2 170 of them, also without a difference.
+- Identical outputs on all 11 810 such runs.
 - A build that compares the layering after every `applyMCRWindow` with a new
-  one, up to a permutation of the wires, finds no difference in the same 11 810
-  runs: 218 642 exchanges and 346 452 merge steps with a local update.
-- All 268 C++ tests and the new one pass with both parts.
-- **Open:** the Python tests and `clang-tidy` did not run with the prototype,
-  and part 1 alone did not run the C++ tests.
+  one, up to a permutation of the wires, finds no difference in the same runs:
+  218 642 exchanges and 346 452 merge steps with a local update, and 19 287
+  rewrites with a new layering. The same check in the C++ tests with 1 500
+  instead of 30 random programs, which also start from other layers than the
+  fixed point, finds none either.
+- 270 C++ and 87 Python tests pass, and `clang-tidy` reports nothing in the
+  changed files.
+
+Results of the prototype of part 2, on top of part 1:
+
+- Identical outputs on the 11 810 runs, and all C++ tests pass.
+- **Open:** the Python tests and `clang-tidy` did not run with it.
 
 ## Acceptance criteria
 
@@ -277,6 +280,7 @@ With identical results on all compared runs, on the five `fresh_large_with_swap`
 circuits with `n = 12`, measured alternately with the last accepted state:
 
 - **Part 1:** the median time of `pbc-merge` falls by a factor of at least 8
-  (prototype: 13.2).
+  (prototype: 13.2). Result: met. The median falls from 3.42 to 0.26 s, a factor
+  of 12.9, and 12.4 to 13.3 for the single circuits.
 - **Part 2:** the median time of `pbc-sweep` falls by a factor of at least 1.15
   (prototype: 1.24, and 1.23 to 1.28 for the single circuits).

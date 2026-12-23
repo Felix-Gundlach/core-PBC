@@ -234,7 +234,8 @@ protected:
   /// After the grouping, each plain merging, each step, and each regrouping,
   /// the function must be in layered normal form with pruned layers and keep
   /// the outcome distribution. Each step, padded or not, must remove at least
-  /// two π/8 rotations. The result must hold the fixed-point layers.
+  /// two π/8 rotations. The layering that the merging and the steps update must
+  /// describe the function. The result must hold the fixed-point layers.
   ///
   /// \param numSteps Gets the number of steps added.
   static void runMCRStepsChecked(ModuleOp moduleOp,
@@ -259,10 +260,12 @@ protected:
     check();
     MCRMergeOptions unpadded = options;
     unpadded.padded = false;
+    auto layering = computeRotationLayering(main, LayeringKind::Explicit);
     while (true) {
-      LayerReductionCounts reduction;
-      const auto layering = mergeWithinLayers(main, rewriter, reduction);
       ASSERT_TRUE(succeeded(layering));
+      LayerReductionCounts reduction;
+      ASSERT_TRUE(
+          succeeded(mergeWithinLayers(main, *layering, rewriter, reduction)));
       check();
       expectExplicitLayering(main, *layering);
       auto step = findMCRMergeStep(*layering, unpadded);
@@ -271,6 +274,7 @@ protected:
         ASSERT_TRUE(succeeded(regrouped));
         if (*regrouped) {
           check();
+          layering = computeRotationLayering(main, LayeringKind::Explicit);
           continue;
         }
         if (options.padded) {
@@ -287,6 +291,7 @@ protected:
           succeeded(applyMCRMergeStep(main, *layering, *step, rewriter)));
       ++numSteps;
       check();
+      expectExplicitLayering(main, *layering);
       EXPECT_LE(countPi8Rotations(moduleOp) + 2, pi8Before);
     }
     expectFixedPointLayers(moduleOp);
@@ -785,10 +790,10 @@ TEST_F(MCRMergeTest, RandomProgramsKeepOutcomeDistribution) {
 }
 
 // Single MCR merge steps keep layered normal form, remove the layers and wires
-// that they empty, and keep the outcome distribution, on Fig. 6, the split
-// cases, and the random programs. Absorption must keep the layers
-// consecutive, and the placement of the result of a rewrite must keep each
-// layer commuting.
+// that they empty, update the layering, and keep the outcome distribution, on
+// Fig. 6, the split cases, two programs without an absorption, and the random
+// programs. Absorption must keep the layers consecutive, and the placement of
+// the result of a rewrite must keep each layer commuting.
 TEST_F(MCRMergeTest, StepsKeepLayeredNormalForm) {
   size_t numSteps = 0;
   for (const auto& setting : MCR_REWRITE_SETTINGS) {
@@ -805,6 +810,62 @@ TEST_F(MCRMergeTest, StepsKeepLayeredNormalForm) {
         buildMeasuredProgram(&context, testCase.measured, testCase.rotations);
     runMCRStepsChecked(*moduleOp, testCase.options, numSteps);
   }
+  // Steps that absorb no Clifford rotation, so they update the layering from
+  // the layers that they change. The fixed-point layers would hold the first
+  // partner of "distant partners" next to the window.
+  struct LocalStepCase {
+    const char* name;
+    SmallVector<TestRotation> rotations;
+    size_t pi8After;
+  };
+  const SmallVector<LocalStepCase, 2> localCases = {
+      {
+          // C and A cancel with partners several layers before and after the
+          // window.
+          .name = "distant partners",
+          .rotations =
+              {
+                  makeTestRotation("XYI", Sign::Minus),
+                  makeTestRotation("IIZ"),
+                  makeTestRotation("IIX"),
+                  makeTestRotation("IYZ"),
+                  makeTestRotation("XXI"),
+                  makeTestRotation("YYI"),
+                  makeTestRotation("XYI"),
+                  makeTestRotation("YXI"),
+                  makeTestRotation("IXZ"),
+                  makeTestRotation("IIX"),
+                  makeTestRotation("IIZ"),
+                  makeTestRotation("XXI", Sign::Minus),
+              },
+          .pi8After = 8,
+      },
+      {
+          // C cancels with the partner before the window, and A and B join
+          // the layer after the window, which has no partner.
+          .name = "placement after the window",
+          .rotations =
+              {
+                  makeTestRotation("XYI", Sign::Minus),
+                  makeTestRotation("XXI"),
+                  makeTestRotation("YYI"),
+                  makeTestRotation("XYI"),
+                  makeTestRotation("YXI"),
+                  makeTestRotation("XXZ"),
+              },
+          .pi8After = 4,
+      },
+  };
+  for (const LocalStepCase& testCase : localCases) {
+    SCOPED_TRACE(testCase.name);
+    auto moduleOp = buildMeasuredProgram(&context, makeTestLetters("XZX"),
+                                         testCase.rotations);
+    groupCommutingRuns(getMain(*moduleOp));
+    MCRMergeOptions options;
+    options.endpoint = false;
+    runMCRStepsChecked(*moduleOp, options, numSteps);
+    EXPECT_EQ(countPi8Rotations(*moduleOp), testCase.pi8After);
+  }
   for (uint32_t seed = 0; seed < NUM_MCR_RANDOM_PROGRAMS; ++seed) {
     SCOPED_TRACE(testing::Message() << "seed " << seed);
     const TestProgram program = makeRandomMCRProgram(seed);
@@ -817,6 +878,47 @@ TEST_F(MCRMergeTest, StepsKeepLayeredNormalForm) {
     }
   }
   EXPECT_GT(numSteps, 0U);
+}
+
+// Layered input can have wires on which no member acts, here one in every
+// layer. The first step removes them from all layers, also from those that it
+// does not change. Its merges cancel, so no absorption visits the later layers.
+TEST_F(MCRMergeTest, StepRemovesIdleWiresOfAllLayers) {
+  SmallVector<TestRotation> rotations = {
+      makeTestRotation("XY", Sign::Minus),
+      makeTestRotation("XX"),
+      makeTestRotation("YY"),
+      makeTestRotation("XY"),
+      makeTestRotation("YX"),
+      makeTestRotation("ZI"),
+      makeTestRotation("XI"),
+      makeTestRotation("ZI"),
+      makeTestRotation("XI"),
+      makeTestRotation("ZI"),
+  };
+  for (TestRotation& rotation : rotations) {
+    rotation.qubits = {0, 1};
+  }
+  auto plain =
+      buildMeasuredProgram(&context, makeTestLetters("XZX"), rotations);
+  groupFixedPointLayers(*plain);
+  OwningOpRef<ModuleOp> idle = plain->clone();
+  addIdleWire(*idle, 2);
+  ASSERT_TRUE(succeeded(verifyLayeredNormalForm(*idle)));
+  ASSERT_FALSE(areModulesStructurallyEquivalent(*idle, *plain));
+
+  MCRMergeOptions options;
+  options.endpoint = false;
+  for (ModuleOp moduleOp : {*idle, *plain}) {
+    auto counts = mergeWithMCR(getMain(moduleOp), options);
+    ASSERT_TRUE(succeeded(counts));
+    // Neither an absorption nor a regroup hides wires that the step leaves.
+    EXPECT_EQ(counts->numStandardSteps, 1U);
+    EXPECT_EQ(counts->numSplits, 0U);
+    EXPECT_EQ(counts->numRegroups, 0U);
+    expectPrunedLayers(moduleOp);
+  }
+  EXPECT_TRUE(areModulesStructurallyEquivalent(*idle, *plain));
 }
 
 //===----------------------------------------------------------------------===//

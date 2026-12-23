@@ -31,10 +31,12 @@
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <utility>
 
@@ -406,16 +408,135 @@ void mlir::pbc::groupMCRLayer(ArrayRef<PPROp> members, RewriterBase& rewriter) {
                              "rotations");
 }
 
+/// Replaces the elements of @p all from @p begin up to, but not including,
+/// @p end with those of @p replacement.
+///
+/// The elements after the range move only if the range changes its size.
+template <typename T>
+static void replaceRange(SmallVectorImpl<T>& all, size_t begin, size_t end,
+                         SmallVectorImpl<T>& replacement) {
+  const size_t numCommon = std::min(end - begin, replacement.size());
+  auto* rest = replacement.begin() + numCommon;
+  std::move(replacement.begin(), rest, all.begin() + begin);
+  if (rest != replacement.end()) {
+    all.insert(all.begin() + end, std::make_move_iterator(rest),
+               std::make_move_iterator(replacement.end()));
+  } else if (begin + numCommon != end) {
+    // Erasing an empty range would move each later element onto itself.
+    all.erase(all.begin() + begin + numCommon, all.begin() + end);
+  }
+}
+
+/// Updates @p layering after a rewrite that absorbed no Clifford rotation.
+///
+/// The rewrite replaced the layers @p firstLayer to @p lastLayer of @p layering
+/// with @p newLayers and changed no other layer. The function reads only
+/// @p newLayers from the IR. Each member is a rotation of @p run or a rotation
+/// of the old layers, which keeps its handle and its product.
+///
+/// \param window The rotations of the window, which the rewrite erased.
+/// \param run The result of the rewrite. The products can point into
+///            @p layering. Rotations that a merge erased are not in
+///            @p newLayers.
+static void updateMCRLayers(RotationLayering& layering, unsigned firstLayer,
+                            unsigned lastLayer, ArrayRef<LayerOp> newLayers,
+                            ArrayRef<unsigned> window,
+                            ArrayRef<MCRRunRotation> run) {
+  // The rotations are in layer order, so the old ones have consecutive
+  // indices. A layer of the range can be empty.
+  const auto begin =
+      static_cast<unsigned>(llvm::lower_bound(layering.layerOf, firstLayer) -
+                            layering.layerOf.begin());
+  const auto end =
+      static_cast<unsigned>(llvm::upper_bound(layering.layerOf, lastLayer) -
+                            layering.layerOf.begin());
+  // The product of each rotation that a new layer can hold. A new rotation can
+  // have the address of an erased window rotation, so the map leaves those out
+  // and gets the new rotations last. The merges erase the partners only after
+  // all new rotations exist, so no new rotation has the address of a partner.
+  DenseMap<Operation*, const PauliString*> productOf;
+  for (unsigned index = begin; index < end; ++index) {
+    if (!llvm::is_contained(window, index)) {
+      productOf[layering.rotations[index]] = &layering.products[index];
+    }
+  }
+  for (const MCRRunRotation& item : run) {
+    productOf[item.rotation] = item.product;
+  }
+
+  // The map points into the old products, so copy the products before the new
+  // ones replace them.
+  SmallVector<PPROp> rotations;
+  SmallVector<PauliString> products;
+  SmallVector<unsigned> layerOf;
+  SmallVector<SmallVector<unsigned>> layers;
+  for (auto [number, layerOp] : llvm::enumerate(newLayers)) {
+    LayerOp layer = layerOp;
+    layers.emplace_back();
+    for (PPROp member : layer.getMembers()) {
+      layers.back().push_back(begin + static_cast<unsigned>(rotations.size()));
+      layerOf.push_back(firstLayer + static_cast<unsigned>(number));
+      rotations.push_back(member);
+      products.push_back(*productOf.at(member));
+    }
+  }
+
+  // The later layers keep their members, but the layers and the rotations get
+  // new numbers. A negative difference wraps around, and so does the sum.
+  const unsigned addedLayers =
+      static_cast<unsigned>(newLayers.size()) - (lastLayer - firstLayer + 1);
+  const unsigned addedRotations =
+      static_cast<unsigned>(rotations.size()) - (end - begin);
+  if (addedLayers != 0) {
+    for (unsigned& layer :
+         MutableArrayRef<unsigned>(layering.layerOf).drop_front(end)) {
+      layer += addedLayers;
+    }
+  }
+  if (addedRotations != 0) {
+    for (auto& layer : MutableArrayRef<SmallVector<unsigned>>(layering.layers)
+                           .drop_front(lastLayer + 1)) {
+      for (unsigned& index : layer) {
+        index += addedRotations;
+      }
+    }
+  }
+  SmallVector<LayerOp> layerOps(newLayers);
+  replaceRange(layering.rotations, begin, end, rotations);
+  replaceRange(layering.products, begin, end, products);
+  replaceRange(layering.layerOf, begin, end, layerOf);
+  replaceRange(layering.layers, firstLayer, lastLayer + 1, layers);
+  replaceRange(layering.layerOps, firstLayer, lastLayer + 1, layerOps);
+}
+
 LogicalResult mlir::pbc::applyMCRWindow(func::FuncOp func,
-                                        const RotationLayering& layering,
+                                        RotationLayering& layering,
                                         const MCRWindow& step,
                                         RewriterBase& rewriter,
                                         MCRPlacement place) {
   assert(layering.layerOps.size() == layering.layers.size() &&
          "the layering is the explicit layering of the function");
-  exposeMCRWindow(layering, step, rewriter);
   ArrayRef<unsigned> windowIndices =
       getMCRWindowRotations(step.rewrite, step.window);
+  // The layers that change if no Clifford rotation is absorbed: those of the
+  // window and of the partners. The placement of a step with merges can also
+  // extend the layers next to the window.
+  unsigned firstLayer = layering.layerOf[windowIndices.front()];
+  unsigned lastLayer = layering.layerOf[windowIndices.back()];
+  for (const auto& [position, partnerIndex] : step.merges) {
+    firstLayer = std::min(firstLayer, layering.layerOf[partnerIndex]);
+    lastLayer = std::max(lastLayer, layering.layerOf[partnerIndex]);
+  }
+  if (!step.merges.empty()) {
+    firstLayer -= firstLayer > 0 ? 1 : 0;
+    lastLayer += lastLayer + 1 < layering.layers.size() ? 1 : 0;
+  }
+  // The operations around these layers, which stay. The first one is null if
+  // the body starts with a layer.
+  Operation* before = layering.layerOps[firstLayer]->getPrevNode();
+  Operation* after = layering.layerOps[lastLayer]->getNextNode();
+
+  exposeMCRWindow(layering, step, rewriter);
   const SmallVector<PPROp, 4> window = llvm::map_to_vector(
       windowIndices, [&](unsigned index) { return layering.rotations[index]; });
   // The non-Clifford rotations of the result in their new order, and the
@@ -503,15 +624,37 @@ LogicalResult mlir::pbc::applyMCRWindow(func::FuncOp func,
       cliffords.push_back(remainder);
     }
   }
+  if (cliffords.empty()) {
+    auto collectChangedLayers = [&] {
+      SmallVector<LayerOp> layers;
+      for (Operation* op = before != nullptr ? before->getNextNode()
+                                             : &func.getBody().front().front();
+           op != after; op = op->getNextNode()) {
+        layers.push_back(cast<LayerOp>(op));
+      }
+      return layers;
+    };
+    // Only merges can leave empty layers and idle wires.
+    if (!step.merges.empty()) {
+      pruneLayers(collectChangedLayers(), rewriter);
+    }
+    updateMCRLayers(layering, firstLayer, lastLayer, collectChangedLayers(),
+                    windowIndices, run);
+    return success();
+  }
+
   // The function absorbs the last Clifford rotation first. In the split case
   // of EndpointMCR, the sum of D and its partner can precede the Clifford
   // rotation of the split.
   if (failed(absorbCliffordRotations(cliffords, rewriter))) {
     return failure();
   }
-  // Only merges and absorption can leave empty layers and idle wires.
-  if (!step.merges.empty() || !cliffords.empty()) {
-    pruneLayers(func, rewriter);
+  // Absorption conjugates later rotations and can replace every later layer.
+  pruneLayers(func, rewriter);
+  auto updated = computeRotationLayering(func, LayeringKind::Explicit);
+  if (failed(updated)) {
+    return failure();
   }
+  layering = std::move(*updated);
   return success();
 }

@@ -171,24 +171,19 @@ PPROp mlir::pbc::mergeRotationGroup(ArrayRef<PPROp> members,
   return clifford;
 }
 
-FailureOr<RotationLayering>
-mlir::pbc::mergeWithinLayers(func::FuncOp func, RewriterBase& rewriter,
-                             LayerReductionCounts& counts) {
+LogicalResult mlir::pbc::mergeWithinLayers(func::FuncOp func,
+                                           RotationLayering& layering,
+                                           RewriterBase& rewriter,
+                                           LayerReductionCounts& counts) {
   bool negates = false;
-  // The last round changes nothing, so its layering is that of the result.
-  FailureOr<RotationLayering> layering;
   while (true) {
-    layering = computeRotationLayering(func, LayeringKind::Explicit);
-    if (failed(layering)) {
-      return failure();
-    }
     // Decide every merge before any change: a merge does not change where
     // the qubits of another group end.
     SmallVector<std::pair<SmallVector<PPROp>, AngleSum>> merges;
     size_t skipped = 0;
-    for (const auto& group : findMergeGroups(*layering)) {
+    for (const auto& group : findMergeGroups(layering)) {
       SmallVector<PPROp> members = llvm::map_to_vector(
-          group, [&](unsigned i) { return layering->rotations[i]; });
+          group, [&](unsigned i) { return layering.rotations[i]; });
       AngleSum sum = sumAngles(members);
       if (sum.nonClifford.size() >= members.size()) {
         continue;
@@ -217,6 +212,11 @@ mlir::pbc::mergeWithinLayers(func::FuncOp func, RewriterBase& rewriter,
       return failure();
     }
     pruneLayers(func, rewriter);
+    auto updated = computeRotationLayering(func, LayeringKind::Explicit);
+    if (failed(updated)) {
+      return failure();
+    }
+    layering = std::move(*updated);
   }
 
   if (negates) {
@@ -226,7 +226,7 @@ mlir::pbc::mergeWithinLayers(func::FuncOp func, RewriterBase& rewriter,
     rewriter.setInsertionPointToStart(&func.getBody().front());
     qco::GPhaseOp::create(rewriter, func.getLoc(), std::numbers::pi);
   }
-  return layering;
+  return success();
 }
 
 LogicalResult mlir::pbc::mergeToFixedPoint(func::FuncOp func,
@@ -237,7 +237,9 @@ LogicalResult mlir::pbc::mergeToFixedPoint(func::FuncOp func,
   // changes the IR follows a merge, except for the first one, so the loop
   // ends. It stops at the fixed point, where no merge applies.
   while (true) {
-    if (failed(mergeWithinLayers(func, rewriter, counts))) {
+    auto layering = computeRotationLayering(func, LayeringKind::Explicit);
+    if (failed(layering) ||
+        failed(mergeWithinLayers(func, *layering, rewriter, counts))) {
       return failure();
     }
     auto regrouped = regroupLayers(func, rewriter);

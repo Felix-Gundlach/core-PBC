@@ -103,6 +103,13 @@ void groupFixedPointLayers(ModuleOp moduleOp);
 /// of @p func in a `pbc.layer`.
 void groupCommutingRuns(func::FuncOp func);
 
+/// Passes the qubit of the allocation @p index of `@main` through each
+/// `pbc.layer`, as a wire on which no member acts.
+///
+/// The layers must directly follow each other, and no rotation may act on the
+/// qubit.
+void addIdleWire(ModuleOp moduleOp, unsigned index);
+
 /// Splits each `pbc.layer` of `@main` into one layer for each member, which
 /// keeps layered normal form but is not the fixed point.
 ///

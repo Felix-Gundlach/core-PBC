@@ -46,6 +46,7 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -182,6 +183,23 @@ void groupCommutingRuns(func::FuncOp func) {
     SmallVector<PPROp> members =
         llvm::map_to_vector(run, [&](size_t i) { return rotations[i]; });
     EXPECT_TRUE(succeeded(pbc::groupLayer(members, rewriter)));
+  }
+}
+
+void addIdleWire(ModuleOp moduleOp, unsigned index) {
+  Block& body = getMain(moduleOp).getBody().front();
+  IRRewriter rewriter(moduleOp.getContext());
+  const SmallVector<qco::AllocOp> allocations =
+      llvm::to_vector(body.getOps<qco::AllocOp>());
+  ASSERT_LT(index, allocations.size());
+  Value qubit = allocations[index]->getResult(0);
+  const SmallVector<LayerOp> layers = llvm::to_vector(body.getOps<LayerOp>());
+  // The last layer comes first, so each result goes to the layers after it.
+  for (LayerOp layer : llvm::reverse(layers)) {
+    LayerOp rebuilt = rebuildLayer(layer, llvm::BitVector(layer.getNumQubits()),
+                                   {qubit}, rewriter);
+    rewriter.replaceAllUsesExcept(qubit, rebuilt.getQubitsOut().back(),
+                                  rebuilt);
   }
 }
 

@@ -366,7 +366,7 @@ static void placeMCRRun(ArrayRef<MCRRunRotation> run,
 }
 
 LogicalResult mlir::pbc::applyMCRMergeStep(func::FuncOp func,
-                                           const RotationLayering& layering,
+                                           RotationLayering& layering,
                                            const MCRWindow& step,
                                            RewriterBase& rewriter) {
   return applyMCRWindow(func, layering, step, rewriter,
@@ -395,10 +395,28 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
   // Padded steps come last, so they are not part of the first search.
   MCRMergeOptions unpadded = options;
   unpadded.padded = false;
-  auto applyStep = [&](const RotationLayering& layering,
-                       const MCRWindow& step) {
-    if (failed(applyMCRMergeStep(func, layering, step, rewriter))) {
+  // The explicit layering of the current function. The steps and the merges
+  // keep it up to date. Any other change of the layers requires a new one.
+  FailureOr<RotationLayering> layering =
+      computeRotationLayering(func, LayeringKind::Explicit);
+  if (failed(layering)) {
+    return failure();
+  }
+  // Layered input can have empty layers and idle wires. The first step removes
+  // them from the whole function. A later step leaves none outside the layers
+  // that it prunes itself.
+  bool pruned = false;
+  auto applyStep = [&](const MCRWindow& step) -> LogicalResult {
+    if (failed(applyMCRMergeStep(func, *layering, step, rewriter))) {
       return failure();
+    }
+    if (!pruned) {
+      pruneLayers(func, rewriter);
+      layering = computeRotationLayering(func, LayeringKind::Explicit);
+      if (failed(layering)) {
+        return failure();
+      }
+      pruned = true;
     }
     switch (step.rewrite) {
     case MCRRewrite::Standard:
@@ -421,14 +439,13 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
   // step, except for the first one. So the loop ends.
   while (true) {
     LayerReductionCounts reduction;
-    const auto layering = mergeWithinLayers(func, rewriter, reduction);
-    if (failed(layering)) {
+    if (failed(mergeWithinLayers(func, *layering, rewriter, reduction))) {
       return failure();
     }
     counts.numPlainMerges += reduction.numMerges;
     if (const std::optional<MCRWindow> step =
             findMCRMergeStep(*layering, unpadded)) {
-      if (failed(applyStep(*layering, *step))) {
+      if (failed(applyStep(*step))) {
         return failure();
       }
       continue;
@@ -441,6 +458,10 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
     }
     if (*regrouped) {
       ++counts.numRegroups;
+      layering = computeRotationLayering(func, LayeringKind::Explicit);
+      if (failed(layering)) {
+        return failure();
+      }
       continue;
     }
     // The layers are the fixed point, and `layering` is still valid. Padded
@@ -453,7 +474,7 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
       };
       if (const std::optional<MCRWindow> step =
               findMCRMergeStep(*layering, paddedOnly)) {
-        if (failed(applyStep(*layering, *step))) {
+        if (failed(applyStep(*step))) {
           return failure();
         }
         continue;

@@ -210,7 +210,7 @@ contract case for regrouping when stuck.
      members, as `groupLayer` creates them. It scans all layers of the function:
      absorption replaces the layers that a rotation enters or leaves, so handles
      to the touched layers do not survive, and the scan is linear in the layer
-     sizes.
+     sizes. A step without an absorption prunes only the layers that it changed.
 
    Rejected: an MCR rewrite that rewires across layer bodies directly. It would
    duplicate the rewiring of `MultiProductCommutation.cpp` for each case of
@@ -245,7 +245,7 @@ contract case for regrouping when stuck.
 7. **Plain merging within layers does not regroup.** `mergeWithinLayers` merges
    each group of one layer whose sum has fewer non-Clifford rotations, absorbs
    the Clifford remainders, and prunes the layers, until no merge applies. It
-   returns the explicit layering of its result, which its last round has read.
+   takes the explicit layering of the function and keeps it up to date.
    Regrouping is left to the callers, so that `pbc-mcr-merge` can search for
    steps in the layers that the merges leave. The merge arithmetic and the skip
    rule of
@@ -375,13 +375,12 @@ run, because its compile database has no harness sources.
 
 ## Limitations and follow-ups
 
-- **Reading the layering costs one linear pass for each step of
-  `pbc-mcr-merge`.** `mergeWithinLayers` builds the products of all rotations
-  once for each step, and the placement builds a map of their handles. The
-  exchanges of `pbc-mcr-sweep` without a split update the layering from their
-  window instead ([pbc-mcr-sweep.md](pbc-mcr-sweep.md#decisions), decision 6). A
-  merge step cannot do this as it is, because its merges remove rotations, and
-  the absorption of their Clifford rotations conjugates later rotations.
+- **Each step of `pbc-mcr-merge` still costs a pass over all rotations.** A step
+  that absorbs no Clifford rotation updates the layering from the layers that it
+  changed ([pbc-merge-layering-cost.md](pbc-merge-layering-cost.md)), as the
+  exchanges of `pbc-mcr-sweep` do. But the placement still builds a map of the
+  handles of all rotations, `findMergeGroups` reads all layers, and an
+  absorption requires a new layering, because it conjugates later rotations.
 - **The paper's sweep schedule** changes the layers in place, as the authors'
   code does, in the pass `pbc-mcr-sweep` ([pbc-mcr-sweep.md](pbc-mcr-sweep.md)).
 - **Local compaction.** Moving a layer's members into the layer before it, where

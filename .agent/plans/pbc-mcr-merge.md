@@ -196,7 +196,8 @@ Qiskit.
       order matters: in the EndpointMCR split case, the remainder of `D` and its
       partner can precede `C_{π/4}`;
    6. removes the empty layers and the wires on which no member acts
-      (`pruneLayers`).
+      (`pruneLayers`), after an absorption from all layers and otherwise from
+      the changed ones, and updates the layering (decision 9).
 
    Two π/8 rotations sum to `±π/4` or to nothing, never with the factor
    `P_π = −I`, so a step adds no global phase; the code asserts this.
@@ -230,21 +231,32 @@ Qiskit.
 8. **Shared merge code.** `Angle`, `AngleSum`, `sumAngles`, and
    `mergeRotationGroup` (formerly the private `mergeGroup`) are in `mlir::pbc`
    and declared in `ReduceLayers.h`. The merge loop of `pbc-reduce-layers` is
-   public as `mergeWithinLayers(func, rewriter, counts)`. It requires layered
-   normal form, merges within the layers of the IR until no merge applies, and
-   fails after a partial rewrite if absorption fails. `reduceLayers` copies the
-   function and runs the loop of decision 9 without steps.
+   public as `mergeWithinLayers(func, layering, rewriter, counts)`. It requires
+   layered normal form and its explicit layering, merges within the layers of
+   the IR until no merge applies, keeps the layering up to date, and fails after
+   a partial rewrite if absorption fails. `reduceLayers` copies the function and
+   runs the loop of decision 9 without steps.
 
 9. **The strategy: plain merging and the first step, regrouping when stuck.**
 
    ```text
    check the input and group a flat function (decision 7)
+   layering = the explicit layering of func
    loop:
-     layering = mergeWithinLayers(func)   // the explicit layering of its result
+     mergeWithinLayers(func, layering)               // updates layering
      step = findMCRMergeStep(layering, options)
-     if there is a step: applyMCRMergeStep(func, layering, step); continue
+     if there is a step:
+       applyMCRMergeStep(func, layering, step)       // updates layering
+       if it is the first step: prune func and compute layering again
+       continue
      stop if regroupLayers(func) changes nothing
+     layering = the explicit layering of func
    ```
+
+   A step that absorbs no Clifford rotation reads and prunes only the layers
+   that it changes ([pbc-merge-layering-cost.md](pbc-merge-layering-cost.md)).
+   The pruning after the first step removes the empty layers and idle wires of
+   layered input from all other layers.
 
    Plain merging after each step finds merges that absorption creates. A
    Clifford rotation conjugates only the rotations after it, so one of them can

@@ -282,10 +282,31 @@ mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
   return layering;
 }
 
+/// Returns true if two rotations of @p layer have the same axis.
+static bool hasEqualProducts(const RotationLayering& layering,
+                             ArrayRef<unsigned> layer) {
+  for (size_t j = 1; j < layer.size(); ++j) {
+    for (size_t i = 0; i < j; ++i) {
+      if (layering.products[layer[i]] == layering.products[layer[j]]) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 SmallVector<SmallVector<unsigned>>
 mlir::pbc::findMergeGroups(const RotationLayering& layering) {
+  // Up to this size, a comparison of all pairs takes less time than hashing
+  // the products.
+  constexpr size_t maxComparedMembers = 8;
   SmallVector<SmallVector<unsigned>> groups;
   for (const auto& layer : layering.layers) {
+    // Most layers are small and have no two rotations with one axis.
+    if (layer.size() <= maxComparedMembers &&
+        !hasEqualProducts(layering, layer)) {
+      continue;
+    }
     // The groups of this layer in order of their first rotation, with the
     // index of each group by axis.
     SmallVector<SmallVector<unsigned>> layerGroups;

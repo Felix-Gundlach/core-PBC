@@ -232,8 +232,12 @@ void mlir::pbc::pruneLayers(func::FuncOp func, RewriterBase& rewriter) {
   if (func.isDeclaration()) {
     return;
   }
-  for (LayerOp layer :
-       llvm::to_vector(func.getBody().front().getOps<LayerOp>())) {
+  pruneLayers(llvm::to_vector(func.getBody().front().getOps<LayerOp>()),
+              rewriter);
+}
+
+void mlir::pbc::pruneLayers(ArrayRef<LayerOp> layers, RewriterBase& rewriter) {
+  for (LayerOp layer : layers) {
     if (layer.getNumMembers() == 0) {
       inlineLayer(layer, rewriter);
       continue;

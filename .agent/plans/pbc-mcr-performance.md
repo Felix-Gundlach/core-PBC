@@ -31,9 +31,9 @@ the optimal T count mostly on programs with few qubits. Now:
 | Path                                             | Contents                                                                     |
 | ------------------------------------------------ | ---------------------------------------------------------------------------- |
 | `PBC_Harness/Analysis/Layering.{h,cpp}`          | The explicit layering without the pairwise scan (decision 1)                 |
-| `PBC_Harness/Transforms/ReduceLayers.{h,cpp}`    | `mergeWithinLayers` returns the layering of its result (decision 2)          |
-| `PBC_Harness/Transforms/MCRSweep.{h,cpp}`        | `applyMCRExchange` updates the layering, `runMCRSweep` prunes once (3 and 4) |
-| `PBC_Harness/Transforms/MCRWindows.{h,cpp}`      | `applyMCRWindow` prunes only after a merge or an absorption (decision 4)     |
+| `PBC_Harness/Transforms/ReduceLayers.{h,cpp}`    | `mergeWithinLayers` keeps the layering up to date (decision 2)               |
+| `PBC_Harness/Transforms/MCRSweep.{h,cpp}`        | `runMCRSweep` computes the layering and prunes once per sweep (3 and 4)      |
+| `PBC_Harness/Transforms/MCRWindows.{h,cpp}`      | `applyMCRWindow` updates the layering and prunes what changed (3 and 4)      |
 | `PBC_Harness/Benchmark/mcr_comparison.py`        | The variant `pbc-merge-sweep` and its compared pairs (decision 6)            |
 | `PBC_Harness/Verification/circuit_comparison.py` | `rotation_list_operator`, used by `equal_up_to_clifford` (decision 7)        |
 
@@ -68,37 +68,43 @@ prototype for each cause gave:
    rotations. Rejected: an option that requests the fields, because it has no
    user.
 
-2. **The merge pass reuses the last layering.** The last round of
-   `mergeWithinLayers` finds no merge, so its layering describes the final IR if
-   pruning has already happened. The function therefore calls `pruneLayers` in
-   each round instead of once at the end, and returns the layering.
-   `mergeWithMCR` uses it; `mergeToFixedPoint` ignores it. The `qco.gphase` that
-   the function can insert afterwards touches no rotation or layer.
+2. **The merge pass passes one layering through its loop.** `mergeWithinLayers`
+   takes the explicit layering of the function and keeps it up to date: the
+   first round uses it as it is, and only a round with merges computes a new
+   one, after `pruneLayers`. The steps update the same layering (decision 3), so
+   `mergeWithMCR` computes it only before the loop, after the first step
+   (decision 4), and after a regroup. The `qco.gphase` that `mergeWithinLayers`
+   can insert at its end touches no rotation or layer.
 
-3. **`applyMCRExchange` updates the layering.** It takes `RotationLayering &`
-   and guarantees on success that the argument is the explicit layering of the
-   changed function. `runMCRSweep` computes the layering once for each sweep.
-   - _No split._ The exchange permutes the rotations of the window layers and
-     changes signs. It changes no axis, no rotation outside these layers, and no
-     number of rotations. So the function reads only the window layers again and
-     shifts the later layer numbers. The products of the new rotations come from
-     the `MCRRunRotation` list that the placement receives.
-   - _Split._ The absorbed Clifford rotation conjugates later rotations, so the
-     function computes the layering again. This is 7 to 9 % of the exchanges for
-     `n ≥ 8`.
+3. **`applyMCRWindow` updates the layering.** It takes `RotationLayering &` and
+   guarantees on success that the argument is the explicit layering of the
+   changed function. This holds for exchanges and merge steps. `runMCRSweep`
+   computes the layering once for each sweep.
+   - _No Clifford rotation to absorb._ An exchange without a split changes only
+     the layers of its window. A merge step whose merges all cancel changes also
+     the layers of its partners, and its placement can extend the layers next to
+     the window. The function reads these layers again and shifts the later
+     layer numbers and rotation indices. The products of the new rotations come
+     from the `MCRRunRotation` list that the placement receives. These are more
+     than 90 % of the exchanges and 99.3 % of the merge steps
+     ([pbc-merge-layering-cost.md](pbc-merge-layering-cost.md)).
+   - _Otherwise_, the absorbed Clifford rotation conjugates later rotations, so
+     the function computes the layering again.
 
-   Wire numbers follow the first use of each wire, and an exchange at the start
-   of the program can change that order. An updated layering keeps the old
-   numbers, so they can differ from those of a new one. No consumer depends on
-   them: products are compared and multiplied only within one layering.
+   Wire numbers follow the first use of each wire, and a rewrite at the start of
+   the program can change that order. An updated layering keeps the old numbers,
+   so they can differ from those of a new one. No consumer depends on them:
+   products are compared and multiplied only within one layering.
 
-4. **The sweep prunes once, at its start.** `pruneLayers` scans all layers and
-   can replace layers outside the window, whose handles the updated layering
-   keeps. So `applyMCRWindow` calls it only after a merge or an absorption, and
-   nothing prunes between two exchanges without a split. Such an exchange leaves
-   no idle wire, because `groupLayer` builds its layers from the qubits of their
-   members. The one change in the output: a sweep without an exchange now also
-   removes the idle wires of layered input.
+4. **Whole functions are pruned once, and then only what changed.**
+   `pruneLayers` can replace layers, whose handles an updated layering keeps. So
+   without an absorption, `applyMCRWindow` prunes only the layers that a merge
+   step changed, and none after an exchange, which leaves no idle wire, because
+   `groupLayer` builds its layers from the qubits of their members. Layered
+   input can have empty layers and idle wires anywhere. A sweep removes them at
+   its start, and `mergeWithMCR` after its first step, so that input without a
+   step or merge keeps them. The one change in the output: a sweep without an
+   exchange now also removes the idle wires of layered input.
 
 5. **A test replaces the assertion in `applyMCRExchange`.** The assertion
    checked the predicted trailing layer against a new layering.
@@ -146,12 +152,12 @@ ctest --preset release -L pbc-harness             # passes
   and `pbc-mcr-merge` less than `authors-full`, on each of the 20 circuits.
 - **Stale layerings.** A stale layering would give wrong exchanges, not a crash.
   `ExchangesMatchTheLayersOfTheIR` compares each updated layering with a new
-  one, `StepsKeepLayeredNormalForm` does so for the result of
-  `mergeWithinLayers`, and `SweepRemovesIdleWires` covers decision 4. Each of
-  these mutations makes at least one of them fail: keep the later layer numbers,
-  keep the old products, keep the old products after a split, omit the pruning
-  at the start of a sweep, and prune only after the last round of
-  `mergeWithinLayers`.
+  one, `StepsKeepLayeredNormalForm` does so after each merge step and each
+  `mergeWithinLayers`, and `SweepRemovesIdleWires` and
+  `StepRemovesIdleWiresOfAllLayers` cover decision 4. Each of these mutations
+  makes at least one of them fail: keep the later layer numbers, keep the old
+  products, keep the old products after a split, omit the pruning at the start
+  of a sweep, and prune only after the last round of `mergeWithinLayers`.
 - `clang-tidy` with `mlir/.clang-tidy` reports nothing in the changed harness
   files, and the pre-commit hooks pass on them.
 
@@ -179,5 +185,5 @@ only:
   [pbc-fixed-point-search.md](pbc-fixed-point-search.md) replaces this scan.
 - `beginLayerOptimization` and the regroup after it compute the same layering
   several times, about 5 % of the time.
-- A merge step cannot use the local update of decision 3 as it is, because its
-  merges remove rotations and can absorb Clifford rotations.
+- A step or an exchange that absorbs a Clifford rotation still computes the
+  whole layering again.

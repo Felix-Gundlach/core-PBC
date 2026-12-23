@@ -9,7 +9,6 @@
  */
 
 #include "mqt/Dialect/QCO/IR/QCODialect.h"
-#include "mqt/Dialect/QCO/IR/QCOOps.h"
 #include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
 #include "mqt/Dialect/QTensor/IR/QTensorDialect.h"
 
@@ -21,7 +20,6 @@
 #include "OutcomeSimulator.h"
 #include "PBCTestSupport.h"
 #include "Support/IRVerification.h"
-#include "Transforms/LayerEditing.h"
 #include "Transforms/MCRMerge.h"
 #include "Transforms/MCRSweep.h"
 #include "Transforms/MultiProductCommutation.h"
@@ -33,7 +31,6 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -43,14 +40,12 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/PatternMatch.h"
-#include "mlir/IR/Value.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
-#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -461,6 +456,7 @@ TEST_F(MCRSweepTest, SweepRemovesIdleWires) {
           .numExchanges = 0,
       },
   };
+  IRRewriter rewriter(&context);
   for (const IdleWireCase& testCase : cases) {
     SCOPED_TRACE(testCase.name);
     SmallVector<TestRotation> rotations = testCase.rotations;
@@ -473,19 +469,9 @@ TEST_F(MCRSweepTest, SweepRemovesIdleWires) {
     ASSERT_TRUE(expected);
     groupFixedPointLayers(*plain);
 
-    // Pass the third qubit, on which no rotation acts, through each layer.
+    // No rotation acts on the third qubit.
     OwningOpRef<ModuleOp> idle = plain->clone();
-    func::FuncOp main = getMain(*idle);
-    IRRewriter rewriter(&context);
-    Block& body = main.getBody().front();
-    Value qubit = llvm::to_vector(body.getOps<qco::AllocOp>())[2]->getResult(0);
-    const SmallVector<LayerOp> layers = llvm::to_vector(body.getOps<LayerOp>());
-    for (LayerOp layer : llvm::reverse(layers)) {
-      LayerOp rebuilt = rebuildLayer(
-          layer, llvm::BitVector(layer.getNumQubits()), {qubit}, rewriter);
-      rewriter.replaceAllUsesExcept(qubit, rebuilt.getQubitsOut().back(),
-                                    rebuilt);
-    }
+    addIdleWire(*idle, 2);
     ASSERT_TRUE(succeeded(verifyLayeredNormalForm(*idle)));
     ASSERT_FALSE(areModulesStructurallyEquivalent(*idle, *plain));
 

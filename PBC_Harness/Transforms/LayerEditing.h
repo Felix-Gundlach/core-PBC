@@ -87,6 +87,13 @@ LayerOp rebuildLayer(LayerOp layer, const BitVector& removed, ValueRange added,
 /// wires change are replaced (`rebuildLayer`).
 void pruneLayers(func::FuncOp func, RewriterBase& rewriter);
 
+/// Prunes only @p layers, as `pruneLayers` does for all layers of a function.
+///
+/// The handles in @p layers are not valid afterwards, because the function can
+/// remove or replace each of these layers. All other layers keep their
+/// operations.
+void pruneLayers(ArrayRef<LayerOp> layers, RewriterBase& rewriter);
+
 /// Replaces the layers of @p func with the fixed-point layering of its
 /// rotations, as `pbc-group-layers` does.
 ///

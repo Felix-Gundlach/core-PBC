@@ -126,14 +126,9 @@ struct MCRExchangePlacement {
 /// removes the wires on which no member acts (`pruneLayers`).
 ///
 /// An exchange without a split changes only the layers of the window: it
-/// permutes their rotations and changes signs, but no axis. The function then
-/// updates @p layering from these layers alone. A split can change every later
-/// rotation, so the function computes the layering again.
-///
-/// Wire numbers follow the first use of each wire, which an exchange at the
-/// start of the function can change. The updated layering keeps the old
-/// numbers, so they can differ from those of a new `computeRotationLayering`
-/// call. The products still agree on equality and commutation.
+/// permutes their rotations and changes signs, but no axis. `applyMCRWindow`
+/// then updates @p layering from these layers alone, and computes it again
+/// after a split.
 ///
 /// The exchange keeps the number of π/8 rotations, the measurement outcomes,
 /// and their probabilities. It keeps the unitary, including global phase,
@@ -145,7 +140,8 @@ struct MCRExchangePlacement {
 ///             (`pbc::verifyLayeredNormalForm`).
 /// \param layering The explicit layering of @p func, without a change to
 ///                 @p func since it was computed. On success, it is the
-///                 explicit layering of the changed function.
+///                 explicit layering of the changed function, up to the wire
+///                 numbers (`applyMCRWindow`).
 /// \param step A window that `matchMCRExchange` or `findMCRExchange` returned
 ///             for @p layering.
 /// \param rewriter The rewriter that makes and reports every change.

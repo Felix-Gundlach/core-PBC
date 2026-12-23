@@ -226,9 +226,14 @@ struct MCRRunRotation {
 /// their order. The result lies flat where the window was: the Clifford
 /// rotation of a split first, then the non-Clifford rotations in their new
 /// order.
+///
+/// A placement can change only the layers of the window and, for a step with
+/// merges, the layers directly before and after the window. The update of the
+/// layering in `applyMCRWindow` depends on this.
 using MCRPlacement = function_ref<void(ArrayRef<MCRRunRotation>)>;
 
-/// Applies the rewrite of the window @p step to the layers of @p func.
+/// Applies the rewrite of the window @p step to the layers of @p func and
+/// updates @p layering.
 ///
 /// The function:
 ///
@@ -245,26 +250,44 @@ using MCRPlacement = function_ref<void(ArrayRef<MCRRunRotation>)>;
 ///    (`mergeRotationGroup`), also across layers;
 /// 5. absorbs the Clifford rotation of a split and the Clifford rotations of
 ///    the merges (`absorbCliffordRotations`);
-/// 6. after a merge or an absorption, removes empty layers and the wires on
-///    which no member acts (`pruneLayers`). Without either, which is the case
-///    for an exchange without a split, the function keeps the operations of
-///    all layers outside the window. The layers of the window need no pruning
-///    then, because `groupLayer` builds them from the qubits of their members.
+/// 6. removes empty layers and the wires on which no member acts
+///    (`pruneLayers`): from all layers of @p func after an absorption, and from
+///    the changed layers after merges without one. An exchange without a split
+///    needs no pruning, because `groupLayer` builds its layers from the qubits
+///    of their members;
+/// 7. updates @p layering.
+///
+/// Without a Clifford rotation to absorb, the function changes only the layers
+/// from the first to the last one that holds a window rotation or a partner
+/// and, for a step with merges, one more layer on each side, which the
+/// placement can extend. All other layers keep their operations and their
+/// members, and the function reads only the changed layers again. The cost of
+/// this update is linear in the size of these layers, plus cheap updates of the
+/// later layer numbers and rotation indices. An absorbed Clifford rotation
+/// conjugates later rotations, so the function then reads all layers again.
+///
+/// Wire numbers follow the first use of each wire, which a rewrite at the start
+/// of the function can change. A merge can also remove the last rotation on a
+/// wire. The updated layering keeps the old numbers and `numWires`, so both can
+/// differ from those of a new `computeRotationLayering` call. The products
+/// still agree on equality and commutation.
 ///
 /// \param func A function in layered normal form
 ///             (`pbc::verifyLayeredNormalForm`).
 /// \param layering The explicit layering of @p func
 ///                 (`computeRotationLayering(func, LayeringKind::Explicit)`),
-///                 without a change to @p func since it was computed.
+///                 without a change to @p func since it was computed. On
+///                 success, it is the explicit layering of the changed
+///                 function, up to the wire numbers.
 /// \param step A window that a match or a search returned for @p layering.
 /// \param rewriter The rewriter that makes and reports every change.
 /// \param place Puts the result into layers without changing its order.
 /// \returns Failure, with a diagnostic, if a Clifford rotation cannot be
 ///          absorbed, for example because @p func returns its qubit. The
 ///          function is then changed and not in normal form, but it keeps the
-///          outcome distribution.
+///          outcome distribution. The layering is then not valid.
 [[nodiscard]] LogicalResult applyMCRWindow(func::FuncOp func,
-                                           const RotationLayering& layering,
+                                           RotationLayering& layering,
                                            const MCRWindow& step,
                                            RewriterBase& rewriter,
                                            MCRPlacement place);
