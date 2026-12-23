@@ -36,11 +36,13 @@ namespace mlir::pbc {
 ///    operations that depend on the rotation.
 ///
 /// Every action replaces @p rotation, so its handle is not valid after a
-/// successful step. A step also replaces only operations after the rotation
-/// and the layers that it enters or leaves, whose bodies move without a copy.
-/// The operations before the rotation, also in its layer body, therefore keep
-/// their handles. A Clifford rotation never moves past another one: a later
-/// Clifford rotation on one of its qubits blocks it.
+/// successful step. A step replaces another operation only to add or remove
+/// qubits: the operation that the rotation passes, if it gains a qubit, and
+/// the layer that the rotation enters or leaves, if its wires change. The body
+/// of the layer moves without a copy. All other operations keep their handles
+/// and discardable attributes, also if their product changes. A Clifford
+/// rotation never moves past another one: a later Clifford rotation on one of
+/// its qubits blocks it.
 ///
 /// The IR must be linear (`qco::verifyLinearity`). A rotation in a layer body
 /// must commute with every later member of its layer, as the Clifford
@@ -60,10 +62,16 @@ namespace mlir::pbc {
 /// Moves the Clifford rotation @p rotation to the end of its qubits and
 /// removes it.
 ///
-/// Calls `advanceCliffordRotation` until the step removes the rotation. Each
-/// step moves the rotation later in program order or removes it, so the loop
-/// ends. Absorb a later Clifford rotation on a shared qubit first, because it
-/// blocks @p rotation.
+/// The result is that of repeated `advanceCliffordRotation` steps, but the
+/// function does not create the rotation again at each step. Each step moves
+/// the rotation later in program order or removes it, so the function ends.
+/// Absorb a later Clifford rotation on a shared qubit first, because it blocks
+/// @p rotation.
+///
+/// Passing an operation costs time linear in the number of qubits of the
+/// rotation and of the operation. The function creates a layer again only if
+/// its wires change, or if the first step adds wires that later turn out to be
+/// unused.
 ///
 /// \param rotation A Pauli or Clifford rotation (`k ≤ 2`) directly in the
 ///                 body of a `func.func` or of a `pbc.layer` there.

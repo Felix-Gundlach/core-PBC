@@ -19,6 +19,8 @@
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/Value.h"
@@ -38,3 +40,11 @@
 
 #define GET_OP_CLASSES
 #include "IR/PBCOps.h.inc" // IWYU pragma: export
+
+namespace mlir::pbc {
+
+/// Returns the product attribute of `pbc.ppr` and `pbc.ppm` for @p letters.
+[[nodiscard]] ArrayAttr getPauliProductAttr(MLIRContext* context,
+                                            ArrayRef<Pauli> letters);
+
+} // namespace mlir::pbc

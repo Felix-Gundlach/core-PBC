@@ -97,6 +97,10 @@ depend on the enum case values ([dialect decision 4](pbc-dialect.md#decisions)).
    to one. The pattern replaces `R` instead of updating it in place, so that the
    driver re-queues its predecessors.
 
+   Since [pbc-absorption-cost.md](pbc-absorption-cost.md), `N'` is a new
+   operation only if `N` gains a qubit. Otherwise `N` changes in place, or not
+   at all if it commutes with `R`. Placement and products are the same.
+
    The match fails without changing the IR if `N` uses a result of a dependent
    (the swap would create a cycle), if a dependent is a measurement or a
    non-Clifford rotation (this keeps the termination argument), or if a

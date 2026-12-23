@@ -82,10 +82,10 @@ would justify these later.
 
 2. **Operands without `I` letters.** Each `pbc.ppr` acts only on the qubits
    whose letter is not `I`. Clifford absorption leaves rotations in this form
-   (`dropIdentityQubits` in `Transforms/CliffordAbsorption.cpp`), so the passes
-   see the same IR as on the route through OpenQASM, `qco-to-pbc`, and
-   absorption. A rotation needs at least one operand, so a product of only `I`
-   letters, a global phase, is a `ValueError`. The dataset has no such line.
+   (`MovingRotation` in `Transforms/CliffordAbsorption.cpp`), so the passes see
+   the same IR as on the route through OpenQASM, `qco-to-pbc`, and absorption. A
+   rotation needs at least one operand, so a product of only `I` letters, a
+   global phase, is a `ValueError`. The dataset has no such line.
 
 3. **Letters.** The function parses letters with the generated
    `pbc::symbolizePauli`, as the `pbc.ppr` parser does. The authors' files write

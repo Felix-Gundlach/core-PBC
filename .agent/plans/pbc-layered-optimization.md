@@ -208,9 +208,10 @@ contract case for regrouping when stuck.
    - **After absorption, `pruneLayers` removes empty layers and the wires on
      which no member acts**, so that each layer acts on the qubits of its
      members, as `groupLayer` creates them. It scans all layers of the function:
-     absorption replaces the layers that a rotation enters or leaves, so handles
-     to the touched layers do not survive, and the scan is linear in the layer
-     sizes. A step without an absorption prunes only the layers that it changed.
+     absorption can replace the layers that a rotation enters or leaves, so
+     handles to the touched layers may not survive, and the scan is linear in
+     the layer sizes. A step without an absorption prunes only the layers that
+     it changed.
 
    Rejected: an MCR rewrite that rewires across layer bodies directly. It would
    duplicate the rewiring of `MultiProductCommutation.cpp` for each case of

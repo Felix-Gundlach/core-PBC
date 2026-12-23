@@ -567,6 +567,35 @@ TEST_F(CliffordAbsorptionTest, SeedOrderDoesNotChangeResult) {
   }
 }
 
+// absorbCliffordRotation gives the program that repeated
+// advanceCliffordRotation steps give.
+TEST_F(CliffordAbsorptionTest, StepsGiveTheSameProgram) {
+  for (uint32_t seed = 0; seed < 40; ++seed) {
+    for (const bool layered : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "seed " << seed << (layered ? ", layered" : ""));
+      std::mt19937 rng(seed);
+      auto expected = buildRandomCliffordProgram(&context, rng);
+      if (layered) {
+        groupCommutingRuns(expected->lookupSymbol<func::FuncOp>("main"));
+      }
+      OwningOpRef<ModuleOp> stepped = expected->clone();
+      ASSERT_TRUE(succeeded(runAbsorption(*expected)));
+
+      IRRewriter rewriter(&context);
+      SmallVector<PPROp> rotations = collectCliffordRotations(*stepped);
+      for (PPROp rotation : llvm::reverse(rotations)) {
+        while (rotation) {
+          auto next = pbc::advanceCliffordRotation(rotation, rewriter);
+          ASSERT_TRUE(succeeded(next));
+          rotation = *next;
+        }
+      }
+      EXPECT_TRUE(areModulesStructurallyEquivalent(*stepped, *expected));
+    }
+  }
+}
+
 // A pass that applies its own patterns can absorb the rotations with the
 // pattern of populateAbsorbCliffordRotationPatterns.
 TEST_F(CliffordAbsorptionTest, PatternKeepsOutcomeDistribution) {

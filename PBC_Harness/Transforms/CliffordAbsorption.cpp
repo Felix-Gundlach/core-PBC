@@ -24,11 +24,12 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Block.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Location.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
-#include "mlir/IR/TypeRange.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
@@ -39,11 +40,12 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -292,231 +294,301 @@ static LogicalResult checkMovable(PPROp rotation, Operation* next,
 // Rewrites
 //===----------------------------------------------------------------------===//
 
-/// Replaces @p rotation with a rotation on its qubits whose letter is not `I`.
+/// Replaces @p op with an operation that has the product @p letters and
+/// @p sign, and that also acts on @p added, after the qubits of @p op.
 ///
-/// Removes @p rotation if all its letters are `I`. That rotation is a global
-/// phase.
-///
-/// \returns Nothing if @p rotation has no letter `I`. Otherwise the new
-///          rotation, or null if @p rotation was removed.
-static std::optional<PPROp> dropIdentityQubits(PPROp rotation,
-                                               RewriterBase& rewriter) {
-  SmallVector<Pauli> letters = llvm::to_vector(rotation.getLetters());
-  if (llvm::none_of(letters, [](Pauli p) { return p == Pauli::I; })) {
-    return std::nullopt;
+/// The later uses of @p added continue at the results of the new operation.
+template <typename OpTy>
+static OpTy addQubits(OpTy op, ArrayRef<Value> added, ArrayRef<Pauli> letters,
+                      Sign sign, RewriterBase& rewriter) {
+  SmallVector<Value> qubits = llvm::to_vector_of<Value>(op.getQubitsIn());
+  const size_t numKept = qubits.size();
+  llvm::append_range(qubits, added);
+  rewriter.setInsertionPoint(op);
+  OpTy wider;
+  if constexpr (std::is_same_v<OpTy, PPROp>) {
+    wider = PPROp::create(rewriter, op.getLoc(), qubits, letters, sign,
+                          op.getAngleExponent());
+  } else {
+    wider = PPMOp::create(rewriter, op.getLoc(), qubits, letters, sign);
   }
-  SmallVector<Value> qubits;
-  SmallVector<Pauli> kept;
-  for (auto [qubit, letter] :
-       llvm::zip_equal(rotation.getQubitsIn(), letters)) {
-    if (letter != Pauli::I) {
-      qubits.push_back(qubit);
-      kept.push_back(letter);
-    }
+  for (auto [qubit, out] :
+       llvm::zip_equal(added, wider.getQubitsOut().drop_front(numKept))) {
+    rewriter.replaceAllUsesExcept(qubit, out, wider);
   }
-  if (kept.empty()) {
-    rewriter.replaceOp(rotation, rotation.getQubitsIn());
-    return PPROp();
+  SmallVector<Value> replacements =
+      llvm::to_vector_of<Value>(wider.getQubitsOut().take_front(numKept));
+  if constexpr (std::is_same_v<OpTy, PPMOp>) {
+    replacements.push_back(wider.getResult());
   }
-  rewriter.setInsertionPoint(rotation);
-  auto reduced = PPROp::create(rewriter, rotation.getLoc(), qubits, kept,
-                               rotation.getSign(), rotation.getAngleExponent());
-  SmallVector<Value> replacements;
-  size_t position = 0;
-  for (auto [qubit, letter] :
-       llvm::zip_equal(rotation.getQubitsIn(), letters)) {
-    replacements.push_back(
-        letter == Pauli::I ? qubit : reduced.getQubitsOut()[position++]);
-  }
-  rewriter.replaceOp(rotation, replacements);
-  return reduced;
+  rewriter.replaceOp(op, replacements);
+  return wider;
 }
 
-/// Moves @p rotation past @p next, which becomes an operation on `U†QU`.
-///
-/// Creates the changed operation at the position of @p next and a copy of
-/// @p rotation directly after it, then moves @p dependents after the copy.
-/// @p rotation has no letter `I`.
-///
-/// \returns The copy, which replaces @p rotation.
-template <typename OpTy>
-static PPROp moveRotationPast(PPROp rotation, OpTy next,
-                              ArrayRef<Operation*> dependents,
-                              RewriterBase& rewriter) {
-  SmallVector<Pauli> rotationLetters = llvm::to_vector(rotation.getLetters());
-  const size_t numRotationQubits = rotationLetters.size();
+namespace {
 
-  // The operands and letters of the changed operation, and for each qubit of
-  // `next` the rotation qubit that it continues, if any.
-  SmallVector<Value> qubits;
-  SmallVector<Pauli> letters = llvm::to_vector(next.getLetters());
-  SmallVector<std::optional<size_t>> rotationQubitOf;
-  // The operand of the changed operation for each rotation qubit, if any.
-  SmallVector<std::optional<size_t>> positionOf(numRotationQubits);
-  bool anticommutes = false;
-  for (auto [position, qubit] : llvm::enumerate(next.getQubitsIn())) {
-    auto result = dyn_cast<OpResult>(qubit);
-    if (!result || result.getOwner() != rotation) {
-      qubits.push_back(qubit);
-      rotationQubitOf.push_back(std::nullopt);
+/// A Pauli or Clifford rotation `U` that is not in the IR while it moves.
+///
+/// Only this class may change the IR between the construction and `insert`,
+/// because it keeps values and a position in the IR.
+class MovingRotation {
+public:
+  /// Takes @p rotation out of the IR, and drops its qubits with the letter
+  /// `I`.
+  MovingRotation(PPROp rotation, RewriterBase& rewriter);
+
+  /// Returns true if `U` has no qubit left. It is then a global phase.
+  [[nodiscard]] bool isIdentity() const { return qubits_.empty(); }
+
+  /// Moves `U` past @p next, or into it if it is a layer.
+  ///
+  /// @p next is an operation that `U` can move past (`canMovePast`), and no
+  /// operation between `U` and @p next uses a qubit of `U`, except those that
+  /// the caller moves after `U`.
+  void advance(Operation* next);
+
+  /// Moves `U` out of its layer. No member after `U` uses a qubit of `U`.
+  ///
+  /// The layer loses the wires of `U` on which no member acts.
+  void leaveLayer();
+
+  /// Moves `U` until dependent operations must move with it or an operation
+  /// blocks it.
+  ///
+  /// \returns The rotation in the IR, or null if `U` is absorbed.
+  PPROp moveFreely();
+
+  /// Puts `U` into the IR at its position.
+  PPROp insert();
+
+private:
+  /// Returns the layer around `U`, or null.
+  [[nodiscard]] LayerOp getLayer() const {
+    return dyn_cast<LayerOp>(position_.getBlock()->getParentOp());
+  }
+  /// Returns true if `U` is in a layer that has no wire for @p qubit.
+  [[nodiscard]] bool isOutsideLayer(Value qubit) const {
+    return getLayer() && qubit.getParentBlock() != position_.getBlock();
+  }
+  /// Returns the first user of a qubit of `U` in block order, or null if a
+  /// user is in another block.
+  [[nodiscard]] Operation* findFirstUser() const;
+  /// Adds a wire to the layer around `U` for each qubit that has none.
+  void addMissingWires();
+  /// Moves `U` past the measurement or non-Clifford rotation @p next, which
+  /// becomes an operation on `U†QU`.
+  template <typename OpTy> void movePast(OpTy next);
+
+  RewriterBase& rewriter_;
+  Location loc_;
+  Sign sign_;
+  uint64_t angleExponent_;
+  /// The letters of the product. None of them is `I`.
+  SmallVector<Pauli> letters_;
+  /// The qubit of each letter at the position of `U`. A qubit without a wire
+  /// of the layer around `U` has its value before the layer.
+  SmallVector<Value> qubits_;
+  /// The position in the IR.
+  OpBuilder::InsertPoint position_;
+};
+
+} // namespace
+
+/// Returns the position directly after @p op.
+static OpBuilder::InsertPoint getPositionAfter(Operation* op) {
+  return {op->getBlock(), std::next(op->getIterator())};
+}
+
+MovingRotation::MovingRotation(PPROp rotation, RewriterBase& rewriter)
+    : rewriter_(rewriter), loc_(rotation.getLoc()), sign_(rotation.getSign()),
+      angleExponent_(rotation.getAngleExponent()),
+      position_(getPositionAfter(rotation)) {
+  for (auto [qubit, letter] :
+       llvm::zip_equal(rotation.getQubitsIn(), rotation.getLetters())) {
+    if (letter != Pauli::I) {
+      qubits_.push_back(qubit);
+      letters_.push_back(letter);
+    }
+  }
+  // Erasing the rotation instead of updating it in place makes the greedy
+  // driver retry the operations that define its operands.
+  rewriter.replaceOp(rotation, rotation.getQubitsIn());
+}
+
+PPROp MovingRotation::insert() {
+  addMissingWires();
+  rewriter_.restoreInsertionPoint(position_);
+  auto rotation =
+      PPROp::create(rewriter_, loc_, qubits_, letters_, sign_, angleExponent_);
+  for (auto [qubit, out] : llvm::zip_equal(qubits_, rotation.getQubitsOut())) {
+    rewriter_.replaceAllUsesExcept(qubit, out, rotation);
+  }
+  return rotation;
+}
+
+Operation* MovingRotation::findFirstUser() const {
+  Operation* first = nullptr;
+  for (Value qubit : qubits_) {
+    if (isOutsideLayer(qubit)) {
       continue;
     }
-    const size_t i = result.getResultNumber();
-    qubits.push_back(rotation.getQubitsIn()[i]);
-    rotationQubitOf.push_back(i);
-    positionOf[i] = position;
-    anticommutes ^= anticommute(rotationLetters[i], letters[position]);
+    Operation* user = *qubit.user_begin();
+    if (user->getBlock() != position_.getBlock()) {
+      return nullptr;
+    }
+    if (first == nullptr || user->isBeforeInBlock(first)) {
+      first = user;
+    }
+  }
+  return first;
+}
+
+void MovingRotation::addMissingWires() {
+  SmallVector<size_t> missing;
+  SmallVector<Value> added;
+  for (auto [i, qubit] : llvm::enumerate(qubits_)) {
+    if (isOutsideLayer(qubit)) {
+      missing.push_back(i);
+      added.push_back(qubit);
+    }
+  }
+  if (added.empty()) {
+    return;
+  }
+  const size_t numWires = getLayer().getNumQubits();
+  LayerOp layer =
+      rebuildLayer(getLayer(), BitVector(numWires), added, rewriter_);
+  for (auto [i, qubit, argument, out] : llvm::zip_equal(
+           missing, added, layer.getBody()->getArguments().drop_front(numWires),
+           layer.getQubitsOut().drop_front(numWires))) {
+    rewriter_.replaceAllUsesExcept(qubit, out, layer);
+    qubits_[i] = argument;
+  }
+}
+
+template <typename OpTy> void MovingRotation::movePast(OpTy next) {
+  // The position of each qubit of U among the qubits of `next`, if any.
+  SmallVector<std::optional<size_t>> positions;
+  SmallVector<Pauli> letters = llvm::to_vector(next.getLetters());
+  bool anticommutes = false;
+  for (auto [qubit, letter] : llvm::zip_equal(qubits_, letters_)) {
+    OpOperand& use = *qubit.use_begin();
+    if (use.getOwner() != next) {
+      positions.push_back(std::nullopt);
+      continue;
+    }
+    positions.push_back(use.getOperandNumber());
+    anticommutes ^= anticommute(letter, letters[use.getOperandNumber()]);
   }
 
-  Sign sign = next.getSign();
-  if (anticommutes && rotation.isPauli()) {
+  if (anticommutes && angleExponent_ == 1) {
     // U†QU = −Q.
-    sign = negate(sign);
+    rewriter_.modifyOpInPlace(next,
+                              [&] { next.setSign(negate(next.getSign())); });
   } else if (anticommutes) {
     // U†QU = i·s·P·Q. The leading i and the letter products give ±1, because
-    // P and Q anticommute.
+    // P and Q anticommute. The qubits of U that `next` does not use get the
+    // letters of P.
+    addMissingWires();
     unsigned phase = 1;
-    for (auto [position, i] : llvm::enumerate(rotationQubitOf)) {
-      if (i) {
-        const auto product = multiply(rotationLetters[*i], letters[position]);
-        letters[position] = product.letter;
+    SmallVector<Value> added;
+    for (auto [qubit, letter, position] :
+         llvm::zip_equal(qubits_, letters_, positions)) {
+      if (position) {
+        const auto product = multiply(letter, letters[*position]);
+        letters[*position] = product.letter;
         phase += product.phase;
-      }
-    }
-    // The other rotation qubits have the letters of P.
-    for (size_t i = 0; i < numRotationQubits; ++i) {
-      if (!positionOf[i]) {
-        positionOf[i] = qubits.size();
-        qubits.push_back(rotation.getQubitsIn()[i]);
-        letters.push_back(rotationLetters[i]);
+      } else {
+        position = letters.size();
+        letters.push_back(letter);
+        added.push_back(qubit);
       }
     }
     assert(phase % 2 == 0 && "anticommuting products have a real factor");
-    sign = multiply(multiply(sign, rotation.getSign()),
-                    phase % 4 == 0 ? Sign::Plus : Sign::Minus);
-  }
-
-  rewriter.setInsertionPoint(next);
-  OpTy changed;
-  if constexpr (std::is_same_v<OpTy, PPROp>) {
-    changed = PPROp::create(rewriter, next.getLoc(), qubits, letters, sign,
-                            next.getAngleExponent());
-  } else {
-    changed = PPMOp::create(rewriter, next.getLoc(), qubits, letters, sign);
-  }
-  SmallVector<Value> rotationQubits;
-  for (size_t i = 0; i < numRotationQubits; ++i) {
-    rotationQubits.push_back(positionOf[i]
-                                 ? changed.getQubitsOut()[*positionOf[i]]
-                                 : rotation.getQubitsIn()[i]);
-  }
-  auto moved = PPROp::create(rewriter, rotation.getLoc(), rotationQubits,
-                             rotationLetters, rotation.getSign(),
-                             rotation.getAngleExponent());
-  Operation* last = moved;
-  for (Operation* dependent : dependents) {
-    rewriter.moveOpAfter(dependent, last);
-    last = dependent;
-  }
-
-  SmallVector<Value> nextReplacements;
-  for (auto [position, i] : llvm::enumerate(rotationQubitOf)) {
-    nextReplacements.push_back(i ? moved.getQubitsOut()[*i]
-                                 : changed.getQubitsOut()[position]);
-  }
-  if constexpr (std::is_same_v<OpTy, PPMOp>) {
-    nextReplacements.push_back(changed.getResult());
-  }
-  rewriter.replaceOp(next, nextReplacements);
-  // Replacing instead of updating the rotation in place makes the greedy
-  // driver retry the operations that define its operands.
-  rewriter.replaceOp(rotation, moved.getQubitsOut());
-  return moved;
-}
-
-/// Moves @p rotation into @p layer, to the start of its body.
-///
-/// The layer gains a wire for each qubit of @p rotation that it does not use,
-/// so that a member that anticommutes with the rotation can act on it.
-/// @p dependents move after the layer. @p rotation has no letter `I`.
-///
-/// \returns The rotation in the body, which replaces @p rotation.
-static PPROp enterLayer(PPROp rotation, LayerOp layer,
-                        ArrayRef<Operation*> dependents,
-                        RewriterBase& rewriter) {
-  // The layer takes the input of each rotation qubit that it uses, and a new
-  // wire for each other one. The wire of each rotation qubit.
-  const size_t numWires = layer.getNumQubits();
-  SmallVector<Value> added;
-  SmallVector<size_t> wireOf;
-  for (auto [in, out] :
-       llvm::zip_equal(rotation.getQubitsIn(), rotation.getQubitsOut())) {
-    OpOperand& use = *out.use_begin();
-    if (use.getOwner() == layer) {
-      wireOf.push_back(use.getOperandNumber());
-      rewriter.modifyOpInPlace(layer, [&] { use.set(in); });
+    const Sign sign = multiply(multiply(next.getSign(), sign_),
+                               phase % 4 == 0 ? Sign::Plus : Sign::Minus);
+    if (added.empty()) {
+      rewriter_.modifyOpInPlace(next, [&] {
+        next.setPaulisAttr(getPauliProductAttr(next.getContext(), letters));
+        next.setSign(sign);
+      });
     } else {
-      wireOf.push_back(numWires + added.size());
-      added.push_back(in);
-    }
-  }
-  LayerOp rebuilt = rebuildLayer(layer, BitVector(numWires), added, rewriter);
-  for (auto [wire, out] : llvm::zip_equal(wireOf, rotation.getQubitsOut())) {
-    if (wire >= numWires) {
-      rewriter.replaceAllUsesWith(out, rebuilt.getQubitsOut()[wire]);
+      next = addQubits(next, added, letters, sign, rewriter_);
     }
   }
 
-  Block* body = rebuilt.getBody();
-  SmallVector<Value> arguments = llvm::map_to_vector(
-      wireOf, [&](size_t wire) -> Value { return body->getArgument(wire); });
-  rewriter.setInsertionPointToStart(body);
-  auto moved = PPROp::create(rewriter, rotation.getLoc(), arguments,
-                             llvm::to_vector(rotation.getLetters()),
-                             rotation.getSign(), rotation.getAngleExponent());
-  for (auto [argument, out] :
-       llvm::zip_equal(arguments, moved.getQubitsOut())) {
-    rewriter.replaceAllUsesExcept(argument, out, moved);
+  for (auto [qubit, position] : llvm::zip_equal(qubits_, positions)) {
+    if (position) {
+      qubit = next.getQubitsOut()[*position];
+    }
   }
-  Operation* last = rebuilt;
-  for (Operation* dependent : dependents) {
-    rewriter.moveOpAfter(dependent, last);
-    last = dependent;
-  }
-  rewriter.eraseOp(rotation);
-  return moved;
+  position_ = getPositionAfter(next);
 }
 
-/// Moves @p rotation, whose results all go to `pbc.yield`, directly after its
-/// layer.
-///
-/// The layer loses the wires on which only the rotation acts.
-///
-/// \returns The rotation after the layer, which replaces @p rotation.
-static PPROp exitLayer(PPROp rotation, RewriterBase& rewriter) {
-  auto layer = cast<LayerOp>(rotation->getParentOp());
-  BitVector removed(layer.getNumQubits());
-  SmallVector<Value> qubits;
-  for (auto [in, out] :
-       llvm::zip_equal(rotation.getQubitsIn(), rotation.getQubitsOut())) {
-    const size_t wire = out.use_begin()->getOperandNumber();
-    qubits.push_back(layer.getQubitsOut()[wire]);
-    if (isa<BlockArgument>(in) && in.hasOneUse()) {
-      removed.set(wire);
+void MovingRotation::advance(Operation* next) {
+  if (auto rotation = dyn_cast<PPROp>(next)) {
+    movePast(rotation);
+    return;
+  }
+  if (auto measurement = dyn_cast<PPMOp>(next)) {
+    movePast(measurement);
+    return;
+  }
+  // Go to the start of the layer body. The qubits that the layer does not use
+  // get a wire only if a member needs it.
+  Block* body = cast<LayerOp>(next).getBody();
+  for (Value& qubit : qubits_) {
+    OpOperand& use = *qubit.use_begin();
+    if (use.getOwner() == next) {
+      qubit = body->getArgument(use.getOperandNumber());
     }
   }
-  rewriter.setInsertionPointAfter(layer);
-  auto moved = PPROp::create(rewriter, rotation.getLoc(), qubits,
-                             llvm::to_vector(rotation.getLetters()),
-                             rotation.getSign(), rotation.getAngleExponent());
-  for (auto [qubit, out] : llvm::zip_equal(qubits, moved.getQubitsOut())) {
-    rewriter.replaceAllUsesExcept(qubit, out, moved);
+  position_ = {body, body->begin()};
+}
+
+void MovingRotation::leaveLayer() {
+  LayerOp layer = getLayer();
+  // The use of each qubit after the layer. Rebuilding the layer changes the
+  // values of these uses, but not the uses.
+  SmallVector<OpOperand*> uses;
+  BitVector idle(layer.getNumQubits());
+  for (Value qubit : qubits_) {
+    if (isOutsideLayer(qubit)) {
+      uses.push_back(&*qubit.use_begin());
+      continue;
+    }
+    const size_t wire = qubit.use_begin()->getOperandNumber();
+    uses.push_back(&*layer.getQubitsOut()[wire].use_begin());
+    if (isa<BlockArgument>(qubit)) {
+      idle.set(wire);
+    }
   }
-  rewriter.replaceOp(rotation, rotation.getQubitsIn());
-  if (removed.any()) {
-    rebuildLayer(layer, removed, /*added=*/{}, rewriter);
+  if (idle.any()) {
+    layer = rebuildLayer(layer, idle, /*added=*/{}, rewriter_);
   }
-  return moved;
+  for (auto [qubit, use] : llvm::zip_equal(qubits_, uses)) {
+    qubit = use->get();
+  }
+  position_ = getPositionAfter(layer);
+}
+
+PPROp MovingRotation::moveFreely() {
+  while (!isIdentity()) {
+    Block* block = position_.getBlock();
+    Operation* next = findFirstUser();
+    if (isa_and_nonnull<YieldOp>(next)) {
+      leaveLayer();
+    } else if (next != nullptr && canMovePast(next, block)) {
+      advance(next);
+    } else if (!getLayer() && llvm::all_of(qubits_, [&](Value qubit) {
+                 return endsQubit(qubit, block);
+               })) {
+      return nullptr;
+    } else {
+      return insert();
+    }
+  }
+  return nullptr;
 }
 
 //===----------------------------------------------------------------------===//
@@ -534,8 +606,9 @@ FailureOr<PPROp> mlir::pbc::advanceCliffordRotation(PPROp rotation,
   if (!isSupported(rotation)) {
     return failure();
   }
-  if (auto reduced = dropIdentityQubits(rotation, rewriter)) {
-    return *reduced;
+  if (llvm::is_contained(rotation.getLetters(), Pauli::I)) {
+    MovingRotation moving(rotation, rewriter);
+    return moving.isIdentity() ? PPROp() : moving.insert();
   }
   Block* block = rotation->getBlock();
   if (llvm::all_of(rotation.getQubitsOut(),
@@ -547,7 +620,9 @@ FailureOr<PPROp> mlir::pbc::advanceCliffordRotation(PPROp rotation,
   if (llvm::all_of(rotation.getQubitsOut(), [](Value qubit) {
         return isa<YieldOp>(*qubit.user_begin());
       })) {
-    return exitLayer(rotation, rewriter);
+    MovingRotation moving(rotation, rewriter);
+    moving.leaveLayer();
+    return moving.insert();
   }
   Operation* next = findNextOperation(rotation);
   if (next == nullptr) {
@@ -559,13 +634,16 @@ FailureOr<PPROp> mlir::pbc::advanceCliffordRotation(PPROp rotation,
   if (failed(checkMovable(rotation, next, dependents, members))) {
     return failure();
   }
-  if (auto layer = dyn_cast<LayerOp>(next)) {
-    return enterLayer(rotation, layer, dependents, rewriter);
+  MovingRotation moving(rotation, rewriter);
+  moving.advance(next);
+  PPROp moved = moving.insert();
+  // The dependents follow the rotation, or the layer that it entered.
+  Operation* last = block->findAncestorOpInBlock(*moved);
+  for (Operation* dependent : dependents) {
+    rewriter.moveOpAfter(dependent, last);
+    last = dependent;
   }
-  if (auto measurement = dyn_cast<PPMOp>(next)) {
-    return moveRotationPast(rotation, measurement, dependents, rewriter);
-  }
-  return moveRotationPast(rotation, cast<PPROp>(next), dependents, rewriter);
+  return moved;
 }
 
 /// Reports that @p rotation is outside the supported input.
@@ -594,12 +672,15 @@ LogicalResult mlir::pbc::absorbCliffordRotation(PPROp rotation,
     return failure();
   }
   while (rotation) {
+    // The step also moves dependents, and fails without a change if an
+    // operation blocks the rotation. moveFreely then does the steps without
+    // dependents, and does not create the rotation again for each of them.
     auto next = advanceCliffordRotation(rotation, rewriter);
     if (failed(next)) {
       emitBlockedRotation(rotation);
       return failure();
     }
-    rotation = *next;
+    rotation = *next ? MovingRotation(*next, rewriter).moveFreely() : PPROp();
   }
   return success();
 }

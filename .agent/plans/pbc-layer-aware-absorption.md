@@ -61,14 +61,18 @@ rotation of a merge does: it has the axis of a member.
   between these rewrites, for example when a debug build verifies after each
   pattern or prints IR on failure. `checkLayer` in `Analysis/NormalForm.cpp`
   rejects a Clifford member itself, with the error of a flat Clifford rotation.
-- **Enter, move, exit in separate rewrites.** Entering rebuilds the layer with a
-  wire for every qubit of `U` that it does not use, moves `U` to the start of
-  the body, and moves the dependents of `U` after the layer. In the body, `U`
-  moves past members with the flat rewrite, so the Pauli algebra and the rules
-  for dependents and memory effects exist once. Exiting creates `U` after the
-  layer and removes the wires on which only `U` acted, so the layer keeps an
-  extra wire only where a member gained a letter. Entering with every qubit of
-  `U` avoids deciding in advance which members anticommute with `U`.
+- **Enter, move, exit as separate steps.** Entering moves `U` to the start of
+  the body and the dependents of `U` after the layer. In the body, `U` moves
+  past members with the flat rewrite, so the Pauli algebra and the rules for
+  dependents and memory effects exist once. Exiting moves `U` after the layer
+  and removes the wires on which only `U` acted, so the layer keeps an extra
+  wire only where a member gained a letter. In the IR, `U` needs a wire for each
+  of its qubits, so a step that puts `U` into the body adds the missing wires.
+  `absorbCliffordRotation` keeps `U` outside the IR while it moves through the
+  body, and adds these wires only when a member needs them
+  ([pbc-absorption-cost.md](pbc-absorption-cost.md)). The first member that
+  anticommutes with `U` for `k = 2` gains all qubits of `U`, so both ways give
+  the same wires.
 - **Layers are rebuilt by splicing the body** (`pbc::rebuildLayer`), so members
   keep their handles. The function started private to the absorption and became
   public when `pbc::pruneLayers` needed it.
@@ -81,7 +85,9 @@ Rejected: moving a Clifford rotation past a whole layer in one rewrite, with a
 helper that places a Clifford rotation created inside a layer before or after
 it. It existed only to keep a non-Clifford rule in the verifier true between
 rewrites; with the rule in `pbc::verifyLayers`, it is extra code for the same
-result.
+result. The later loop over a layer body in
+[pbc-absorption-cost.md](pbc-absorption-cost.md) needs no second implementation:
+the steps and the loop use the same class.
 
 ## Validation
 
@@ -114,7 +120,8 @@ ctest --preset release -L pbc-harness
    commute with a whole earlier layer. `pbc::verifyLayers` still passes, but the
    postcondition and idempotence of `pbc-group-layers` can fail. Run
    `pbc-group-layers` again if the fixed point matters.
-4. **Cost.** Entering and exiting rebuild the layer in time linear in its number
-   of wires; the body moves by a splice.
+4. **Cost.** Entering and exiting take time linear in the number of wires of the
+   layer. They rebuild the layer only if its wires change; the body moves by a
+   splice.
 5. **Several Clifford rotations.** A Clifford rotation never moves past another
    one, inside or outside a layer.

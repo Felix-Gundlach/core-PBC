@@ -150,6 +150,14 @@ static LogicalResult verifyProductArity(Operation* op, ArrayAttr paulis,
 #define GET_OP_CLASSES
 #include "IR/PBCOps.cpp.inc"
 
+ArrayAttr mlir::pbc::getPauliProductAttr(MLIRContext* context,
+                                         ArrayRef<Pauli> letters) {
+  return ArrayAttr::get(context,
+                        llvm::map_to_vector(letters, [&](Pauli letter) {
+                          return Attribute(PauliAttr::get(context, letter));
+                        }));
+}
+
 // Adds the qubits, their result types, and the product and sign attributes.
 // Operation creation moves the attributes into the operation's properties.
 template <typename OpTy>
@@ -158,11 +166,8 @@ static void buildProduct(OpBuilder& builder, OperationState& state,
   auto* context = builder.getContext();
   state.addOperands(qubits);
   state.addTypes(qubits.getTypes());
-  state.addAttribute(
-      OpTy::getPaulisAttrName(state.name),
-      ArrayAttr::get(context, llvm::map_to_vector(paulis, [&](Pauli p) {
-                       return Attribute(PauliAttr::get(context, p));
-                     })));
+  state.addAttribute(OpTy::getPaulisAttrName(state.name),
+                     getPauliProductAttr(context, paulis));
   state.addAttribute(OpTy::getSignAttrName(state.name),
                      SignAttr::get(context, sign));
 }

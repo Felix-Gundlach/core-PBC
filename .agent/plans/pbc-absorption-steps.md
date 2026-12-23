@@ -2,6 +2,8 @@
 
 Status: complete. Implemented and validated locally; no hosted CI builds the
 harness. [pbc-mcr-merge.md](pbc-mcr-merge.md) builds on it.
+[pbc-absorption-cost.md](pbc-absorption-cost.md) later changed how the rewrites
+of decisions 1 and 3 work, but not their results.
 
 ## Outcome and scope
 
@@ -25,7 +27,7 @@ Absorption is now built on one step, declared in
 | Function                                       | Does                                                                |
 | ---------------------------------------------- | ------------------------------------------------------------------- |
 | `advanceCliffordRotation(rotation, rewriter)`  | One step; returns the rotation that continues, or null if removed   |
-| `absorbCliffordRotation(rotation, rewriter)`   | Repeats the step until the rotation is removed, or reports a block  |
+| `absorbCliffordRotation(rotation, rewriter)`   | Moves the rotation until it is removed, or reports a block          |
 | `absorbCliffordRotations(seeds, rewriter)`     | Sorts the seeds into program order and absorbs from the last        |
 | `populateAbsorbCliffordRotationPatterns(set)`  | Adds the pattern `AbsorbCliffordRotation`, which wraps one step     |
 
@@ -44,9 +46,11 @@ change.
    together with the operations that depend on the rotation. Every action
    replaces the rotation, so a caller continues with the returned handle. The
    step fails without a change and without a diagnostic if the rotation is
-   unsupported or blocked. The helpers (`dropIdentityQubits`,
-   `moveRotationPast`, `rebuildLayer`, `enterLayer`, `exitLayer`) take
-   `RewriterBase&` and return the continuing rotation.
+   unsupported or blocked. The class `MovingRotation` does the rewrites: it
+   takes the rotation out of the IR, moves its qubit values, and puts it back.
+   An operation that the rotation passes changes in place, or not at all if it
+   commutes with the rotation. The step creates it again only if it gains a
+   qubit.
 
    Reason: the pattern and direct callers need exactly one step, and because the
    step returns the replacement, a loop can follow the rotation without a
@@ -60,13 +64,17 @@ change.
    to the function body (`GreedyRewriteConfig::setScope`), or a rotation that
    leaves the layer stops.
 
-3. **`absorbCliffordRotation` repeats the step.** Each step moves the rotation
-   later in program order or removes it, so the loop ends. On a blocked step it
-   reports an error on the rotation and a note at its first blocking user; the
-   rotation stays where it is blocked, and the earlier steps stay applied. An
-   unsupported rotation (not a Clifford rotation directly in a function body or
-   in a layer there) gets the pass's existing "cannot be absorbed: the pass
-   supports…" error instead, without a change.
+3. **`absorbCliffordRotation` gives the result of repeated steps.** After each
+   step, it moves the rotation on with `MovingRotation::moveFreely`, which does
+   not create the rotation again for each operation that it passes. That
+   function stops where dependents must move or an operation blocks the
+   rotation, and the next step handles or reports this. Each part moves the
+   rotation later in program order or removes it, so the loop ends. On a blocked
+   step it reports an error on the rotation and a note at its first blocking
+   user; the rotation stays where it is blocked, and the earlier steps stay
+   applied. An unsupported rotation (not a Clifford rotation directly in a
+   function body or in a layer there) gets the pass's existing "cannot be
+   absorbed: the pass supports…" error instead, without a change.
 
 4. **`absorbCliffordRotations` absorbs the seeds from the last, without the
    driver.** It reports unsupported seeds first and skips them. It groups the
@@ -77,7 +85,7 @@ change.
    it continues, so each seed that stays gets its diagnostic, and it fails at
    the end if a seed stayed.
 
-   The waiting seeds keep valid handles: a step replaces only the rotation,
+   The waiting seeds keep valid handles: absorption replaces only the rotation,
    operations after it, and the layers it enters or leaves, whose bodies move
    without a copy; a rotation never moves past an earlier seed.
 
