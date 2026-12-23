@@ -164,6 +164,8 @@ ctest --preset release -L pbc-harness             # passes
 - **`pbc-mcr-merge` grows faster than the authors' code.** It is 5.2 times
   faster than `full_optimization` for `n = 9`, but only 1.3 times for `n = 12`.
   It can become slower on larger inputs, which were not measured.
+  [pbc-speedups.md](pbc-speedups.md) has later speedups; the comparison with the
+  authors' code was not repeated.
 - **One circuit above the optimum.** `fresh_with_swap/6/32` keeps 27 rotations
   with `pbc-merge-sweep`, while the padded sweep alone reaches 1.
 - **Planted optimum.** All benchmark programs have an optimum of 1 by

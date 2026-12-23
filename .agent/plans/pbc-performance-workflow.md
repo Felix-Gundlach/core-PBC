@@ -244,6 +244,10 @@ Local results:
 - **Noise near the threshold.** Moving the heap alone, through an edit of the
   script, changed single circuits by up to 1.3 % and the sum of two circuits by
   1.1 %. So a reported change of 1 to 2 % can have no real cause.
+- **Rebuilding shifts `pbc-sweep`.** Relinking the same code changed its count
+  by up to 7 % and its time by 2 to 5 %, because MLIR hashes addresses. For this
+  variant, decide by alternating time measurements and expect a clearly larger
+  gain. `pbc-merge` and `pbc-reduce` change by about 1 %.
 - **Assertions.** LLVM is installed with assertions, and the harness inherits
   them. Defining `NDEBUG` for the harness alone made the module crash. Numbers
   without assertions need an LLVM build without them.
