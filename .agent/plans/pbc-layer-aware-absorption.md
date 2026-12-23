@@ -4,7 +4,9 @@ Status: complete. A library feature: the harness pipeline
 (`PBC_Harness/Runtime/pipeline.cpp`) did not change.
 [pbc-absorption-steps.md](pbc-absorption-steps.md) later split the rewrite into
 reusable steps, and [pbc-layered-optimization.md](pbc-layered-optimization.md)
-builds on both.
+builds on both. Since [pbc-inlined-passes.md](pbc-inlined-passes.md), the layer
+passes absorb on inlined rotations, and only `pbc-absorb-clifford-rotations`
+moves Clifford rotations through layers.
 
 ## Outcome and scope
 
@@ -75,7 +77,7 @@ rotation of a merge does: it has the axis of a member.
   the same wires.
 - **Layers are rebuilt by splicing the body** (`pbc::rebuildLayer`), so members
   keep their handles. The function started private to the absorption and became
-  public when `pbc::pruneLayers` needed it.
+  public when `pbc::pruneLayers` (removed since then) needed it.
 - **Clifford rotations that a producer creates inside a layer are ordinary
   seeds.** No helper moves them out or splits the layer. They must commute with
   the later members on their wires; the pass does not check this.

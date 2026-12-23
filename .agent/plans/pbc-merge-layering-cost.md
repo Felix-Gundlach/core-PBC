@@ -7,6 +7,13 @@ Status: complete. Validated locally. Builds on
 [pbc-mcr-lazy-partner-scan.md](pbc-mcr-lazy-partner-scan.md). All numbers below
 are relative to the state with these plans unless they name the base revision.
 
+[pbc-inlined-passes.md](pbc-inlined-passes.md) replaced part 1: a step now
+updates the layering of inlined rotations from its placement, also after an
+absorption, and `updateMCRLayers`, `pruneLayers`, and the new layering after an
+absorption or a merge round no longer exist. Item 7 of part 1
+(`findMergeGroups`) and part 2 are unchanged. The problem, the measurements, and
+the reasons below explain why the layering is updated at all.
+
 ## Goal and scope
 
 Two independent parts, each with its own commit and criterion:
@@ -44,6 +51,8 @@ fixed points) took 29 % of the instructions of `pbc-mcr-sweep` before part 2,
 most of it for hash maps with one entry for each qubit value.
 
 ## Part 1: update the layering after a step
+
+_Replaced by [pbc-inlined-passes.md](pbc-inlined-passes.md), except for item 7._
 
 1. **`applyMCRWindow` updates the layering** (`MCRWindows.{h,cpp}`). It takes
    `RotationLayering&` and guarantees on success that this is the explicit

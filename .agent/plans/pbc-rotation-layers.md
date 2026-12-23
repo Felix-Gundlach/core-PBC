@@ -5,6 +5,8 @@ under [Limitations and follow-ups](#limitations-and-follow-ups) are open.
 [pbc-layered-optimization.md](pbc-layered-optimization.md) later made the
 `pbc.layer` operations the state of reduction and changed decisions 1, 5, 9, 12,
 and 13; this record describes the result.
+[pbc-inlined-passes.md](pbc-inlined-passes.md) then moved the work inside the
+passes back to inlined rotations; `pbc.layer` holds the layers between passes.
 
 ## Outcome and scope
 
@@ -35,8 +37,9 @@ any angle. [References](#references) lists the cited papers.
 3. **Reduce and group.** `pbc-group-layers` moves the rotations into layer order
    and wraps each layer in a `pbc.layer`. `pbc-reduce-layers` merges rotations
    with equal axes within the layers and absorbs the Clifford remainders until
-   no merge applies; it works on the `pbc.layer` operations and its output is
-   grouped ([pbc-layered-optimization.md](pbc-layered-optimization.md)).
+   no merge applies; it starts from the `pbc.layer` operations of its input, and
+   its output is grouped
+   ([pbc-layered-optimization.md](pbc-layered-optimization.md)).
    `pbc-inline-layers` flattens layers again. `pbc-simple-setup` runs grouping
    in the stage `layers` and reduction in the stage `reduced`, after absorption.
 
@@ -187,10 +190,12 @@ Read on 3 December 2026.
    `pbc-group-layers` creates layers, and `pbc-inline-layers` removes them. This
    record first decided to optimize on flat IR and to group only for consumers,
    as Catalyst does. [pbc-layered-optimization.md](pbc-layered-optimization.md)
-   replaced that decision: the `pbc.layer` operations are now the state that
-   `pbc-reduce-layers` and `pbc-mcr-merge` change in place, and consumers such
-   as schedulers, resource estimates, exports, and visualization read the same
-   operations.
+   replaced that decision: passes read the layers of their input and return
+   grouped output, and consumers such as schedulers, resource estimates,
+   exports, and visualization read the same operations. While a layer
+   optimization works, its rotations are inlined, and a `RotationLayering`
+   outside the IR holds the layers
+   ([pbc-inlined-passes.md](pbc-inlined-passes.md)).
 
    Rejected: flat IR only, which cannot represent a scheduler's sub-layers or a
    chosen grouping. Rejected: a discardable `pbc.layer = n` attribute on each
@@ -274,7 +279,7 @@ Read on 3 December 2026.
    | `qco-to-pbc`                                 | QCO input  | not applicable                                                                 | flat    |
    | `pbc-absorb-clifford-rotations`              | supported  | moves Clifford rotations through the layers                                    | grouped |
    | `pbc-reduce-layers`                          | groups it  | requires layered normal form; merges within the layers                         | grouped |
-   | `pbc-mcr-merge`                              | groups it  | requires layered normal form; changes the layers of each step                  | grouped |
+   | `pbc-mcr-merge`, `pbc-mcr-sweep`             | groups it  | requires layered normal form; rewrites within and between adjacent layers      | grouped |
    | `pbc-group-layers`                           | supported  | keeps fixed-point layers; otherwise inlines and recomputes them                | grouped |
    | `pbc-inline-layers`                          | no change  | inlines every layer                                                            | flat    |
    | `pbc::verifyNormalForm`                      | supported  | treats a layer like a rotation: no layer after a measurement                   | none    |
@@ -365,13 +370,14 @@ Read on 3 December 2026.
    [pbc-layered-optimization.md](pbc-layered-optimization.md) defines how
    reduction works on the layers; the merge rules of decisions 10 and 11 are
    unchanged.
-   - `pbc-reduce-layers` groups flat input, then merges within the layers of the
-     IR (`mergeWithinLayers`): every group with one axis in a layer (decision
-     10), followed by the absorption of the Clifford remainders (decision 11).
-     When no merge applies, it regroups to the fixed point and stops if that
-     changes nothing. A merge replaces the first member in place and removes the
-     others, so it moves no rotation. A merge with a Clifford part is skipped
-     where an axis qubit does not end after its measurements.
+   - `pbc-reduce-layers` moves flat input into its fixed-point layers or reads
+     the layers of grouped input, then merges within them (`mergeWithinLayers`):
+     every group with one axis in a layer (decision 10), followed by the
+     absorption of the Clifford remainders (decision 11). When no merge applies,
+     it regroups to the fixed point and stops if that changes nothing. A merge
+     replaces the first member in place and removes the others, so it moves no
+     rotation. A merge with a Clifford part is skipped where an axis qubit does
+     not end after its measurements.
    - `pbc-group-layers` checks the dependence condition, reorders the rotations
      by layer, keeping block order within a layer, and wraps each layer
      (`regroupLayers`). It changes nothing if the layers already are the fixed
@@ -433,7 +439,7 @@ Read on 3 December 2026.
     move with a rotation. Both passes check their input before any change:
     `pbc-group-layers` through `regroupLayers`, which counts each layer as a
     rotation on its qubits in the dependence check, and `pbc-reduce-layers`
-    through `ensureLayeredNormalForm`.
+    through `beginLayerOptimization`.
 
 13. **Harness stages.** `pbc-simple-setup` runs `pbc-group-layers` in the stage
     `layers` and then `pbc-reduce-layers` in the stage `reduced`, on the layers

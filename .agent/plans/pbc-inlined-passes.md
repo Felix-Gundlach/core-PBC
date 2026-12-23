@@ -1,530 +1,347 @@
 # Work on inlined rotations inside the PBC layer passes
 
-Status: proposed. The design was prototyped outside the source tree; numbers
-marked _prototype_ come from there. Reverses decision 1 of
-[pbc-layered-optimization.md](pbc-layered-optimization.md). Builds on
+Status: complete. Validated locally; no hosted CI builds the harness. The items
+under [Open items](#open-items) are open. This record reverses decision 1 of
+[pbc-layered-optimization.md](pbc-layered-optimization.md) for the inside of the
+passes and replaces the local updates of
+[pbc-merge-layering-cost.md](pbc-merge-layering-cost.md), part 1. It builds on
 [pbc-rotation-layers.md](pbc-rotation-layers.md),
-[pbc-merge-layering-cost.md](pbc-merge-layering-cost.md),
 [pbc-absorption-cost.md](pbc-absorption-cost.md), and
-[pbc-speedups.md](pbc-speedups.md). The baseline is the last commit of
-`pbc-speedups`, 3e81fd415.
+[pbc-speedups.md](pbc-speedups.md).
 
-## Goal and scope
+## Goal and outcome
 
-`pbc-reduce-layers`, `pbc-mcr-merge`, and `pbc-mcr-sweep` stop creating,
-splitting, rebuilding, and pruning `pbc.layer` operations while they work.
+`pbc-reduce-layers`, `pbc-mcr-merge`, and `pbc-mcr-sweep` used the `pbc.layer`
+operations of a function as their working representation. Every rewrite then had
+to split, create, rebuild, and prune layers, and to read a new layering from the
+changed operations. Now:
 
-- **Between passes** nothing changes: the IR holds the fixed-point layers as
-  `pbc.layer` operations.
-- **Inside a pass** the rotations lie directly in the function body. The pass
-  reads the layers at its start, inlines them at its first change, and writes
-  the fixed-point layers at its end. In between, a `RotationLayering` holds the
-  layers, and every rewrite updates it.
+- **Between passes** nothing changed: the IR holds the fixed-point layers as
+  `pbc.layer` operations, and `pbc-group-layers` after one of the three passes
+  changes nothing.
+- **Inside a pass** the rotations lie directly in the function body, and a
+  `RotationLayering` outside the IR holds the layers. The pass reads the layers
+  at its start, inlines them before its first change, and writes the fixed-point
+  layers at its end. Every rewrite in between updates the layering.
 
-Out of scope: the operation `pbc.layer`, `pbc-group-layers`,
-`pbc-inline-layers`, and `pbc-absorb-clifford-rotations`
-([decision 9](#decisions)).
+Input layers that are valid but not the fixed point still decide which rewrites
+a pass finds, because the pass reads them before it inlines them. Circuits,
+statistics, and diagnostics are those of the revision before the change, up to
+the [accepted differences](#accepted-differences).
 
-Requirements:
+On circuits with `n = 12` qubits and about 3 450 rotations, `pbc-mcr-sweep` is
+3.7 times as fast as before, `pbc-mcr-merge` 1.6 times, and `pbc-reduce-layers`
+1.6 times ([Measurements](#measurements)).
 
-1. Circuits and every statistic equal the baseline. The printed IR may differ
-   only in the qubit order of `pbc.layer` and the value names that follow from
-   it. The order of the members and of their operands stays.
-2. Valid input layers that are not the fixed point still work and are read
-   before inlining, because they decide which rewrites a pass finds.
-3. After a successful pass, `pbc-group-layers` changes nothing.
-4. The state after a failure is documented ([Failures](#failures)).
-5. Tests compare the maintained layering with the IR. No `assert` recomputes it,
-   because the benchmark build has assertions enabled.
-6. No pass becomes measurably slower.
+`pbc.layer`, `pbc-group-layers`, `pbc-inline-layers`, and
+`pbc-absorb-clifford-rotations` behave as before.
 
-The prototype meets all six; [Validation](#validation) has the evidence.
-Requirement 6 includes `pbc-group-layers`, which shares the layering analysis.
+| Path                                               | Contents                                                                                    |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `PBC_Harness/Analysis/Layering.{h,cpp}`            | The two states of `RotationLayering`, `computeFixedPointLayers`                             |
+| `PBC_Harness/Transforms/LayerEditing.{h,cpp}`      | `inlineLayers`, `writeLayers`, `dropEmptyLayers`, `regroupLayers`, `absorbPendingCliffords` |
+| `PBC_Harness/Transforms/LayerOptimization.{h,cpp}` | The start and the end of the three passes                                                   |
+| `PBC_Harness/Transforms/ReduceLayers.{h,cpp}`      | `mergeWithinLayers`, `mergeToFixedPoint`                                                    |
+| `PBC_Harness/Transforms/MCRWindows.{h,cpp}`        | `MCRPlacement`, `applyMCRWindow`                                                            |
+| `PBC_Harness/Transforms/MCRMerge.{h,cpp}`          | The placement of a merge step                                                               |
+| `PBC_Harness/Transforms/MCRSweep.{h,cpp}`          | The placement of an exchange, the sweep, and the padding attempts                           |
+| `PBC_Harness/Transforms/Passes.td`                 | The pass descriptions, the reference for behavior, input, and failures                      |
 
-## Problem
+## Where the time went
 
-Shares of the instructions of each pass (callgrind, one circuit with `n = 12`
-and 3 453 rotations, baseline). The shares are inclusive and overlap, so do not
-add them up.
+Shares of the instructions of each pass before the change, from callgrind on one
+circuit with `n = 12` and 3 453 rotations. The shares are inclusive and overlap,
+so they do not add up. A dash means that the share was not recorded.
 
 | Part                                            |  sweep |  merge | reduce |
 | :---------------------------------------------- | -----: | -----: | -----: |
 | `computeRotationLayering`, all calls            | 39.0 % |  5.7 % | 44.1 % |
 | `regroupLayers`                                 | 30.8 % |  8.2 % |      – |
-| Creating layers (`createLayer`)                 | 14.1 % |  7.4 % | 16.9 % |
+| Creating layers                                 | 14.1 % |  7.4 % | 16.9 % |
 | `reorderRotations`                              |  8.7 % |      – | 14.3 % |
-| `inlineLayer`                                   |  5.6 % |  3.0 % |      – |
-| `splitLayer`                                    |  4.2 % |  4.2 % |      – |
-| `pruneLayers`                                   |  2.0 % |  0.7 % |      – |
+| Inlining layers                                 |  5.6 % |  3.0 % |      – |
+| Splitting layers                                |  4.2 % |  4.2 % |      – |
+| Pruning layers                                  |  2.0 % |  0.7 % |      – |
 | `beginLayerOptimization`                        |  3.8 % |  4.8 % | 53.7 % |
 | `verifyLayeredNormalForm` at the end (`assert`) |      – |      – | 14.1 % |
 
-A dash means that the share was not recorded. The layer operations themselves
-cost less than the layerings that the passes compute again because the layers
-changed. The search for merge steps, 47.3 % of `pbc-mcr-merge`, does not change.
+The layer operations themselves cost less than the layerings that the passes
+computed again because the layers had changed. Removing only the operations
+would therefore have left most of the gain unused.
 
 ## Decisions
 
-1. **`RotationLayering` is the working representation; there is no new type.**
-   It keeps the form that `LayeringKind::Explicit` returns:
+1. **`RotationLayering` in its explicit form is the working representation.**
+   `rotations` lists the rotations in program order and `products` their axes.
+   `layerOf` never decreases, and each layer is a run of consecutive indices, so
+   program order and layer order are the same. `layerOps` tells where the layers
+   are. If it is not empty, the IR holds them, one operation for each layer. If
+   it is empty, the layering is _inlined_: the rotations lie in the function
+   body in the order of `rotations`, without another operation between them.
 
-   - `rotations` lists the rotations in program order, `products` their axes;
-   - `layerOf` never decreases, and `layers[l]` is a run of consecutive indices,
-     so program order and layer order are the same;
-   - `rotationsOnWire`, `naiveLayerOf`, and `numNaiveLayers` are empty.
-
-   `layerOps` tells where the layers live. If it is not empty, the IR still
-   holds them, one operation for each layer. If it is empty, the layering is
-   _inlined_: the rotations lie directly in the function body, without another
-   operation between them, in the order of `rotations`. No function may leave a
-   mixture. (Without any layer, both states are the same.)
-
-   A second type would duplicate the interface of `findMergeGroups`,
-   `findMCRMergeStep`, and `findMCRExchange`, which stay as they are.
+   The search functions `findMergeGroups`, `findMCRMergeStep`, and
+   `findMCRExchange` read the same fields as before and did not change. A second
+   type would have needed a second interface for them.
 
 2. **A pass inlines at its first change, not at its start.** A run of
-   `pbc-reduce-layers` or `pbc-mcr-merge` that changes nothing keeps its input
-   layers today, including the wires on which no member acts, the locations, and
-   the attributes. Inlining and writing them again would remove idle wires and
-   break requirement 1. `inlineLayers(layering, rewriter)` is therefore
-   idempotent, and each function that changes the IR calls it first.
-   `pbc-mcr-sweep` always inlines, because a sweep always removes idle wires.
+   `pbc-reduce-layers` or `pbc-mcr-merge` on fixed-point layers that finds
+   nothing must leave the function unchanged, including wires of a layer on
+   which no member acts, locations, and attributes. Inlining the layers and
+   writing them again would lose these. `inlineLayers(layering, rewriter)` does
+   nothing for an inlined layering, so each function that changes the IR calls
+   it first. `pbc-mcr-sweep` always inlines, because a sweep always removed such
+   wires.
 
-   This also lets the tests call the public functions on layered functions.
+3. **The layering updates its products by Pauli algebra.** Absorbing a π/4
+   rotation with axis `P` turns the axis `Q` of each later rotation that
+   anticommutes with `P` into `PQ`; a π/2 rotation changes only signs, which the
+   products do not hold. `absorbPendingCliffords` applies this rule, so an
+   absorption needs no new layering. It handles the last Clifford rotation
+   first, as the absorption does. The handles are read from the body again,
+   because absorption replaces a rotation that gains a qubit. This is the
+   largest single step for the sweep: alone it made `pbc-mcr-sweep` 1.55 times
+   as fast at `n = 12`, and changed the other two passes by at most 1 %.
 
-3. **Products hold axes only, and the layering updates them itself.** Signs and
-   exponents are read from the operations, as today. Absorbing a π/4 rotation
-   with axis P replaces the axis Q of each later rotation that anticommutes with
-   P by PQ. A π/2 rotation changes only signs. So the products follow from the
-   layering, without reading the IR again. This is part of the goal: every
-   rewrite that conjugates rotations keeps the layering up to date.
+4. **Wire numbers stay those of the first read.** A wire that loses its last
+   rotation keeps its number, so `numWires` can be larger than in a new
+   layering. The passes only test products for equality and commutation, and
+   neither depends on the numbering.
 
-4. **Wire numbers are those of the initial read.** They are never assigned
-   again. A wire that loses its last rotation keeps its number, so `numWires`
-   can be larger than that of a new layering, but never smaller. No consumer
-   depends on the numbering, only on equality and commutation of products.
+5. **The fixed point comes from the products.** `computeFixedPointLayers` is the
+   second half of `computeRotationLayering` and does not read the IR. A pass
+   calls it at its start and in each `regroupLayers`. A regroup cannot be a
+   local update, because one merge can move rotations in all later layers.
 
-5. **Empty layers of the input stay until the first rewrite with merges.**
-   Baseline behavior that the placement of the first merge step can see: "the
-   layer before the window" can be an empty one. The rules are:
+   Two details of the code look unnecessary, but each was measured:
 
-   - `mergeWithinLayers` and `applyMCRWindow` drop all empty layers of the
-     function after they applied at least one merge, and not before;
-   - `runMCRSweep` drops them at its start;
-   - `padMCRSweepLayers` skips them as positions and does not drop them;
-   - an exchange without merges cannot create one and does not look for them.
+   - **`computeFixedPointLayers` works on a local object** and moves it back at
+     the end. A loop through the reference executes 5 % more instructions (13.01
+     M against 12.43 M for 3 000 rotations) and makes `pbc-group-layers` 1.6 %
+     slower. The likely reason is that the compiler reads the fields again in
+     the inner loops. Local references (0.8 % slower) and a loop that is always
+     inlined into both callers (fewest instructions, also 0.8 % slower) were no
+     better.
+   - **`regroupLayers` copies the products when it sorts them.** Products on
+     many wires own heap memory. A moved product keeps its old address, so the
+     search for the next step reads memory in random order. With 5 000 rotations
+     on 2 000 qubits, moving them took 13.5 s instead of 10.4 s, at equal
+     instruction counts.
 
-6. **The fixed point is computed from the products.** A new function
-   `computeFixedPointLayers` does the second half of `computeRotationLayering`
-   without the IR. It runs once at the start and in each `regroupLayers` of a
-   pass. There is no other recomputation. `regroupLayers` cannot be updated
-   locally: one merge can move rotations in all later layers.
+6. **Placement is data that is decided before the rewrite.** A callback used to
+   find the layers next to the rewritten window in the IR. Inlined rotations do
+   not show these layers, and they are not needed: a rewrite permutes axes and
+   adds at most the axis of a pad, all known beforehand. `MCRPlacement` gives
+   the number of rotations that join the previous layer, the sizes of the new
+   layers, and the number that joins the next layer. The rules that decide it
+   are unchanged ([pbc-layered-optimization.md](pbc-layered-optimization.md),
+   decision 6, and [pbc-mcr-sweep.md](pbc-mcr-sweep.md), decision 6).
 
-7. **Placement is decided before the rewrite.** Today a callback finds the
-   layers next to the rewritten window in the IR. In flat IR it cannot, and it
-   need not: a rewrite permutes axes and adds at most the pad axis, all known
-   beforehand. `MCRPlacement` becomes data (see [Contracts](#contracts)).
+7. **Empty layers of the input stay until the first rewrite with a merge.** The
+   placement of a merge step can see such a layer as the layer before the
+   window, so dropping it earlier would change results. `mergeWithinLayers` and
+   `applyMCRWindow` drop all empty layers after they applied a merge.
+   `runMCRSweep` drops them at its start, and an exchange without a merge cannot
+   create one. `padMCRSweepLayers` skips them.
 
-8. **In-pass functions no longer check or fail where they cannot.**
-   `beginLayerOptimization` has checked the input, and rotations without an
-   operation between them can always be permuted. `regroupLayers(layering, …)`
-   and `padMCRSweepLayers` therefore return plain values.
+8. **Functions inside a pass return a failure only where they can fail.**
+   Rotations without another operation between them can always be reordered, so
+   `regroupLayers(layering, rewriter)` returns `bool` and `padMCRSweepLayers`
+   the number of pads. `writeLayers` fails if a layer is empty, not contiguous,
+   or has a Clifford member. Each of these means that the layering is stale.
+   Before it returns the failure, it inlines again what it wrote, so that no
+   function is left in a mixture of the two states.
 
-9. **`pbc-absorb-clifford-rotations` does not change.** It accepts input that is
-   not in normal form, keeps the given layers grouped, and does not promise the
-   fixed point. It computes no layering, so it has none to maintain, and
-   inlining would change its output. Its layer handling in
-   `CliffordAbsorption.cpp` and `rebuildLayer` stay. The in-place passes call
-   the same absorption on flat functions, which it already supports.
+9. **`pbc-absorb-clifford-rotations` stays as it is.** It computes no layering,
+   so it has none to maintain. It accepts input that is not in normal form,
+   keeps the given layers, and does not promise the fixed point, so inlining
+   would change its output. `rebuildLayer` stays for this pass. The three passes
+   call the same absorption on flat functions, which it supported before.
 
-10. **`regroupLayers(func, rewriter)` keeps its body.** `pbc-group-layers` and
-    tests use it. Sharing more code with the in-pass version made that pass up
-    to 6 % slower in the prototype, because it then sorted products that it
-    never reads.
+10. **`pbc-group-layers` keeps its own `regroupLayers(func, rewriter)`.**
+    Sharing more code with the version for a layering made that pass up to 6 %
+    slower, because it then sorted products that it never reads.
 
-## Contracts
+The change removed `pruneLayers`, `ensureLayeredNormalForm`, `updateMCRLayers`,
+and the placement callbacks with their `MCRRunRotation` list. Older records name
+them. No pass uses `splitLayer` any more; it stays as a public function for
+schedulers that split a layer, and for tests.
 
-Names are proposals; the contracts are binding. "Updates the layering" means: on
-success, `layering` describes the changed function as in decision 1.
+## State after a failure
 
-### `Analysis/Layering.h`
+A pass fails midway when a Clifford rotation cannot be absorbed, for example
+because the function returns its qubit.
 
-- `void computeFixedPointLayers(RotationLayering& layering)`. Input:
-  `rotations`, `products`, `numWires`. Overwrites all other fields with the
-  fixed point and clears `layerOps`. `rotations` keeps its order, so the layers
-  are index runs only after the sort of `regroupLayers`.
-  `computeRotationLayering(func, FixedPoint)` calls it.
+| Failure                                    | State of the function                         | Before this change                    |
+| :----------------------------------------- | :-------------------------------------------- | :------------------------------------ |
+| Input check, all three passes              | unchanged                                     | the same                              |
+| Midway in `pbc-reduce-layers`              | unchanged, because the pass works on a copy   | the same                              |
+| Midway in `pbc-mcr-merge`, `pbc-mcr-sweep` | flat, without a `pbc.layer`                   | partly rewritten, with its layers     |
+| Inside a padding attempt                   | as before this attempt, in fixed-point layers | the same                              |
 
-  **It must work on a local object:** move the argument into a local
-  `RotationLayering`, compute, and move it back at the end. Moving copies no
-  product. If the loop works through the reference, the layering executes 5 %
-  more instructions, and `pbc-group-layers` alone is 1.6 % slower. The likely
-  reason is that the compiler reads the fields again in the inner loops. A
-  comment in the code must say why the local object is there.
-- The comment of `RotationLayering` describes the two states of decision 1.
+After a midway failure in `pbc-mcr-merge` or `pbc-mcr-sweep`, the function
+verifies, is linear, and keeps its outcome distribution. It is not in normal
+form: it is partly optimized, and the blocked Clifford rotation remains in it.
+The layering is not valid any more, and the pass discards it.
 
-### `Transforms/LayerEditing.h`
+The function stays flat because a Clifford rotation cannot be a member of a
+layer, and no other operation may lie between two layers. Layers around it would
+not be in layered normal form either; they would only look like a valid result.
+There is no copy to restore, as before, because a copy would cost every
+successful run.
 
-- `void inlineLayers(RotationLayering&, RewriterBase&)` inlines each layer in
-  `layerOps` and clears the list. Handles and indices stay valid. Does nothing
-  if the layering is inlined.
-- `LogicalResult writeLayers(RotationLayering&, RewriterBase&)` calls
-  `groupLayer` for each layer and fills `layerOps`. Does nothing if `layerOps`
-  is not empty. Fails with a diagnostic if a layer is empty, has a Clifford
-  member, or is not contiguous; each of these means that the layering is stale.
-  It must diagnose an empty layer explicitly and not read its first member.
-- `void dropEmptyLayers(RotationLayering&)` removes empty layers and renumbers
-  `layerOf`. Requires an inlined layering.
-- `bool regroupLayers(RotationLayering&, RewriterBase&)` moves the rotations
-  into the fixed point and updates the layering. Returns false, without a change
-  to the IR, if `layerOf` and the number of layers already agree with it. An
-  empty layer therefore counts as a difference, as today. The result feeds
-  `num-regroups` and ends the loops.
+A padding attempt works on a copy of the function and of the layering. If it
+fails, `pbc-mcr-sweep` writes the layers of the original function before it
+returns the failure.
 
-  **When it sorts, it must copy the products, not move them.** Products on many
-  wires own heap memory. Moved products keep their old addresses, so the step
-  search then reads memory in random order. In the prototype this cost 30 % of
-  the time of `pbc-mcr-merge` and `pbc-mcr-sweep` for 5 000 rotations on 2 000
-  qubits (13.5 s instead of 10.4 s) with equal instruction counts. A comment in
-  the code must give this reason.
-- `FailureOr<RotationLayering> reorderIntoFixedPointLayers(func, rewriter)` for
-  flat input: checks as `ensureLayeredNormalForm` does today, with the same
-  diagnostics and before any change, moves the rotations with
-  `reorderRotations`, and returns the inlined fixed point.
-- `struct PendingClifford { PPROp rotation; PauliString product; size_t index; }`
-  is a Clifford rotation in the IR that is not in the layering. `index` is the
-  number of layering rotations before it.
-- `LogicalResult absorbPendingCliffords(func, layering, cliffords, rewriter)`.
-  Requires an inlined layering that is up to date except for the handles in
-  `rotations`, and `cliffords` in program order.
-  1. Read which Cliffords have `k = 2` before the absorption erases them.
-  2. Call `absorbCliffordRotations`. It absorbs later seeds first.
-  3. From the last to the first Clifford with `k = 2`, multiply each product
-     from `index` on that anticommutes with `product` by it. The order matters:
-     a later Clifford is gone when an earlier one moves, so no Clifford changes
-     the product of another.
-  4. Read `rotations` again from the body (`getOps<PPROp>()`). Absorption
-     replaces a rotation that gains a qubit, but keeps the number and the order
-     of the rotations. This step also runs for an empty list, because merges
-     create operations.
+The other functions of the module still run and end in fixed-point layers.
 
-### `Transforms/LayerOptimization.h`
+## Accepted differences
 
-- `FailureOr<RotationLayering> beginLayerOptimization(func, rewriter, counts)`.
-  Flat input: `reorderIntoFixedPointLayers`; `numRegroups` is 1, or 0 without
-  rotations. Layered input: `verifyLayeredNormalForm`, then the explicit
-  layering, with the IR unchanged; `numRegroups` is 0. `numLayersBefore` is that
-  of the fixed point, computed on a copy of the products.
-- `LogicalResult endLayerOptimization(func, layering, rewriter, counts)` takes
-  the counts from the layering and calls `writeLayers`. It keeps its one
-  `assert(verifyLayeredNormalForm(func))` for each function, which is no
-  recomputation of the layering.
+Compared with the revision before the change:
 
-### `Transforms/ReduceLayers.h`
-
-- `mergeWithinLayers(func, layering, rewriter, counts)` keeps its signature. If
-  no merge applies, IR and layering stay as they are. Otherwise the non-Clifford
-  rotations of a sum take the index and the layer of the first member with its
-  product, and the other members leave. A Clifford part follows them as a
-  `PendingClifford` whose `index` is the first index after them. Then drop empty
-  layers and absorb.
-- `mergeToFixedPoint(func, layering, rewriter, counts)` takes the layering and
-  updates it.
-- `reduceLayers` still works on a copy. `beginLayerOptimization` runs on the
-  copy, so all handles belong to it.
-
-### `Transforms/MCRWindows.h`
-
-- `struct MCRPlacement` with `unsigned numJoinPrevious`,
-  `SmallVector<unsigned, 5> newLayers`, and `unsigned numJoinNext` divides the
-  non-Clifford rotations of the result, in order: a prefix joins the previous
-  layer, then come new layers of the given sizes, and a suffix joins the next
-  layer. The numbers add up to the size of the result.
-- The _previous_ layer is the rest of the first window layer or, if that is
-  empty, the layer before it, even if that has no members. The _next_ layer is
-  defined in the same way at the last window layer.
-- `getMCRRemainder(layering, window, layer)` returns the members of a layer that
-  are not in the window.
-- `applyMCRWindow(func, layering, step, placement, rewriter)`:
-  1. inline the layers;
-  2. make the window contiguous with one `permuteRotations` over the window
-     layers: rest of the first layer, window, rest of the last layer. An
-     Endpoint middle layer is always wholly in the window. A Padded step has its
-     window in two layers;
-  3. rewrite and merge as today, in the same order;
-  4. replace the changed range of the layering, from the first to the last layer
-     that holds a window rotation, a partner, or a joined neighbour, and shift
-     the later layer numbers and indices;
-  5. drop empty layers if the step has merges;
-  6. absorb. The Clifford of a split has the index of the first result rotation.
-     The Clifford of a merge stands where the earlier of its two rotations was.
-
-### `Transforms/MCRMerge.h` and `Transforms/MCRSweep.h`
-
-- `applyMCRMergeStep` and `applyMCRExchange` keep their signatures and results.
-  - Merge step: the rules of `placeMCRRun` stay. After a split nothing joins the
-    previous layer, because the Clifford lies between.
-  - Exchange: new layers `{2, 2}` (Standard) or `{1, 2, 1}` (Endpoint). The last
-    group joins the remainder instead if there is one that it commutes with.
-- `runMCRSweep(func, layering, rewrite, rewriter, counts)` inlines and drops
-  empty layers at its start, then updates the layering.
-- `size_t padMCRSweepLayers(RotationLayering&, RewriterBase&)` updates the
-  layering and returns the number of pads. A pad needs the qubit values between
-  layers ℓ and ℓ+1. In flat IR, follow the operands of the chosen rotation
-  forward through layer ℓ, or backward through layer ℓ+1. Use a set of the
-  members or their indices, so that this stays linear.
-- **Padding attempt.** The function must be inlined before
-  `transformRotationsOnCopy` clones it. The attempt works on a copy of the
-  layering whose `rotations` are read from the clone, which has the same order.
-  If the attempt is kept, the copied layering replaces the original together
-  with the body. If not, the original layering is still valid.
-
-  If the attempt fails, `sweepWithMCR` calls `writeLayers` with the original
-  layering before it returns the failure. The function and this layering did not
-  change, and the layering is a fixed point, because each schedule ends with
-  `mergeToFixedPoint`. So the call cannot fail, and the documented contract
-  stays: the function keeps its state from before the attempt, with its layers.
-
-### Removed and kept
-
-| Function                                                        | Outcome | Reason                                       |
-| :-------------------------------------------------------------- | :------ | :------------------------------------------- |
-| `pruneLayers` (both)                                            | removed | layers are built once, from their members    |
-| `ensureLayeredNormalForm`                                       | removed | replaced by `beginLayerOptimization`         |
-| `MCRRunRotation`, `getMCRRunRotations`, `groupMCRLayer`         | removed | the placement is data                        |
-| `updateMCRLayers`, `countMCRSweepRotations`, the `pruned` flag  | removed | the layering is always current               |
-| `rebuildLayer`                                                  | kept    | `pbc-absorb-clifford-rotations`, tests       |
-| `splitLayer`                                                    | kept    | public function for sub-layers, tests        |
-| `groupLayer`, `inlineLayer`, `inlineLayers(root)`               | kept    | `writeLayers`, the inline and group passes   |
-| `permuteRotations`, `reorderRotations`, `scanBodyLayers`        | kept    | used as before                               |
-
-## Failures
-
-| Failure                                    | State of the function                                  |
-| :----------------------------------------- | :----------------------------------------------------- |
-| Input check                                | unchanged                                              |
-| Midway in `pbc-reduce-layers`              | unchanged, because the pass works on a copy            |
-| Midway in `pbc-mcr-merge`, `pbc-mcr-sweep` | flat: no `pbc.layer`; see below                        |
-| Inside a padding attempt                   | as before the attempt, with fixed-point layers         |
-| Several functions                          | the others still run and end with fixed-point layers   |
-
-A midway failure outside a padding attempt means that a Clifford rotation cannot
-be absorbed. The function then verifies, is linear, and keeps its outcome
-distribution, but it is not in normal form: it is partly optimized, and the
-blocked Clifford rotation remains in it. The layering is not valid afterwards.
-
-The function stays flat because a Clifford rotation cannot be in a layer and no
-other operation may lie between two layers. Layers around it would only look
-like a valid result. There is no copy to restore, as today: input whose
-absorption fails is outside what these passes support. Today such a function
-keeps layers, so this is a visible change, which `Passes.td` must state for both
-passes. The sentence of `pbc-mcr-sweep` about a failure in a padding attempt
-stays true and stays.
-
-Messages, locations, and notes of the diagnostics stay. MLIR's automatic note
-"see current operation" prints value numbers, which differ because the function
-is flat.
-
-Two further differences affect layers that a pass changes: the debug location of
-a `pbc.layer` is the fused location of its final members, and attributes that
-someone added to a `pbc.layer` by hand are lost.
-
-## Steps
-
-Each step builds, passes the tests, and equals the baseline. `writeLayers` right
-after a changed function keeps the callers that are still on the old form
-working; step 5 removes the last of these calls.
-
-Each commit also updates the documentation of the code that it changes: header
-comments, `Passes.td`, and `PBCOps.td` describe the code of the same commit.
-
-- [ ] 1. Split `computeFixedPointLayers` off `computeRotationLayering`. Document
-      the two states of `RotationLayering`. Measure `pbc-group-layers`.
-- [ ] 2. Add the functions of `LayerEditing.h`. `absorbPendingCliffords` first
-      reads all products from the IR again after an absorption.
-- [ ] 3. Convert `beginLayerOptimization`, `endLayerOptimization`,
-      `mergeWithinLayers`, and `mergeToFixedPoint`; `pbc-reduce-layers` is then
-      complete. Update its text in `Passes.td`.
-- [ ] 4. Convert `applyMCRWindow`, the merge step, and the exchange;
-      `pbc-mcr-merge` is then complete. Update its text in `Passes.td`, with the
-      state after a failure.
-- [ ] 5. Convert `runMCRSweep`, padding, and the padding attempts. Update the
-      text of `pbc-mcr-sweep` in `Passes.td`, with the state after a failure.
-      Now no pass works on `pbc.layer`, so also update `pbc.layer` in
-      `PBCOps.td`, `verifyLayeredNormalForm` in `NormalForm.h`, and what
-      `pbc-group-layers` and `pbc-inline-layers` say about the other passes.
-- [ ] 6. Remove the obsolete functions with their comments, and references to
-      them in other comments.
-- [ ] 7. Conjugate the products in `absorbPendingCliffords` (decision 3).
-
-Step 7 completes the goal: before it, the products are correct only because the
-IR is read again. It is about ten lines, has its own commit so that its gain can
-be measured alone, and makes the sweep 1.6 times as fast as step 6.
-
-**Recording phase.** After the final code is verified, a separate step turns
-this plan into a decision record and updates `LOCAL_BUILD.md` and the older plan
-records that call `pbc.layer` the working representation inside the passes. The
-steps above do not touch them.
-
-## Tests
-
-**Stale layering.** After each public step, a test calls `writeLayers`, which
-must succeed, and then the existing `expectExplicitLayering`. That compares
-handles, layers, layer operations, and, for each pair, equality and commutation
-of the products with a new explicit layering. The products agree in everything
-that the passes read. The next step inlines the layers again, so each step
-starts from the maintained layering. The checks of layered normal form, pruned
-layers, and outcome distribution stay. The one change to the helper: `numWires`
-must be at least that of the new layering, not equal (decision 4).
-
-**Changed tests.** Only calls change, not expectations. In the prototype, all
-271 C++ tests pass after this.
-
-- `runMCRStepsChecked` and `StepsKeepLayeredNormalForm`: flat input is grouped
-  with `groupFixedPointLayers` instead of `ensureLayeredNormalForm`; the
-  layering is also compared after each regroup.
-- `checkMCRExchanges`, `StandardSweepGuardsMergeOfFig6`,
-  `SkipsWindowAfterSeparateRemainder`, `SweepRemovesIdleWires`, and
-  `PadsPositionWithUnpairedFirstMember`: read the layering once, pass it on, and
-  also compare it after sweeps, merges, and padding.
-
-No test is removed.
-
-**New tests.**
-
-- `mergeWithinLayers` and `regroupLayers` on the random programs of
-  `test_pbc_layer_reduction.cpp`, with the comparison after each call. Sums with
-  a π/4 and with a π/2 part must both occur.
-- A run of `pbc-reduce-layers` and `pbc-mcr-merge` that finds nothing keeps
-  layered fixed-point input with an idle wire unchanged.
-- Input with empty layers before and after the window of the first merge step
-  and of a sweep.
-- `FailsWhenSplitCannotBeAbsorbed`, for merge and sweep: the failed function has
-  no `pbc.layer`, verifies, and is linear. A module with a second, valid
-  function: that one ends in its fixed-point layers.
-- An absorption that fails only inside a padding attempt: the function equals
-  the result of the pass without padding and is in layered normal form. This
-  flat three-qubit program that returns its qubits fails with
-  `padding-attempts=1` and succeeds without: `Z(1) +π/8`, `X(2) −π/8`,
-  `Y(1)X(2) +π/8`, `Y(1)Z(3) +π/8`, all with their qubits in parentheses. It has
-  the layers `{Z, X}` and `{YX, YZ}`.
-- `writeLayers` rejects an empty layer.
-
-**Check of the tests.** Break the update on purpose and expect a failure. In the
-prototype, the adapted tests fail for each of these eight changes: no
-conjugation; no new reading of the handles; the Cliffords matched to the wrong
-index; `index` too large by one after a merge within a layer, or after a window;
-no `dropEmptyLayers`; the handles of the original instead of the copy in a
-padding attempt; and the wrong member order around a pad. A missing
-`dropEmptyLayers` violates no other property of the layering, so `writeLayers`
-must reject empty layers.
+- **Qubit order of a layer.** The operands of a written `pbc.layer` follow the
+  first use by its final members. The names of the printed values change with
+  this order. The order of the members and of their operands is the same.
+- **Location of a changed layer.** It is the fused location of the final
+  members.
+- **Attributes that someone added to a `pbc.layer` by hand** are lost when a
+  pass writes the layers again. No pass or importer of the harness sets any.
+- **Value numbers in diagnostics.** MLIR's automatic note "see current
+  operation" prints value numbers, which differ because the function is flat.
+  Messages, locations, and the order of the diagnostics are the same.
+- **The function after a midway failure** ([above](#state-after-a-failure)).
 
 ## Validation
 
-The scripts are in `PBC_Harness/benchmark_runs/inlined-2026-12/tools/`, which
-Git ignores. Run each against a copy of the baseline module.
+The baseline is revision `3e81fd415`, the last commit of `pbc-speedups`. The
+final code is `7f2cfe16f`.
 
-1. All C++ and Python tests of the harness, and C++ lint.
-2. `equiv2.py`: 11 810 runs. Circuits, statistics, and the IR up to the qubit
-   order of layers must be equal.
-3. `layered.py` with several seeds: random handwritten IR, mostly with layers
-   that are not the fixed point, with empty layers and idle wires. It also
-   checks that `pbc-group-layers` changes nothing afterwards. It reports the
-   failing runs as different (`diags`); compare these without value numbers.
-4. `abtime.py` for `n` = 6, 9, and 12, and the padded variants.
-5. Times of programs unlike the benchmark, at least: 5 000 rotations of weight 2
-   on 2 000 qubits, a program of commuting rotations, one with many merges,
-   layered input, and `pbc-group-layers` alone.
-6. `pbc-group-layers` alone, against the baseline and with a second copy of the
-   baseline as control. Use new processes in each round, because the addresses
-   of a process shift all of its times. **Criterion:** the mean ratio over the
-   programs lies within 1 % of 1, and no program lies outside the range of the
-   control by more than 1 %. If the final code misses this, compare the
-   instructions of the layering functions with callgrind first. The fallback is
-   to define the loop once as an always inlined `static` function that both
-   public functions call. It has the fewest instructions, but was no faster than
-   local references in the prototype (0.992), so measure it too.
-7. Once, with a temporary build that is not committed: compare the layering with
-   the IR after every update in the runs of 2 and 3.
+- **Tests.** 277 C++ and 87 Python tests pass. No earlier test was removed.
+  After each public step, a test writes the layers and compares the maintained
+  layering with one that is read from the IR: handles, layers, layer operations,
+  and, for each pair of rotations, equality and commutation of the products
+  (`expectExplicitLayering`). The next step starts from the maintained layering.
+- **Programs of the benchmark.** In 11 810 runs, ten pipelines on 1 181
+  programs, circuits, statistics, and counts equal the baseline. The IR is equal
+  up to the qubit order of layers and value names; the raw text differs in 904
+  runs.
+- **Handwritten layers.** 66 000 runs on 6 000 random programs, most of them
+  with layers that are not the fixed point, with empty layers, or with idle
+  wires, show no difference either. `pbc-group-layers` changes nothing after a
+  successful pass. 417 of these runs fail in both versions with equal
+  diagnostics up to value numbers. In 269 of them, the IR after the failure
+  differs, as described above.
+- **Failures inside a padding attempt.** 143 runs fail there. All verify, keep
+  their layers, and equal the baseline. 140 equal the result without padding; in
+  the other three, an earlier attempt had been kept.
+- **Stale layerings.** A temporary build compared the layering with the IR after
+  every update in the 11 810 runs and in 11 000 runs on handwritten layers, and
+  found no difference. It ran on `3bac4062d`; the commit after it changed only
+  an assertion, comments, and tests.
+- **Deliberate defects.** The tests fail for each of these: no conjugation of
+  the products, the wrong order of the products after a regroup, a π/2 rotation
+  that conjugates like a π/4 rotation, no new reading of the handles, a wrong
+  index of a Clifford rotation after a merge or a window, Clifford rotations
+  matched to the wrong index, no removal of empty layers, handles of the
+  original in a padding attempt, and the wrong member order around a pad.
 
-**Results of the prototype.**
+`uvx nox -s cpp-lint` was not run, because its compile database has no harness
+sources; `clang-tidy` with `mlir/.clang-tidy` reports nothing in the changed
+handwritten files. The documentation build was not run.
 
-- Check 2: 11 810 equal; the raw IR differs in 904 runs, as allowed.
-- Check 3: 88 000 runs with four seeds. No difference in success, statistics, or
-  IR. 637 runs fail in both versions. The diagnostics of the 142 failing runs of
-  one seed were compared and agree up to value numbers.
-- Check 7: no stale layering in 11 810 and 44 000 runs.
-- Check 4, median seconds of five circuits, baseline / prototype, in the table
-  below. The padded variants gain nearly the same at `n` = 6 and 9.
-- Without step 7 and with a fixed point computed from the IR, `n = 12` gives
-  2.0× for the sweep, 1.6× for merging, and 1.4× for reducing. The fixed point
-  from the products adds 3 to 7 %, step 7 adds 60 % for the sweep only.
-- Check 5: the three passes are between 1.03 and 3.8 times as fast as before in
-  10 programs with 5 pipelines. On 2 000 qubits, where the step search takes
-  nearly all of the time, they are equal within 2 %.
-- Checks 5 and 7, the padded variants of check 4, three of the four seeds of
-  check 3, the numbers without step 7, and the eight deliberate changes under
-  [Tests](#tests) ran before the last two changes to the prototype, the local
-  object and the layers after a failed padding attempt. All other results are
-  from the final prototype. `pbc-mcr-merge` on 2 000 qubits was measured again
-  and is within 1 % of the baseline.
-- Check 6: `pbc-group-layers` is as fast as the baseline. The ratios of ten
-  programs are between 0.995 and 1.005 with a mean of 1.001; those of the
-  control are between 0.991 and 1.011.
-- Failures inside a padding attempt: in 143 such runs, the IR equals the
-  baseline up to the qubit order of layers.
+## Measurements
 
-Variants of `computeFixedPointLayers`, for `pbc-group-layers` alone in one
-measurement. The instructions are those of the layering without its callees, for
-3 000 rotations; the ratio is the mean of baseline time / time. The results of
-check 6 come from a second, independent measurement of the last variant:
+Release build with assertions, one desktop machine with six cores (AMD Ryzen 5
+4500U) under WSL2, nothing else running. The baseline and the final build ran
+alternately.
 
-| Variant                                      | Instructions | Ratio |
-| :------------------------------------------- | -----------: | ----: |
-| Baseline                                     |      12.43 M | 1.000 |
-| Second copy of the baseline                  |      12.43 M | 1.002 |
-| Baseline with an unused function (layout)    |      12.43 M | 1.000 |
-| Loop through the reference                   |      13.01 M | 0.984 |
-| Local references to `products` and `layerOf` |      12.79 M | 0.992 |
-| Loop always inlined into both callers        |      12.25 M | 0.992 |
-| **Local object, moved in and out**           |      12.50 M | 1.002 |
+**Benchmark circuits.** Median pass time in seconds of five circuits with five
+repetitions, before / after:
 
-Medians of check 4:
-
-| `n` | sweep                 | merge                 | reduce                |
+| `n` | `pbc-mcr-sweep`       | `pbc-mcr-merge`       | `pbc-reduce-layers`   |
 | --: | :-------------------- | :-------------------- | :-------------------- |
-|   6 | 0.0131 / 0.0036, 3.7× | 0.0082 / 0.0038, 2.1× | 0.0018 / 0.0013, 1.4× |
-|   9 | 0.0549 / 0.0173, 3.2× | 0.0278 / 0.0145, 1.9× | 0.0052 / 0.0037, 1.4× |
-|  12 | 0.5930 / 0.1594, 3.7× | 0.2452 / 0.1497, 1.6× | 0.0281 / 0.0186, 1.5× |
+|   6 | 0.0129 / 0.0035, 3.7× | 0.0079 / 0.0037, 2.1× | 0.0018 / 0.0013, 1.4× |
+|   9 | 0.0561 / 0.0165, 3.4× | 0.0297 / 0.0158, 1.9× | 0.0053 / 0.0038, 1.4× |
+|  10 | 0.2329 / 0.0605, 3.9× | 0.1308 / 0.0770, 1.7× | 0.0168 / 0.0113, 1.5× |
+|  12 | 0.5947 / 0.1611, 3.7× | 0.2481 / 0.1524, 1.6× | 0.0292 / 0.0188, 1.6× |
 
-Not run on the prototype: the Python tests and C++ lint. Times are from one
-desktop machine with assertions enabled.
+With padding, three repetitions at `n` = 6, 9, and 12 give 3.9, 3.5, and 3.8 for
+the sweep and 2.1, 2.0, and 1.6 for merging. Two runs of one build give ratios
+between 0.98 and 1.02.
 
-## Risks
+**`pbc-group-layers` alone** is as fast as before. Over ten programs in new
+processes, the geometric mean of baseline time / time is 0.997, and 1.003 for a
+second copy of the baseline. Single programs lie between 0.972 and 1.009, and
+between 0.981 and 1.014 for the copy. The lowest value of both belongs to the
+same program.
 
-- **A stale layering gives a wrong choice, not a crash.** The program can stay
-  equivalent, so only the comparison finds it. This is why each update belongs
-  to one function and each public step is compared.
-- **Memory order of the products** (`regroupLayers` above). Only wide programs
-  show it, and instruction counts do not.
-- **Layer numbers in the placement.** Empty layers, windows at both ends of the
-  function, and partners outside the window layers are the cases to test.
-- **Long flat blocks.** MLIR numbers the operations of a block again after
-  insertions when their order is asked for. The measured programs show no loss.
+**Other programs.** Eleven programs unlike the benchmark, with sparse, dense,
+commuting, and often equal rotations, show the limits:
+
+- On ten of them, the three passes are 1.01 to 3.9 times as fast as before. The
+  gain is smallest for `pbc-mcr-merge` on 4 000 rotations of weight 2 on 500
+  qubits.
+- On the widest one, 5 000 rotations of weight 2 on 2 000 qubits,
+  `pbc-reduce-layers` is 1.4 times as fast, and merging and sweeping take as
+  long as before, because the search for steps takes nearly all of the time. The
+  mean time of six runs in new processes changes by −0.4 % for the sweep, +0.6 %
+  for merging, and +0.4 % for the sweep with three padding attempts, and the
+  median by −0.5 %, +1.7 %, and +0.6 %. For a second copy of the baseline, the
+  mean changes by −0.5 %, −0.3 %, and −0.3 %. Single runs of one build vary by 2
+  to 5 %, so this shows neither a loss nor a gain.
+
+The times of `n ≤ 12` say nothing about larger circuits, and the comparison with
+the authors' code in [pbc-mcr-benchmark.md](pbc-mcr-benchmark.md) was not
+repeated. The raw results and the scripts are in
+`PBC_Harness/benchmark_runs/inlined-2026-12/`, which Git ignores.
+
+## What to watch for
+
+- **A stale layering gives a wrong choice, not a crash.** The program can even
+  stay equivalent, so only the comparison with the IR finds it. A new function
+  that adds, removes, moves, or conjugates rotations must update the layering
+  itself, and its test must compare it after each public step. Do not put the
+  comparison into an `assert`: the benchmark build has assertions, and it would
+  distort every timing.
+- **Memory order matters on wide programs**, and instruction counts do not show
+  it (decision 5). Time a change to `regroupLayers` or to the products on a
+  program with many qubits too.
+- **Layer numbers in a placement.** Empty layers, windows at both ends of the
+  function, and merge partners outside the window layers are the cases to test.
 
 ## Rejected alternatives
 
-- **Inline at the start of every pass.** Changes runs that find nothing
+- **Inline at the start of every pass.** It changes runs that find nothing
   (decision 2).
-- **Read the layering again after each absorption.** This is the state before
-  step 7. It meets the goal, but the sweep gains 2.0× instead of 3.6×.
-- **Keep the layers as `pbc.layer` and only cache the layering.** The passes
-  would still pay for creating, splitting, and pruning, and every handle in
+- **Read the layering again after each absorption.** It is correct and simpler,
+  but the sweep keeps much less of the gain (decision 3). A prototype that did
+  this, and also computed each fixed point from the IR, made the sweep 2.0 times
+  as fast at `n = 12`; the final prototype reached 3.7 times.
+- **Keep the layers in the IR and only cache the layering.** The passes would
+  still pay for creating, splitting, and pruning layers, and every handle in
   `layerOps` would have to follow each change.
 - **Mark the layers with attributes on flat rotations.** Every rewrite would
-  have to update attributes, and stale ones would survive the pass.
-- **Write layers around the blocked Clifford rotation after a failure.** The
-  result would not be in layered normal form either ([Failures](#failures)).
-- **A copy to restore after a failure.** It costs every successful run.
-- **Check the layering in an `assert`.** It would distort every timing of the
-  benchmark build.
+  have to update the attributes, and stale ones would survive the pass.
+- **Layers around the blocked Clifford rotation, or a copy to restore, after a
+  failure.** See [State after a failure](#state-after-a-failure).
+
+## Open items
+
+- **The search for steps** is now the largest part of `pbc-mcr-merge`, and takes
+  nearly all of the time of merging and sweeping on very wide programs. This
+  change does not touch it. [pbc-speedups.md](pbc-speedups.md) lists ideas.
+- **The assertion at the end of each pass**, `verifyLayeredNormalForm`, is older
+  than this change and stays. It took 14 % of the instructions of
+  `pbc-reduce-layers` before the change, so timings with assertions overstate
+  the cost of that pass.
+- **The conjugation of the products** costs one test for each π/4 rotation and
+  each rotation after it. It is cheap at the measured sizes.
+- **Flat input to `pbc-mcr-sweep`** computes the fixed point twice at the start:
+  once for the input, and once in the regroup before the first sweep, which then
+  changes nothing.
+- **Tests can hang instead of fail.** If the products have the wrong order after
+  a regroup, some tests that run a whole pass do not terminate.
+  `MergingAndRegroupingUpdateLayering`, `StepsKeepLayeredNormalForm`, and
+  `ScheduleStepsUpdateLayering` report this defect directly, so run them alone
+  if the suite hangs. A guard in the library would only serve a state that
+  correct code never reaches.

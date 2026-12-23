@@ -192,6 +192,10 @@ In the prototype, absorption then takes about a quarter of the instructions of
 the sweep. Computing layerings takes 36 %, much of it after splits. Because
 absorption now keeps most operations, a later plan could update the products and
 layers of only the changed rotations.
+[pbc-inlined-passes.md](pbc-inlined-passes.md) does this: the layering
+conjugates its products itself, and the three layer passes absorb on inlined
+rotations. The path through `pbc.layer` operations and `rebuildLayer` remains
+for `pbc-absorb-clifford-rotations`.
 
 ## Relation to the other ideas
 

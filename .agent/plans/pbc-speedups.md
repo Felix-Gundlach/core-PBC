@@ -3,6 +3,8 @@
 Status: complete. Validated locally; no hosted CI builds the harness. Builds on
 [pbc-mcr-performance.md](pbc-mcr-performance.md) and measures with the workflow
 of [pbc-performance-workflow.md](pbc-performance-workflow.md).
+[pbc-inlined-passes.md](pbc-inlined-passes.md) continues from the result of this
+record.
 
 ## Goal and scope
 
@@ -136,7 +138,9 @@ outputs. The outputs equal those of the base, which passed the exact check for
 
 ## Remaining opportunities
 
-Shares of the instructions of a pass, for one circuit with `n = 12`:
+Shares of the instructions of a pass, for one circuit with `n = 12`.
+[pbc-inlined-passes.md](pbc-inlined-passes.md) has since done the second and the
+fourth item:
 
 - **The step search of `pbc-mcr-merge` (47 %)** starts again at the first layer
   after each step. Skipping layers needs a proof that it finds the same step.
@@ -147,7 +151,7 @@ Shares of the instructions of a pass, for one circuit with `n = 12`:
   risky as step 4.
 - **Vectors of `PauliString` (8 % of the merge)** move all later products when a
   step removes rotations.
-- **`placeMCRRun`** builds a map of all rotations for each step, but needs only
-  the two layers next to the window.
+- **`placeMCRRun`** (removed since then) builds a map of all rotations for each
+  step, but needs only the two layers next to the window.
 - **Letter attributes (9 % of the sweep)** are looked up again for each changed
   product. A prototype saved 3 to 4 %, which is within the noise.

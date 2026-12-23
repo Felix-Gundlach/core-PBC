@@ -228,9 +228,12 @@ and `YII`): 8 → 6. The reverse program has the fixed-point layers
    `O(Σ_ℓ (m_ℓ·m_{ℓ+1}² + m_ℓ²·m_{ℓ+1})·W/64)` for the condition tests, plus at
    most `O(n·W/64)` for each candidate's scans.
 
-8. **Application.** `applyMCRMergeStep` handles `Padded` with the existing
-   steps. `exposeMCRWindow` makes the three rotations contiguous (it loops over
-   the window's layers). The step calls `applyPaddedStandardMCR` and puts the
+8. **Application.** _[pbc-inlined-passes.md](pbc-inlined-passes.md) replaced the
+   helpers named here: the step reorders inlined rotations and decides the
+   placement before the rewrite. The placement rules are unchanged._
+   `applyMCRMergeStep` handles `Padded` with the existing steps.
+   `exposeMCRWindow` makes the three rotations contiguous (it loops over the
+   window's layers). The step calls `applyPaddedStandardMCR` and puts the
    five-rotation run into layers with `placeMCRRun`, merges with
    `mergeRotationGroup`, absorbs, and prunes as before. A padded step can add up
    to three layers instead of two: `Y | P, Q | X, S` are three runs of commuting
@@ -249,21 +252,21 @@ and `YII`): 8 → 6. The reverse program has the fixed-point layers
    ```text
    loop:
      mergeWithinLayers
-     step = findMCRMergeStep(explicit layering, options without padded)
+     step = findMCRMergeStep(layering, options without padded)
      if step: apply; continue
-     if regroupLayers changed the IR: continue
+     if regroupLayers changed the layers: continue
      if options.padded:
-       step = padded search on the (fixed-point) explicit layering
+       step = padded search on the (fixed-point) layering
        if step: apply; continue
      stop
    ```
 
-   `regroupLayers` changed nothing, so the layering computed before it is still
-   valid for the padded search. Without `padded`, the pass output does not
-   change. With it, every program that the pass reduces without it first goes
-   through the same steps, so the comparison isolates the effect of padding, and
-   the π/8 count with `padded` is never higher than without it. This matches
-   "between optimization iterations" in the paper and the authors' code.
+   `regroupLayers` changed nothing, so the layering is still valid for the
+   padded search. Without `padded`, the pass output does not change. With it,
+   every program that the pass reduces without it first goes through the same
+   steps, so the comparison isolates the effect of padding, and the π/8 count
+   with `padded` is never higher than without it. This matches "between
+   optimization iterations" in the paper and the authors' code.
 
 10. **Pass interface.** `rewrites` accepts `padded`; other values fail with a
     diagnostic that names the three accepted values. The default stays

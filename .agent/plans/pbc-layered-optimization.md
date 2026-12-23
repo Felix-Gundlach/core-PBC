@@ -6,6 +6,14 @@ record changed decisions of [pbc-rotation-layers.md](pbc-rotation-layers.md) (1,
 5, 9, 12, and 13) and [pbc-mcr-merge.md](pbc-mcr-merge.md) (3, 5, 7, 8, 9, 10,
 and 11); both records describe the result and link here.
 
+**Decision 1 now holds only between the passes.** Inside `pbc-reduce-layers`,
+`pbc-mcr-merge`, and `pbc-mcr-sweep`, the rotations are inlined, and a
+`RotationLayering` outside the IR holds the layers.
+[pbc-inlined-passes.md](pbc-inlined-passes.md) records this change and its
+reasons. The contract between the passes (decision 2), the strategy (decision
+3), the placement rules (decision 6), and the results still apply. Notes below
+mark the decisions of which only the reasons and the results are current.
+
 ## Outcome and scope
 
 The `pbc.layer` operations of a function are the layering that the optimizations
@@ -41,7 +49,7 @@ measurement layers.
 | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
 | `PBC_Harness/Analysis/Layering.{h,cpp}`                            | `LayeringKind`, `RotationLayering::layerOps`, and the explicit layering                        |
 | `PBC_Harness/Analysis/NormalForm.{h,cpp}`                          | `verifyLayeredNormalForm`                                                                      |
-| `PBC_Harness/Transforms/LayerEditing.{h,cpp}`                      | `regroupLayers`, `ensureLayeredNormalForm`, `rebuildLayer`, and `pruneLayers`                  |
+| `PBC_Harness/Transforms/LayerEditing.{h,cpp}`                      | `regroupLayers` and `rebuildLayer`; the other helpers of this record were removed later        |
 | `PBC_Harness/Transforms/ReduceLayers.{h,cpp}`                      | `mergeWithinLayers`, `mergeRotationGroup` across blocks, and the loop of `pbc-reduce-layers`   |
 | `PBC_Harness/Transforms/MCRMerge.{h,cpp}`, `MCRWindows.{h,cpp}`    | The layered `applyMCRMergeStep` (`applyMCRWindow`) and the loop of `pbc-mcr-merge`             |
 | `PBC_Harness/Transforms/Passes.td`, `IR/PBCOps.td`                 | The pass descriptions and the `pbc.layer` description, the reference for behavior and failures |
@@ -111,7 +119,10 @@ contract case for regrouping when stuck.
 
 ## Decisions
 
-1. **Layers are the working representation of layer-based optimizations.** This
+1. **Layers are the working representation of layer-based optimizations.**
+   _Reversed for the inside of the passes by
+   [pbc-inlined-passes.md](pbc-inlined-passes.md): `pbc.layer` carries the
+   layers from pass to pass, and a pass inlines them while it works._ This
    replaces [rotation-layers decision 1](pbc-rotation-layers.md#decisions)
    ("optimize flat, group explicitly") and the flat input of
    [MCR-merge decision 7](pbc-mcr-merge.md#decisions). `pbc.layer` is the state
@@ -188,8 +199,10 @@ contract case for regrouping when stuck.
      layer acts. Inlining first would be exact, but could fail after a change.
 
 5. **The MCR step works on the layers through split, inline, and regroup
-   helpers.** `applyMCRMergeStep` requires layered normal form and the explicit
-   layering; `Transforms/MCRMerge.h` lists its steps. The decisions behind them:
+   helpers.** _Replaced by [pbc-inlined-passes.md](pbc-inlined-passes.md): the
+   step reorders inlined rotations, and `pruneLayers` no longer exists._
+   `applyMCRMergeStep` requires layered normal form and the explicit layering;
+   `Transforms/MCRMerge.h` lists its steps. The decisions behind them:
    - **The window becomes contiguous by splitting, not by reordering the
      function.** `splitLayer` gives each window rotation its own one-member
      layer, at the end of the first window layer and at the start of the later
@@ -243,7 +256,9 @@ contract case for regrouping when stuck.
    in the authors' code. They break the `pbc.layer` contract and need the
    authors' guards.
 
-7. **Plain merging within layers does not regroup.** `mergeWithinLayers` merges
+7. **Plain merging within layers does not regroup.** _Still so, but on inlined
+   rotations; dropping empty layers from the layering replaces the pruning
+   ([pbc-inlined-passes.md](pbc-inlined-passes.md))._ `mergeWithinLayers` merges
    each group of one layer whose sum has fewer non-Clifford rotations, absorbs
    the Clifford remainders, and prunes the layers, until no merge applies. It
    takes the explicit layering of the function and keeps it up to date.
@@ -253,18 +268,20 @@ contract case for regrouping when stuck.
    [rotation-layers decisions 10 and 11](pbc-rotation-layers.md#decisions) are
    unchanged; `reachesQubitEnd` sees through layers.
 
-8. **Input of both passes.** `ensureLayeredNormalForm` accepts a function in
-   layered normal form, unchanged, or a flat function in PBC normal form that
-   passes `checkReorderable`, which it groups with `regroupLayers`. It checks
-   before any change; other input fails with a diagnostic and without a change,
-   for example layers with an operation between them. Flat input that
-   `checkReorderable` rejects, such as a register round trip between two
-   rotations or an allocation after a `qco.sink` between rotations, therefore
-   fails in `pbc-reduce-layers` too, because its output must be grouped. The
-   flat `pbc-reduce-layers` accepted such input and kept it flat, so the pass
-   now supports less input than before. `pbc-group-layers` rejects such input as
-   well, so in `pbc-simple-setup` these programs already fail at the `layers`
-   stage. For the allocation, the qubit-reuse follow-up of
+8. **Input of both passes.** _The accepted input is unchanged;
+   `beginLayerOptimization` replaces `ensureLayeredNormalForm`
+   ([pbc-inlined-passes.md](pbc-inlined-passes.md))._ `ensureLayeredNormalForm`
+   accepts a function in layered normal form, unchanged, or a flat function in
+   PBC normal form that passes `checkReorderable`, which it groups with
+   `regroupLayers`. It checks before any change; other input fails with a
+   diagnostic and without a change, for example layers with an operation between
+   them. Flat input that `checkReorderable` rejects, such as a register round
+   trip between two rotations or an allocation after a `qco.sink` between
+   rotations, therefore fails in `pbc-reduce-layers` too, because its output
+   must be grouped. The flat `pbc-reduce-layers` accepted such input and kept it
+   flat, so the pass now supports less input than before. `pbc-group-layers`
+   rejects such input as well, so in `pbc-simple-setup` these programs already
+   fail at the `layers` stage. For the allocation, the qubit-reuse follow-up of
    [pbc-rotation-layers.md](pbc-rotation-layers.md#limitations-and-follow-ups)
    would lift this; for the register round trip, no change is planned. The other
    failure rules stay: `pbc-reduce-layers` keeps its copy and its skipped merges
@@ -342,8 +359,8 @@ Mutation checks:
    at 4 rotations, and four other MCR tests fail.
 2. Let placement join a rotation to `P` that anticommutes with a member:
    `verifyLayers` fails in `StepsKeepLayeredNormalForm`.
-3. Skip `pruneLayers` after a step: the empty-layer and idle-wire checks of
-   `StepsKeepLayeredNormalForm` fail.
+3. Skip `pruneLayers` (removed since then) after a step: the empty-layer and
+   idle-wire checks of `StepsKeepLayeredNormalForm` fail.
 4. Never regroup in `pbc-reduce-layers`: the outcome cases and the random
    programs fail, because the result is not the fixed point.
 
@@ -376,12 +393,15 @@ run, because its compile database has no harness sources.
 
 ## Limitations and follow-ups
 
-- **Each step of `pbc-mcr-merge` still costs a pass over all rotations.** A step
-  that absorbs no Clifford rotation updates the layering from the layers that it
-  changed ([pbc-merge-layering-cost.md](pbc-merge-layering-cost.md)), as the
-  exchanges of `pbc-mcr-sweep` do. But the placement still builds a map of the
-  handles of all rotations, `findMergeGroups` reads all layers, and an
-  absorption requires a new layering, because it conjugates later rotations.
+- **Each step of `pbc-mcr-merge` still costs a pass over all rotations.**
+  _Partly done in [pbc-inlined-passes.md](pbc-inlined-passes.md): the placement
+  builds no map, and an absorption updates the products without a new layering.
+  `findMergeGroups` still reads all layers._ A step that absorbs no Clifford
+  rotation updates the layering from the layers that it changed
+  ([pbc-merge-layering-cost.md](pbc-merge-layering-cost.md)), as the exchanges
+  of `pbc-mcr-sweep` do. But the placement still builds a map of the handles of
+  all rotations, `findMergeGroups` reads all layers, and an absorption requires
+  a new layering, because it conjugates later rotations.
 - **The paper's sweep schedule** changes the layers in place, as the authors'
   code does, in the pass `pbc-mcr-sweep` ([pbc-mcr-sweep.md](pbc-mcr-sweep.md)).
 - **Local compaction.** Moving a layer's members into the layer before it, where

@@ -5,6 +5,11 @@ Status: complete. Validated locally. Builds on
 [pbc-fixed-point-search.md](pbc-fixed-point-search.md). All shares and gains
 below are relative to the state with the fixed-point search.
 
+[pbc-inlined-passes.md](pbc-inlined-passes.md) later gave the layer
+optimizations a `regroupLayers` for a layering outside the IR, which orders the
+rotations without this check and without a second layering. The shortcut below
+still serves `pbc-group-layers` and the grouping of flat input.
+
 ## Goal and scope
 
 Make `reorderRotations` in `PBC_Harness/Transforms/RotationMotion.cpp` cheap for
@@ -79,11 +84,13 @@ orders, the bound `O(Σ_w m_w² · W/64)` stays.
 
 ### Rejected alternatives
 
-- **An unchecked variant of `reorderRotations` for `regroupLayers`,** which also
-  saves its second layering. Prototype, together with the next item: 3 ms less
-  for `pbc-reduce` at `n = 12`, and no measurable gain for `pbc-sweep`. It would
-  leave the checked function without a caller outside the tests, and a wrong
-  order would silently change the program.
+- **An unchecked variant of `reorderRotations` for `regroupLayers`.** _The
+  passes now use one on inlined rotations; `pbc-group-layers` keeps the check
+  ([pbc-inlined-passes.md](pbc-inlined-passes.md))._ It also saves the second
+  layering. Prototype, together with the next item: 3 ms less for `pbc-reduce`
+  at `n = 12`, and no measurable gain for `pbc-sweep`. It would leave the
+  checked function without a caller outside the tests, and a wrong order would
+  silently change the program.
 - **Reuse at the start of a pass.** After grouping flat input,
   `beginLayerOptimization` could count the `pbc.layer` operations and their
   members, and `sweepWithMCR` could skip its first `regroupLayers`. Prototype: 5
@@ -91,9 +98,11 @@ orders, the bound `O(Σ_w m_w² · W/64)` stays.
   `pbc-sweep`, which is within the noise. It adds a second way to compute the
   same counts and couples both functions through `numRegroups`. Reconsider it
   only if `pbc-reduce-layers` alone becomes important.
-- **Passing a `RotationLayering` between the functions or caching it.** Each
-  change of the IR invalidates it, and one fixed-point layering costs about 5 ms
-  for 3 450 rotations.
+- **Passing a `RotationLayering` between the functions or caching it.** _Now
+  done, because every rewrite updates the layering
+  ([pbc-inlined-passes.md](pbc-inlined-passes.md))._ Each change of the IR
+  invalidates it, and one fixed-point layering costs about 5 ms for 3 450
+  rotations.
 - **Skipping the explicit layering after a regroup.** It takes 0.7 % of the
   sweep for all its sweeps together.
 

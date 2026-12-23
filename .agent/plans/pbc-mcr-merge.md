@@ -8,6 +8,9 @@ comparison with the paper's Table 1 is deferred; it and the other items under
 [pbc-layered-optimization.md](pbc-layered-optimization.md) later moved the step
 and the strategy onto the `pbc.layer` operations and changed decisions 3, 5, 7,
 8, 9, 10, and 11; this record describes the result.
+[pbc-inlined-passes.md](pbc-inlined-passes.md) later replaced how a step changes
+the layers (decision 5) and the state after a failure (decision 6): inside the
+pass, the rotations are inlined, and a `RotationLayering` holds the layers.
 
 ## Outcome and scope
 
@@ -121,9 +124,10 @@ Qiskit.
    pattern-based pass can still use the absorption pattern of
    [pbc-absorption-steps.md](pbc-absorption-steps.md).
 
-3. **Windows come from adjacent layers of the IR.** The layers are those of the
-   `pbc.layer` operations (`computeRotationLayering` with
-   `LayeringKind::Explicit`), which need not be the fixed point. The argument of
+3. **Windows come from adjacent layers of the layering.** The pass first reads
+   the layers of the `pbc.layer` operations (`computeRotationLayering` with
+   `LayeringKind::Explicit`) and then keeps them up to date. They need not be
+   the fixed point. The argument of
    [Background](#why-the-windows-come-from-adjacent-layers) uses only that the
    members of a layer commute and that the layers execute in order, so it holds
    for every valid layering
@@ -170,8 +174,12 @@ Qiskit.
    split's Clifford rotation then really stops a scan (`C` backward in the
    StandardMCR split), so a defect there makes a test fail (mutation check 1).
 
-5. **Applying a step to the layers.** `applyMCRMergeStep` requires layered
-   normal form and the explicit layering
+5. **Applying a step to the layers.** _The order of the rotations, the placement
+   rules of item 3, and the order of the merges and absorptions are current. The
+   means are not: the step reorders inlined rotations instead of splitting
+   layers, decides the placement before the rewrite, and updates the layering
+   without reading the IR ([pbc-inlined-passes.md](pbc-inlined-passes.md))._
+   `applyMCRMergeStep` requires layered normal form and the explicit layering
    ([pbc-layered-optimization.md](pbc-layered-optimization.md), decisions 5 and
    6):
    1. it makes the window contiguous in the order of decision 4: `splitLayer`
@@ -215,13 +223,14 @@ Qiskit.
    defect. The pass then reports the absorption diagnostics and fails. The
    function keeps its outcome distribution in this state, because the exchange
    and the merges are exact and every absorption step keeps the outcomes, but it
-   is not in normal form.
+   is not in normal form and has no `pbc.layer`
+   ([pbc-inlined-passes.md](pbc-inlined-passes.md)).
 
 7. **The input is layered or flat, and the checks run before any change.**
    `mergeWithMCR` accepts a function in layered normal form
    (`pbc::verifyLayeredNormalForm`) or a flat function in PBC normal form that
    passes `pbc::checkReorderable`, which it groups first
-   (`pbc::ensureLayeredNormalForm`,
+   (`pbc::beginLayerOptimization`;
    [pbc-layered-optimization.md](pbc-layered-optimization.md), decision 8).
    Other input, for example layers with another operation between them, fails
    with a diagnostic and without a change, because there is no copy to restore.
@@ -233,9 +242,9 @@ Qiskit.
    and declared in `ReduceLayers.h`. The merge loop of `pbc-reduce-layers` is
    public as `mergeWithinLayers(func, layering, rewriter, counts)`. It requires
    layered normal form and its explicit layering, merges within the layers of
-   the IR until no merge applies, keeps the layering up to date, and fails after
-   a partial rewrite if absorption fails. `reduceLayers` copies the function and
-   runs the loop of decision 9 without steps.
+   the layering until no merge applies, keeps the layering up to date, and fails
+   after a partial rewrite if absorption fails. `reduceLayers` copies the
+   function and runs the loop of decision 9 without steps.
 
 9. **The strategy: plain merging and the first step, regrouping when stuck.**
 
@@ -247,16 +256,13 @@ Qiskit.
      step = findMCRMergeStep(layering, options)
      if there is a step:
        applyMCRMergeStep(func, layering, step)       // updates layering
-       if it is the first step: prune func and compute layering again
        continue
-     stop if regroupLayers(func) changes nothing
-     layering = the explicit layering of func
+     stop if regroupLayers(layering) changes nothing // updates layering
+   write the layers into func
    ```
 
-   A step that absorbs no Clifford rotation reads and prunes only the layers
-   that it changes ([pbc-merge-layering-cost.md](pbc-merge-layering-cost.md)).
-   The pruning after the first step removes the empty layers and idle wires of
-   layered input from all other layers.
+   No step reads a new layering from the IR
+   ([pbc-inlined-passes.md](pbc-inlined-passes.md)).
 
    Plain merging after each step finds merges that absorption creates. A
    Clifford rotation conjugates only the rotations after it, so one of them can

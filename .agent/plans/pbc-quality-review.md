@@ -1,7 +1,11 @@
 # PBC harness quality review
 
 Status: proposed. Nothing is implemented. The decisions that need the user are
-listed under [Open decisions](#open-decisions).
+listed under [Open decisions](#open-decisions). This plan describes the code at
+the time of the review. [pbc-inlined-passes.md](pbc-inlined-passes.md) has since
+removed `pruneLayers`, `ensureLayeredNormalForm`, `placeMCRRun`,
+`placeMCRExchangeRun`, and `countMCRSweepRotations`, so the parts of phase 2
+(items 8 and 9) and phase 3 (items 1, 3, and 4) about them no longer apply.
 
 ## Goal and scope
 

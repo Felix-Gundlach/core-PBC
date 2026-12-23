@@ -3,6 +3,10 @@
 Status: complete. Validated locally; no hosted CI builds the harness. The items
 under [Limitations and follow-ups](#limitations-and-follow-ups) are open. Builds
 on [pbc-mcr-benchmark.md](pbc-mcr-benchmark.md), which holds the measurements.
+[pbc-inlined-passes.md](pbc-inlined-passes.md) later replaced how decisions 2 to
+4 keep the layering up to date: the passes work on inlined rotations, update the
+layering also after an absorption, and have no layers to prune. Their reasons
+still apply.
 
 ## Outcome and scope
 
@@ -66,18 +70,22 @@ prototype for each cause gave:
    fields, and all three use the fixed point. Rejected: an option that requests
    the fields, because it has no user.
 
-2. **The merge pass passes one layering through its loop.** `mergeWithinLayers`
-   takes the explicit layering of the function and keeps it up to date: the
-   first round uses it as it is, and only a round with merges computes a new
-   one, after `pruneLayers`. The steps update the same layering (decision 3), so
+2. **The merge pass passes one layering through its loop.** _Still so, but no
+   round and no step computes a new layering
+   ([pbc-inlined-passes.md](pbc-inlined-passes.md))._ `mergeWithinLayers` takes
+   the explicit layering of the function and keeps it up to date: the first
+   round uses it as it is, and only a round with merges computes a new one,
+   after `pruneLayers`. The steps update the same layering (decision 3), so
    `mergeWithMCR` computes it only before the loop, after the first step
    (decision 4), and after a regroup. The `qco.gphase` that `mergeWithinLayers`
    can insert at its end touches no rotation or layer.
 
-3. **`applyMCRWindow` updates the layering.** It takes `RotationLayering &` and
-   guarantees on success that the argument is the explicit layering of the
-   changed function. This holds for exchanges and merge steps. `runMCRSweep`
-   computes the layering once for each sweep.
+3. **`applyMCRWindow` updates the layering.** _The contract is current; the two
+   cases below are replaced by one update without the IR
+   ([pbc-inlined-passes.md](pbc-inlined-passes.md))._ It takes
+   `RotationLayering &` and guarantees on success that the argument is the
+   explicit layering of the changed function. This holds for exchanges and merge
+   steps. `runMCRSweep` computes the layering once for each sweep.
    - _No Clifford rotation to absorb._ An exchange without a split changes only
      the layers of its window. A merge step whose merges all cancel changes also
      the layers of its partners, and its placement can extend the layers next to
@@ -94,15 +102,17 @@ prototype for each cause gave:
    so they can differ from those of a new one. No consumer depends on them:
    products are compared and multiplied only within one layering.
 
-4. **Whole functions are pruned once, and then only what changed.**
-   `pruneLayers` can replace layers, whose handles an updated layering keeps. So
-   without an absorption, `applyMCRWindow` prunes only the layers that a merge
-   step changed, and none after an exchange, which leaves no idle wire, because
-   `groupLayer` builds its layers from the qubits of their members. Layered
-   input can have empty layers and idle wires anywhere. A sweep removes them at
-   its start, and `mergeWithMCR` after its first step, so that input without a
-   step or merge keeps them. The one change in the output: a sweep without an
-   exchange now also removes the idle wires of layered input.
+4. **Whole functions are pruned once, and then only what changed.** _Replaced by
+   [pbc-inlined-passes.md](pbc-inlined-passes.md): a pass creates its layers
+   once, at its end, from their members._ `pruneLayers` can replace layers,
+   whose handles an updated layering keeps. So without an absorption,
+   `applyMCRWindow` prunes only the layers that a merge step changed, and none
+   after an exchange, which leaves no idle wire, because `groupLayer` builds its
+   layers from the qubits of their members. Layered input can have empty layers
+   and idle wires anywhere. A sweep removes them at its start, and
+   `mergeWithMCR` after its first step, so that input without a step or merge
+   keeps them. The one change in the output: a sweep without an exchange now
+   also removes the idle wires of layered input.
 
 5. **A test replaces the assertion in `applyMCRExchange`.** The assertion
    checked the predicted trailing layer against a new layering.
@@ -186,4 +196,5 @@ only:
 - `beginLayerOptimization` and the regroup after it compute the same layering
   several times, about 5 % of the time.
 - A step or an exchange that absorbs a Clifford rotation still computes the
-  whole layering again.
+  whole layering again. [pbc-inlined-passes.md](pbc-inlined-passes.md) removes
+  this.

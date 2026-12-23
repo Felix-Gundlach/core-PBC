@@ -6,6 +6,10 @@ comparison with the paper's Table 1 and the items under
 [pbc-mcr-rewrites.md](pbc-mcr-rewrites.md),
 [pbc-mcr-merge.md](pbc-mcr-merge.md), and
 [pbc-layered-optimization.md](pbc-layered-optimization.md).
+[pbc-inlined-passes.md](pbc-inlined-passes.md) later moved the work inside the
+pass from the `pbc.layer` operations to inlined rotations. It replaced how
+decisions 6 and 7 update the layering and the state after a failure in decision
+9; the schedule, the guards, the placement rules, and the results are unchanged.
 
 ## Outcome and scope
 
@@ -202,7 +206,10 @@ parts that the pass depends on, read at commit `4ab1e75`:
    paper's pseudocode, which omits the guards, can choose a window in a list
    that does not commute and then applies a wrong rewrite.
 
-6. **Placement of an exchange.**
+6. **Placement of an exchange.** _The placement rules are current. The update of
+   the layering and the pruning described below were replaced by
+   [pbc-inlined-passes.md](pbc-inlined-passes.md): the layering is updated from
+   the placement, also after a split, and there are no layers to prune._
    `applyMCRExchange(func, layering, step, rewriter)` exposes the window and
    applies the rewrite as `applyMCRMergeStep` does (`exposeMCRWindow`,
    `applyStandardMCR`, `applyEndpointMCR`). It then places the result without
@@ -249,17 +256,16 @@ parts that the pass depends on, read at commit `4ab1e75`:
    `function_ref`.
 
 7. **The Clifford rotation of a split is absorbed at once.** Layered normal form
-   allows no Clifford rotation, and `computeRotationLayering` with
-   `LayeringKind::Explicit` needs every rotation in a layer. So
-   `applyMCRExchange` absorbs the split's Clifford rotation toward the
-   measurements, as `applyMCRMergeStep` does, instead of keeping it until the
-   end of the sweep. This does not change which exchanges the sweep takes. The
-   Clifford rotation stands before the leading rotations, and every later window
-   of the sweep starts after it: at the trailing layer for StandardMCR, and at
-   the layer `A'`, `B'` before it for EndpointMCR. So absorption conjugates all
-   rotations that later windows can use by the same Clifford operator.
-   Conjugation keeps commutation, products, and signed axes up to one common
-   map, so the relation, its sign case, and the merge guard give the same
+   allows no Clifford rotation, and a layering holds only non-Clifford
+   rotations. So `applyMCRExchange` absorbs the split's Clifford rotation toward
+   the measurements, as `applyMCRMergeStep` does, instead of keeping it until
+   the end of the sweep. This does not change which exchanges the sweep takes.
+   The Clifford rotation stands before the leading rotations, and every later
+   window of the sweep starts after it: at the trailing layer for StandardMCR,
+   and at the layer `A'`, `B'` before it for EndpointMCR. So absorption
+   conjugates all rotations that later windows can use by the same Clifford
+   operator. Conjugation keeps commutation, products, and signed axes up to one
+   common map, so the relation, its sign case, and the merge guard give the same
    answers. The authors move Clifford rotations to the front instead, which
    [pbc-mcr-merge.md](pbc-mcr-merge.md#the-papers-mcr-compiler-and-the-authors-code)
    already records. The merges that follow are the same up to that conjugation.
@@ -274,8 +280,8 @@ parts that the pass depends on, read at commit `4ab1e75`:
      and a discarded attempt adds only to the number of attempts;
    - `runMCRSweep`: one sweep, public so that tests can check the guards and a
      later strategy can schedule sweeps differently;
-   - `padMCRSweepLayers(func, rewriter) -> FailureOr<size_t>`: the pads of one
-     attempt (decision 10);
+   - `padMCRSweepLayers(layering, rewriter) -> size_t`: the pads of one attempt
+     (decision 10);
    - `sweepWithMCR(func, options) -> FailureOr<MCRSweepCounts>`: the pass for
      one function.
 
@@ -288,8 +294,8 @@ parts that the pass depends on, read at commit `4ab1e75`:
 9. **Input, output, and failure are those of `pbc-mcr-merge`.** The input is a
    function in layered normal form, or a flat function in PBC normal form that
    passes `checkReorderable`, which the pass groups first
-   (`ensureLayeredNormalForm`). Other input fails with a diagnostic and without
-   a change. The pass works in place: a failed absorption is an error, not a
+   (`beginLayerOptimization`). Other input fails with a diagnostic and without a
+   change. The pass works in place: a failed absorption is an error, not a
    reason to roll back ([pbc-mcr-merge.md](pbc-mcr-merge.md#decisions), decision
    6). The padding attempts of decision 10 are the only copies. On success, the
    result is in layered normal form with one fixed-point layer in each
@@ -297,7 +303,9 @@ parts that the pass depends on, read at commit `4ab1e75`:
    measurement outcomes and their probabilities. It does not keep the unitary
    when it absorbs a Clifford rotation, and the layer count can grow. If an
    absorption fails, the pass reports the diagnostics and fails after a partial
-   rewrite, as `pbc-mcr-merge` does.
+   rewrite, as `pbc-mcr-merge` does. The function then has no `pbc.layer`,
+   unless the absorption failed in a padding attempt
+   ([pbc-inlined-passes.md](pbc-inlined-passes.md)).
 
 10. **Optional padding between runs of the schedule.** The option
     `padding-attempts` (`MCRSweepOptions::paddingAttempts`) reproduces the
@@ -326,11 +334,11 @@ parts that the pass depends on, read at commit `4ab1e75`:
       `Y = M_{−π/8}`, so `Y·X = I`. Like the authors, the function does not
       require `a` to anticommute with `b` and `c`. It skips a position only if
       `M = I`. The pads are new `pbc.ppr` operations on the qubit values between
-      the two layers: the function traces the qubits of `a` forward to the
-      results of layer ℓ and those of `b` and `c` back to the operands of layer
-      ℓ+1. It decides every position first and inserts the pads from the last
-      position to the first, because pads rewire the values after their layer,
-      which an earlier position can also use.
+      the two layers: the function traces the qubits of `a` forward through
+      layer ℓ and those of `b` and `c` back through layer ℓ+1. It decides every
+      position first and inserts the pads from the last position to the first,
+      because pads rewire the values after their layer, which an earlier
+      position can also use.
     - **Pads in layered normal form.** The pads must go into a layer of
       commuting rotations. Layer ℓ splits into its members that anticommute with
       `M`, followed by a layer with its other members and then `X` and `Y`. This
@@ -459,10 +467,10 @@ Layering (decision 6):
     equal rotations, layers, and layer operations as in a new layering, and for
     each pair of rotations the same answer on equal axes and on commutation.
     Windows at the first and at the last layer occur.
-12. **Idle wires** (`SweepRemovesIdleWires`). On layers that all pass a qubit
-    through on which no member acts, an exchange updates the layering, and a
-    sweep with and without an exchange gives the module of the program without
-    these wires.
+12. **Idle wires** (`SweepRemovesIdleWiresAndEmptyLayers`). On layers that all
+    pass a qubit through on which no member acts, an exchange updates the
+    layering, and a sweep with and without an exchange gives the module of the
+    program without these wires.
 
 The `typos` pre-commit hook takes some two-letter Pauli strings for misspelled
 words and rewrites them in tests, comments, and plans: the letter I followed by
@@ -542,10 +550,11 @@ pre-commit hooks pass on the changed files (see the harness lint notes in
   count, and in which the later rounds would still lower it when they continue
   from that round's result. No such program is known.
 - **The cost of a sweep** is one `findMCRExchange` for each level, one update of
-  the layering for each exchange without a split, which reads the window layers
-  and shifts the later layer numbers, and one computation of the explicit
-  layering for each split. For 3 453 rotations on 12 qubits, the pass takes
-  about 2.5 s, half the time of the authors' Python code
+  the layering for each exchange, which replaces the window layers and shifts
+  the later layer numbers, and one conjugation of the later products for each
+  split ([pbc-inlined-passes.md](pbc-inlined-passes.md)). When this record was
+  written, the pass took about 2.5 s for 3 453 rotations on 12 qubits, half the
+  time of the authors' Python code
   ([pbc-mcr-benchmark.md](pbc-mcr-benchmark.md#e5-time)).
 - **Equal-axis pairs** (decision 4) and **angles other than π/8** stay
   unsupported, as in `pbc-mcr-merge`.
