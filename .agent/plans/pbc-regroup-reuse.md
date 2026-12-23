@@ -1,10 +1,9 @@
 # Skip the pairwise order check for orders that follow the layers
 
-Status: proposed. A prototype meets the acceptance criterion; nothing is
-implemented in the source tree. Builds on
-[pbc-rotation-layers.md](pbc-rotation-layers.md) (decision 8) and assumes that
-[pbc-fixed-point-search.md](pbc-fixed-point-search.md) is implemented first. All
-shares and gains below are relative to that state.
+Status: complete. Validated locally. Builds on
+[pbc-rotation-layers.md](pbc-rotation-layers.md) (decision 8) and
+[pbc-fixed-point-search.md](pbc-fixed-point-search.md). All shares and gains
+below are relative to the state with the fixed-point search.
 
 ## Goal and scope
 
@@ -147,16 +146,12 @@ differ by up to 2 % in time. A difference of a few percent in either number for
 
 `ReorderRejectsExchangeOfAnticommutingRotations` in `test_pbc_layers.cpp` covers
 an invalid order. With the prototype, it fails if the shortcut accepts every
-order, and also if it compares the layers in the wrong direction. The order of
-`ReorderKeepsUnitaryAndMovesOtherOperations` follows the layers, so it takes the
-shortcut.
+order, and also if it compares the layers in the wrong direction.
 
-**Open check:** a valid order in which the layers decrease must still pass the
-loop. `LayerReductionTest.RandomPrograms` reorders random programs by random
-valid orders and should contain such orders, but this is not confirmed. Confirm
-it during the implementation. If it does not, change the order in
-`ReorderKeepsUnitaryAndMovesOtherOperations` to one, for example by placing the
-rotation on `%c` last. No other test is necessary.
+`ReorderKeepsUnitaryAndMovesOtherOperations` covers a valid order that needs the
+pairwise loop. Its order goes back from layer 1 to layer 0, which the test
+asserts, and exchanges two commuting rotations that share a qubit. The orders by
+layer in the grouping tests take the shortcut.
 
 ## Validation
 
@@ -172,7 +167,10 @@ ctest --preset release -L pbc-harness
 Compare circuit JSON, statistics, layer counts, and printed IR with the last
 accepted state on the published, fresh, and random programs. The prototype gives
 identical results on all 11 810 such runs, and all 268 C++ tests of the harness
-pass with it. The Python tests did not run with the prototype.
+pass with it.
+
+The implementation gives identical results on all 11 810 runs, and 268 C++ and
+87 Python tests pass.
 
 ## Acceptance criterion
 
@@ -181,3 +179,6 @@ the five `fresh_large_with_swap` circuits with `n = 12`, measured alternately
 with the state that has the fixed-point search, falls by a factor of at least
 1.5 (prototype: 1.74). Report `pbc-sweep` as well, but do not decide by it,
 because its gain is only a few times the noise.
+
+Result: met. The median time of `pbc-reduce` falls from 0.077 to 0.044 s, a
+factor of 1.74, and that of `pbc-sweep` from 1.77 to 1.64 s.

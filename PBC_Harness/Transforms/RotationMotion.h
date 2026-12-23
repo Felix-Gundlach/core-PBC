@@ -59,8 +59,13 @@ namespace mlir::pbc {
 /// result. The other operations between the first and the last rotation move
 /// before or after all rotations, as `checkReorderable` describes. The
 /// rotations are then contiguous in block order. A qubit whose last rotation
-/// was early in the old order can therefore live longer. The cost is that of
-/// `computeRotationLayering`.
+/// was early in the old order can therefore live longer.
+///
+/// If the fixed-point layers of `computeRotationLayering` never decrease along
+/// @p order, as in the order that `regroupLayers` uses, the cost is that of
+/// `computeRotationLayering`. For any other order, the function also compares
+/// the rotations in pairs, which costs at most `O(Σ_w m_w² · W/64)`, with `m_w`
+/// and `W` as in `computeRotationLayering`.
 ///
 /// \returns Failure with a diagnostic, and without a change, if @p order is
 ///          not a permutation of the rotations, if it exchanges two rotations

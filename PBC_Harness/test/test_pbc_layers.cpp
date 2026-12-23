@@ -700,8 +700,9 @@ TEST_F(LayerTest, LayerUnitaryIsProductOfMembers) {
 // Moving rotations and layers
 //===----------------------------------------------------------------------===//
 
-// Rotations that commute move past each other; the register and the sink of
-// a qubit that ends early move after the rotations.
+// Rotations that commute move past each other, also if they share a qubit or
+// the order goes back to an earlier layer. The allocation moves before the
+// rotations, and the sink of a qubit that ends early moves after them.
 TEST_F(LayerTest, ReorderKeepsUnitaryAndMovesOtherOperations) {
   static constexpr const char* SOURCE = R"mlir(
     func.func @main(%a: !qco.qubit, %b: !qco.qubit)
@@ -710,10 +711,10 @@ TEST_F(LayerTest, ReorderKeepsUnitaryAndMovesOtherOperations) {
       %b1 = pbc.ppr X pi_8 %b : !qco.qubit
       %a2, %b2 = pbc.ppr XZ pi_8 %a1, %b1 : !qco.qubit, !qco.qubit
       %c = qco.alloc : !qco.qubit
-      %c1 = pbc.ppr Y pi_16 %c : !qco.qubit
+      %b3, %c1 = pbc.ppr ZY pi_16 %b2, %c : !qco.qubit, !qco.qubit
       qco.sink %c1 : !qco.qubit
       %a3 = pbc.ppr Y -pi_8 %a2 : !qco.qubit
-      return %a3, %b2 : !qco.qubit, !qco.qubit
+      return %a3, %b3 : !qco.qubit, !qco.qubit
     })mlir";
   auto moduleOp = parseValid(SOURCE);
   auto original = parseValid(SOURCE);
@@ -721,12 +722,16 @@ TEST_F(LayerTest, ReorderKeepsUnitaryAndMovesOtherOperations) {
   ASSERT_TRUE(original);
   auto layering = computeRotationLayering(getMain(*moduleOp));
   ASSERT_TRUE(succeeded(layering));
-  // A valid order that differs from the layer order: Y on c first, then X on
-  // b, which commutes with Z on a, and XZ before Y on a.
-  ArrayRef<PPROp> rotations = layering->rotations;
-  SmallVector<PPROp> order = {
-      rotations[3], rotations[1], rotations[0], rotations[2], rotations[4],
-  };
+  // ZY on b and c moves before Z on a, which shares no qubit with it, and
+  // before XZ on a and b, which commutes with it. It stays after X on b, which
+  // anticommutes with it. X on b also moves before Z on a.
+  const SmallVector<unsigned> indices = {1, 3, 0, 2, 4};
+  // The order goes from ZY in layer 1 back to Z on a in layer 0. Such an order
+  // needs the comparison of the rotations in pairs.
+  EXPECT_FALSE(llvm::is_sorted(llvm::map_to_vector(
+      indices, [&](unsigned i) { return layering->layerOf[i]; })));
+  SmallVector<PPROp> order = llvm::map_to_vector(
+      indices, [&](unsigned i) { return layering->rotations[i]; });
   IRRewriter rewriter(&context);
   ASSERT_TRUE(succeeded(reorderRotations(getMain(*moduleOp), order, rewriter)));
   EXPECT_TRUE(succeeded(verify(*moduleOp)));

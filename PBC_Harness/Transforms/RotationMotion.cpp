@@ -264,27 +264,35 @@ LogicalResult mlir::pbc::reorderRotations(func::FuncOp func,
                             "list each rotation directly in the body once");
   }
 
-  // Only candidates that the order moves after rotation j need the
-  // commutation test.
-  SmallVector<unsigned> visitedBy(numRotations, UNPLACED);
-  for (unsigned j = 0; j < numRotations; ++j) {
-    for (const unsigned wire : layering->products[j].getSupport()) {
-      for (const unsigned i : layering->rotationsOnWire[wire]) {
-        if (i >= j) {
-          break;
-        }
-        if (visitedBy[i] == j) {
-          continue;
-        }
-        visitedBy[i] = j;
-        if (newPosition[i] > newPosition[j] &&
-            layering->products[i].anticommutes(layering->products[j])) {
-          auto diagnostic = layering->rotations[j].emitOpError(
-              "cannot move before an earlier rotation that anticommutes with "
-              "it");
-          diagnostic.attachNote(layering->rotations[i].getLoc())
-              << "earlier rotation here";
-          return diagnostic;
+  // Of two rotations that anticommute, the earlier one has the smaller layer.
+  // An order in which the layers never decrease therefore keeps every such pair
+  // in order.
+  const bool followsLayers = llvm::is_sorted(order, [&](PPROp a, PPROp b) {
+    return layering->layerOf[indexOf.at(a)] < layering->layerOf[indexOf.at(b)];
+  });
+  if (!followsLayers) {
+    // Only candidates that the order moves after rotation j need the
+    // commutation test.
+    SmallVector<unsigned> visitedBy(numRotations, UNPLACED);
+    for (unsigned j = 0; j < numRotations; ++j) {
+      for (const unsigned wire : layering->products[j].getSupport()) {
+        for (const unsigned i : layering->rotationsOnWire[wire]) {
+          if (i >= j) {
+            break;
+          }
+          if (visitedBy[i] == j) {
+            continue;
+          }
+          visitedBy[i] = j;
+          if (newPosition[i] > newPosition[j] &&
+              layering->products[i].anticommutes(layering->products[j])) {
+            auto diagnostic = layering->rotations[j].emitOpError(
+                "cannot move before an earlier rotation that anticommutes with "
+                "it");
+            diagnostic.attachNote(layering->rotations[i].getLoc())
+                << "earlier rotation here";
+            return diagnostic;
+          }
         }
       }
     }

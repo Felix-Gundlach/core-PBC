@@ -329,7 +329,11 @@ Read on 3 December 2026.
    rotations and leaves the IR unchanged on failure.
    - It rejects an order that exchanges an anticommuting pair, with an error on
      the later rotation. The check reads the lists of rotations on each wire
-     that decision 7 uses.
+     that decision 7 uses. It is skipped if the fixed-point layers never
+     decrease along the new order, as in the order for `pbc-group-layers`: of
+     two anticommuting rotations, the earlier one has the smaller layer, so such
+     an order keeps every anticommuting pair
+     ([pbc-regroup-reuse.md](pbc-regroup-reuse.md)).
    - Dependence condition (`checkReorderable`): no rotation may depend on
      another rotation through an operation that is not a rotation, for example
      `pbc.ppr` → `qtensor.insert` → `qtensor.extract` → `pbc.ppr`, and moving
