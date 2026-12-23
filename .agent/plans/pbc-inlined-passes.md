@@ -288,7 +288,9 @@ commuting, and often equal rotations, show the limits:
   for merging, and +0.4 % for the sweep with three padding attempts, and the
   median by −0.5 %, +1.7 %, and +0.6 %. For a second copy of the baseline, the
   mean changes by −0.5 %, −0.3 %, and −0.3 %. Single runs of one build vary by 2
-  to 5 %, so this shows neither a loss nor a gain.
+  to 5 %. Twenty further runs of merging change the mean by +0.24 % with a
+  standard error of 0.27 % (second copy: +0.12 %, 0.19 %) and the median by +0.1
+  %, so this shows neither a loss nor a gain.
 
 The times of `n ≤ 12` say nothing about larger circuits, and the comparison with
 the authors' code in [pbc-mcr-benchmark.md](pbc-mcr-benchmark.md) was not
