@@ -24,7 +24,7 @@ defvar PBC_LayerOptimizationStatistics =
                "Number of fixed-point layers of the output">,
      Statistic<"numRegroups", "num-regroups",
                "Number of regroupings to the fixed-point layering that changed "
-               "the IR">,
+               "the layers">,
 ];
 
 def AbsorbCliffordRotations
@@ -223,7 +223,7 @@ def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
     The statistics sum over all functions. They count only in builds with
     `LLVM_ENABLE_STATS`, which requires that `NDEBUG` is undefined or that
     `LLVM_FORCE_ENABLE_STATS` is set. `num-regroups` counts the regroupings
-    that changed the IR, including the grouping of flat input.
+    that changed the layers, including the grouping of flat input.
     `pbc::reduceLayers` in `Transforms/ReduceLayers.h` returns the counts of
     one function in every build.
   }];
@@ -366,7 +366,7 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
 
     The statistics sum over all functions and count only in builds with
     `LLVM_ENABLE_STATS`. `num-regroups` counts the regroupings that changed
-    the IR, including the grouping of flat input. `pbc::mergeWithMCR` in
+    the layers, including the grouping of flat input. `pbc::mergeWithMCR` in
     `Transforms/MCRMerge.h` returns the counts of one function in every build.
   }];
 
@@ -561,7 +561,7 @@ def SweepWithMCR : Pass<"pbc-mcr-sweep", "mlir::ModuleOp"> {
     The statistics sum over all functions and count only in builds with
     `LLVM_ENABLE_STATS`. `num-skipped-pairs` and `num-skipped-triples` count
     the windows that the skips above leave out. `num-regroups` counts the
-    regroupings that changed the IR, including the grouping of flat input.
+    regroupings that changed the layers, including the grouping of flat input.
     The counts describe the result: they include the kept padding attempts,
     and a discarded attempt adds only to `num-padding-attempts`.
     `pbc::sweepWithMCR` in `Transforms/MCRSweep.h` returns the counts of one

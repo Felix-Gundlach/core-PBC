@@ -447,7 +447,8 @@ TEST_F(MCRSweepTest, ExchangesMatchTheLayersOfTheIR) {
 // The steps of the schedule on the random programs, each on the layering that
 // the step before it updated: an EndpointMCR sweep, the merging, padding, a
 // StandardMCR sweep on the padded layers, and the merging. After each step, the
-// layering must describe the layers of the IR, which a later step relies on.
+// layering must describe the layers of the IR, which a later step relies on, so
+// the test ends at the first failure.
 TEST_F(MCRSweepTest, ScheduleStepsUpdateLayering) {
   size_t numPads = 0;
   for (uint32_t seed = 0; seed < NUM_MCR_RANDOM_PROGRAMS; ++seed) {
@@ -469,25 +470,55 @@ TEST_F(MCRSweepTest, ScheduleStepsUpdateLayering) {
       expectMCRSweptLayers(*moduleOp, *expected);
     };
 
-    MCRSweepCounts counts;
+    // The steps of `mergeToFixedPoint` with a check after each. With a stale
+    // layering, its own loop might not end.
     LayerReductionCounts reduction;
+    auto merge = [&](StringRef step) {
+      bool changed = true;
+      while (changed) {
+        ASSERT_TRUE(
+            succeeded(mergeWithinLayers(main, *layering, rewriter, reduction)));
+        check(step);
+        if (HasFailure()) {
+          return;
+        }
+        changed = regroupLayers(*layering, rewriter);
+        check(step);
+        if (HasFailure()) {
+          return;
+        }
+      }
+    };
+
+    MCRSweepCounts counts;
     ASSERT_TRUE(succeeded(
         runMCRSweep(main, *layering, MCRRewrite::Endpoint, rewriter, counts)));
     check("EndpointMCR sweep");
-    ASSERT_TRUE(
-        succeeded(mergeToFixedPoint(main, *layering, rewriter, reduction)));
-    check("merging");
+    if (HasFailure()) {
+      return;
+    }
+    merge("merging");
+    if (HasFailure()) {
+      return;
+    }
     const size_t numRotations = layering->rotations.size();
     const size_t pads = padMCRSweepLayers(*layering, rewriter);
     EXPECT_EQ(layering->rotations.size(), numRotations + (2 * pads));
     numPads += pads;
     check("padding");
+    if (HasFailure()) {
+      return;
+    }
     ASSERT_TRUE(succeeded(
         runMCRSweep(main, *layering, MCRRewrite::Standard, rewriter, counts)));
     check("StandardMCR sweep");
-    ASSERT_TRUE(
-        succeeded(mergeToFixedPoint(main, *layering, rewriter, reduction)));
-    check("merging after padding");
+    if (HasFailure()) {
+      return;
+    }
+    merge("merging after padding");
+    if (HasFailure()) {
+      return;
+    }
   }
   EXPECT_GT(numPads, 0U);
 }

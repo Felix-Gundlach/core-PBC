@@ -53,7 +53,7 @@ struct LayerOptimizationCounts {
   /// number of its fixed-point layers.
   size_t numLayersAfter = 0;
   /// The number of regroupings to the fixed-point layering that changed the
-  /// IR, including the grouping of flat input.
+  /// layers, including the grouping of flat input.
   size_t numRegroups = 0;
 };
 

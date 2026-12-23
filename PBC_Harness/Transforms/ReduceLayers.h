@@ -66,14 +66,8 @@ struct AngleSum {
 /// with their axis, which is the condition of `pbc::findMergeGroups`. The
 /// caller must absorb the Clifford rotation.
 ///
-/// The members can be in different blocks: each is directly in the body of a
-/// function or of a `pbc.layer` there. If the first member is in a layer, the
-/// rotations of the sum stay in that layer. They have the axis of a member, so
-/// they commute with the other members, as the absorption of a Clifford
-/// rotation in a layer requires (`pbc::advanceCliffordRotation`).
-///
-/// \param members At least two rotations with one axis. Usually they are in
-///                program order.
+/// \param members At least two rotations with one axis, each directly in the
+///                body of the same function. Usually they are in program order.
 /// \param sum The value of `sumAngles(members)`.
 /// \param rewriter The rewriter that makes and reports every change.
 /// \returns The Clifford rotation of the sum, or null if there is none.

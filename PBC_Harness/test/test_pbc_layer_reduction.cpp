@@ -753,9 +753,9 @@ TEST_F(LayerReductionTest, RandomPrograms) {
 // Merging and regrouping keep the layering up to date. The random programs
 // start with their fixed-point layers, with one layer per rotation, and with
 // empty layers. Each call starts from the layering that the previous one left,
-// as in a pass. Across the programs, sums with a π/4 rotation, which changes
-// the axes of later rotations, and with a π/2 rotation, which changes only
-// signs, occur.
+// as in a pass. Across the programs, sums with a π/4 rotation and with a π/2
+// rotation occur. `HalfPiMergeKeepsAxes` checks that a π/2 rotation does not
+// change the products.
 TEST_F(LayerReductionTest, MergingAndRegroupingUpdateLayering) {
   size_t numHalfPi = 0;
   size_t numQuarterPi = 0;
@@ -808,9 +808,16 @@ TEST_F(LayerReductionTest, MergingAndRegroupingUpdateLayering) {
         ASSERT_TRUE(
             succeeded(mergeWithinLayers(main, *layering, rewriter, counts)));
         check();
+        // With a stale layering, the loop might not end.
+        if (HasFailure()) {
+          return;
+        }
         changed = regroupLayers(*layering, rewriter);
         numRegroups += changed ? 1 : 0;
         check();
+        if (HasFailure()) {
+          return;
+        }
       }
       expectReduced(*moduleOp);
     }
@@ -818,6 +825,29 @@ TEST_F(LayerReductionTest, MergingAndRegroupingUpdateLayering) {
   EXPECT_GT(numHalfPi, 0U);
   EXPECT_GT(numQuarterPi, 0U);
   EXPECT_GT(numRegroups, 0U);
+}
+
+// The four Z rotations merge into a π/2 rotation, which changes only the signs
+// of later rotations. If it changed their products too, the last X would differ
+// from the X before the merge. A rotation before the merge is necessary to see
+// this, because the later products alone would keep their relations.
+TEST_F(LayerReductionTest, HalfPiMergeKeepsAxes) {
+  SmallVector<TestRotation> rotations;
+  for (const StringRef letters : {"X", "Z", "Z", "Z", "Z", "X"}) {
+    rotations.push_back(makeTestRotation(letters));
+  }
+  auto moduleOp =
+      buildMeasuredProgram(&context, makeTestLetters("Z"), rotations);
+  func::FuncOp main = getMain(*moduleOp);
+  groupFixedPointLayers(*moduleOp);
+  auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+  ASSERT_TRUE(succeeded(layering));
+  IRRewriter rewriter(&context);
+  LayerReductionCounts counts;
+  ASSERT_TRUE(succeeded(mergeWithinLayers(main, *layering, rewriter, counts)));
+  EXPECT_EQ(counts.numMerges, 1U);
+  ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
+  expectExplicitLayering(main, *layering);
 }
 
 } // namespace

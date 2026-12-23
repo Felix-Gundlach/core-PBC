@@ -139,9 +139,9 @@ PPROp mlir::pbc::mergeRotationGroup(ArrayRef<PPROp> members,
   assert(members.size() >= 2 && "a merge needs two rotations");
   assert(llvm::all_of(members,
                       [](PPROp member) {
-                        return getFunctionLevelOp(member) != nullptr;
+                        return isa<func::FuncOp>(member->getParentOp());
                       }) &&
-         "each member is in a function body or in a layer body there");
+         "each member is directly in a function body");
   PPROp first = members.front();
   const Location loc = rewriter.getFusedLoc(llvm::map_to_vector(
       members, [](PPROp member) { return member.getLoc(); }));
@@ -164,8 +164,7 @@ PPROp mlir::pbc::mergeRotationGroup(ArrayRef<PPROp> members,
     clifford = emit(*sum.clifford);
   }
   rewriter.replaceOp(first, qubits);
-  // Every rotation between the members commutes with their axis. Each member
-  // is replaced in its own block.
+  // Every rotation between the members commutes with their axis.
   for (PPROp member : members.drop_front()) {
     rewriter.replaceOp(member, member.getQubitsIn());
   }

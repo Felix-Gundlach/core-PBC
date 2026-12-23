@@ -269,6 +269,10 @@ protected:
     auto layering = computeRotationLayering(main, LayeringKind::Explicit);
     ASSERT_TRUE(succeeded(layering));
     while (true) {
+      // With a stale layering, the loop might not end.
+      if (HasFailure()) {
+        return;
+      }
       LayerReductionCounts reduction;
       ASSERT_TRUE(
           succeeded(mergeWithinLayers(main, *layering, rewriter, reduction)));
