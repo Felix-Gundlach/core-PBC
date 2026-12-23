@@ -175,6 +175,7 @@ only:
   early, and each search starts again at the first layer.
 - `regroupLayers` took about 19 % of the sweep time, much of it the pairwise
   scan of the fixed point.
+  [pbc-fixed-point-search.md](pbc-fixed-point-search.md) replaces this scan.
 - `beginLayerOptimization` and the regroup after it compute the same layering
   several times, about 5 % of the time.
 - A merge step cannot use the local update of decision 3 as it is, because its

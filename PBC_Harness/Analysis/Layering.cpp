@@ -28,6 +28,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -124,6 +125,99 @@ static LogicalResult collectRotations(func::FuncOp func, LayeringKind kind,
   return success();
 }
 
+namespace {
+
+/// The layers of a rotation, given those of all earlier rotations.
+struct LayerPlacement {
+  /// The fixed-point layer.
+  unsigned layer = 0;
+  /// Whether the rotation anticommutes with a member of the current naive
+  /// layer and therefore starts a new one.
+  bool startsNaiveLayer = false;
+};
+
+} // namespace
+
+/// Places rotation @p j by a search from the last layer down.
+///
+/// The current naive layer consists of the rotations from @p naiveBegin to
+/// `j - 1`. The search tests it first, from its end. An anticommuting rotation
+/// there gives a lower bound for the layer. The search then tests the later
+/// layers from the last one down, and the first anticommuting member decides
+/// the layer. It tests each earlier rotation at most once.
+///
+/// \returns The placement, or `std::nullopt` if it needs more than
+///          @p maxComparisons commutation tests.
+static std::optional<LayerPlacement>
+searchLayers(const RotationLayering& layering, unsigned j, unsigned naiveBegin,
+             size_t maxComparisons) {
+  const PauliString& product = layering.products[j];
+  LayerPlacement placement;
+  size_t numComparisons = 0;
+  // The rotations from commutingBegin to j - 1 commute with rotation j.
+  unsigned commutingBegin = j;
+  while (commutingBegin > naiveBegin) {
+    if (++numComparisons > maxComparisons) {
+      return std::nullopt;
+    }
+    if (product.anticommutes(layering.products[commutingBegin - 1])) {
+      placement.startsNaiveLayer = true;
+      placement.layer = layering.layerOf[commutingBegin - 1] + 1;
+      break;
+    }
+    --commutingBegin;
+  }
+  // Only a member of layer placement.layer or a later layer can raise the
+  // result.
+  for (auto layer = static_cast<unsigned>(layering.layers.size());
+       layer > placement.layer; --layer) {
+    for (const unsigned i : layering.layers[layer - 1]) {
+      // The members are in ascending order, so the rest commutes too.
+      if (i >= commutingBegin) {
+        break;
+      }
+      if (++numComparisons > maxComparisons) {
+        return std::nullopt;
+      }
+      if (product.anticommutes(layering.products[i])) {
+        placement.layer = layer;
+        return placement;
+      }
+    }
+  }
+  return placement;
+}
+
+/// Places rotation @p j by a scan of the earlier rotations on its wires.
+///
+/// @p support holds the wires of the rotation. The current naive layer consists
+/// of the rotations from @p naiveBegin to `j - 1`. `visitedBy[i]` is the last
+/// rotation whose scan visited rotation `i`; the function updates it.
+static LayerPlacement scanWires(const RotationLayering& layering, unsigned j,
+                                unsigned naiveBegin, ArrayRef<unsigned> support,
+                                MutableArrayRef<unsigned> visitedBy) {
+  const PauliString& product = layering.products[j];
+  LayerPlacement placement;
+  // Rotations on disjoint wires commute.
+  for (const unsigned wire : support) {
+    for (const unsigned i : layering.rotationsOnWire[wire]) {
+      if (visitedBy[i] == j) {
+        continue;
+      }
+      visitedBy[i] = j;
+      // The layer only grows, so a rotation that cannot raise it now never can.
+      const bool mayRaise = layering.layerOf[i] >= placement.layer;
+      const bool mayStart = !placement.startsNaiveLayer && i >= naiveBegin;
+      if ((mayRaise || mayStart) &&
+          product.anticommutes(layering.products[i])) {
+        placement.layer = std::max(placement.layer, layering.layerOf[i] + 1);
+        placement.startsNaiveLayer |= mayStart;
+      }
+    }
+  }
+  return placement;
+}
+
 FailureOr<RotationLayering>
 mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
   RotationLayering layering;
@@ -134,7 +228,7 @@ mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
     return failure();
   }
 
-  // The explicit layering is complete. The scan below compares rotations in
+  // The explicit layering is complete. The loop below compares rotations in
   // pairs, which only the fixed point and the naive partition need.
   if (kind == LayeringKind::Explicit) {
     return layering;
@@ -144,52 +238,45 @@ mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
   layering.rotationsOnWire.resize(layering.numWires);
   layering.layerOf.resize(numRotations);
   layering.naiveLayerOf.resize(numRotations);
-  // The last rotation j whose candidates included rotation i.
+  // The last rotation j whose scan of the wires visited rotation i.
   SmallVector<unsigned> visitedBy(numRotations,
                                   std::numeric_limits<unsigned>::max());
+  // The number of the current naive layer and its first rotation.
   unsigned naiveLayer = 0;
+  unsigned naiveBegin = 0;
   for (unsigned j = 0; j < numRotations; ++j) {
-    const PauliString& product = layering.products[j];
-    const SmallVector<unsigned> support = product.getSupport();
-    // The largest layer of an earlier anticommuting rotation, and whether a
-    // rotation of the current naive layer anticommutes with rotation j.
-    std::optional<unsigned> largestLayer;
-    bool leavesNaiveLayer = false;
-    // Rotations on disjoint wires commute. The candidates are the earlier
-    // rotations with a letter other than I on a wire of rotation j.
+    const SmallVector<unsigned> support = layering.products[j].getSupport();
+    size_t numEntries = 0;
+    size_t mostOnOneWire = 0;
     for (const unsigned wire : support) {
-      for (const unsigned i : layering.rotationsOnWire[wire]) {
-        if (visitedBy[i] == j) {
-          continue;
-        }
-        visitedBy[i] = j;
-        // The largest layer only grows, so a candidate that cannot raise it
-        // now never can.
-        const bool mayRaise =
-            !largestLayer || layering.layerOf[i] > *largestLayer;
-        const bool mayLeave =
-            !leavesNaiveLayer && layering.naiveLayerOf[i] == naiveLayer;
-        if ((mayRaise || mayLeave) &&
-            product.anticommutes(layering.products[i])) {
-          if (mayRaise) {
-            largestLayer = layering.layerOf[i];
-          }
-          leavesNaiveLayer |= mayLeave;
-        }
-      }
+      const size_t numOnWire = layering.rotationsOnWire[wire].size();
+      numEntries += numOnWire;
+      mostOnOneWire = std::max(mostOnOneWire, numOnWire);
     }
-    if (leavesNaiveLayer) {
+    // The search needs few tests if many products anticommute, but it also
+    // tests rotations on other wires, which the scan skips. If the wires of
+    // rotation j have fewer entries than there are earlier rotations, limit the
+    // search to the number of rotations that the scan visits at least.
+    // Otherwise, the limit j lets every search finish.
+    const size_t maxComparisons = numEntries >= j ? j : mostOnOneWire;
+    std::optional<LayerPlacement> placement =
+        searchLayers(layering, j, naiveBegin, maxComparisons);
+    if (!placement) {
+      placement = scanWires(layering, j, naiveBegin, support, visitedBy);
+    }
+    if (placement->startsNaiveLayer) {
       ++naiveLayer;
+      naiveBegin = j;
     }
     layering.naiveLayerOf[j] = naiveLayer;
+    layering.layerOf[j] = placement->layer;
+    if (placement->layer == layering.layers.size()) {
+      layering.layers.emplace_back();
+    }
+    layering.layers[placement->layer].push_back(j);
     for (const unsigned wire : support) {
       layering.rotationsOnWire[wire].push_back(j);
     }
-    layering.layerOf[j] = largestLayer ? *largestLayer + 1 : 0;
-    if (layering.layerOf[j] >= layering.layers.size()) {
-      layering.layers.resize(layering.layerOf[j] + 1);
-    }
-    layering.layers[layering.layerOf[j]].push_back(j);
   }
   layering.numNaiveLayers = numRotations == 0 ? 0 : naiveLayer + 1;
   return layering;

@@ -307,21 +307,29 @@ Read on 3 December 2026.
 
 7. **The analysis computes the fixed point in one pass.** Production code uses
    the `L(j)` recurrence; the tests run Litinski's loop literally as an oracle.
-   Per-wire lists give the candidates for rotation `j`: earlier rotations with a
-   non-`I` letter on a wire of `j`. Candidates whose layer cannot raise the
-   current maximum skip the commutation test. The same scan computes the naive
-   partition. The analysis fails with a diagnostic for more than one block, a
-   rotation in another region, or an untrackable wire. `findMergeGroups` orders
-   its groups by layer and first member, independently of pointer or hash order.
-   Cost: at most `O(Σ_w m_w² · W/64)` for `m_w` rotations on wire `w` and `W`
-   wires. Absorption spreads products over many qubits, so `m_w` can approach
-   the rotation count; this suffices for some thousands of rotations.
+   The layer of rotation `j` is one more than the last layer with a member that
+   anticommutes with `j`, so the analysis searches the layers from the last one
+   down and stops at the first such member. Before that, it tests the current
+   naive layer from its end, which gives the naive partition and a lower bound
+   for the layer. Absorption spreads products over many qubits, and about half
+   of the pairs of such products anticommute, so a few tests per rotation
+   suffice. Sparse products on many wires commute mostly because they share no
+   wire. There, the search gives up after as many tests as the fullest wire of
+   `j` has rotations, and a scan of the earlier rotations on the wires of `j`
+   replaces it. Cost: at most `O(Σ_w m_w² · W/64)` for `m_w` rotations on wire
+   `w` and `W` wires, which programs with many commuting rotations reach.
+   [pbc-fixed-point-search.md](pbc-fixed-point-search.md) records the
+   measurements and the rejected alternatives. The analysis fails with a
+   diagnostic for more than one block, a rotation in another region, or an
+   untrackable wire. `findMergeGroups` orders its groups by layer and first
+   member, independently of pointer or hash order.
 
 8. **Reordering keeps the wiring linear and exchanges only commuting
    rotations.** `reorderRotations` takes a permutation of the function's
    rotations and leaves the IR unchanged on failure.
    - It rejects an order that exchanges an anticommuting pair, with an error on
-     the later rotation. The check reuses the candidate lists of decision 7.
+     the later rotation. The check reads the lists of rotations on each wire
+     that decision 7 uses.
    - Dependence condition (`checkReorderable`): no rotation may depend on
      another rotation through an operation that is not a rotation, for example
      `pbc.ppr` → `qtensor.insert` → `qtensor.extract` → `pbc.ppr`, and moving

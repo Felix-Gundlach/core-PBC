@@ -120,9 +120,13 @@ enum class LayeringKind : uint8_t {
 ///
 /// The explicit layering reads each operation of the body once, so its cost
 /// grows linearly with the size of the function. The fixed point also compares
-/// rotations in pairs, at a cost of at most `O(Σ_w m_w² · W/64)`, where `m_w`
-/// is the number of rotations with a letter other than I on wire `w` and `W` is
-/// the number of wires.
+/// rotations in pairs. For each rotation, it tests the current naive layer and
+/// then the layers from the last one down, each until a member anticommutes
+/// with the rotation. About half of the pairs of dense products anticommute, so
+/// such products need only a few tests for each rotation. The cost is at most
+/// `O(Σ_w m_w² · W/64)`, where `m_w` is the number of rotations with a letter
+/// other than I on wire `w` and `W` is the number of wires. Programs with many
+/// commuting rotations reach this bound.
 ///
 /// \returns The layering, which is empty for a declaration. Fails with a
 ///          diagnostic if the body has more than one block, if a rotation is

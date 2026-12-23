@@ -1,7 +1,6 @@
 # Search the fixed-point layers from the last one down
 
-Status: proposed. A prototype meets the acceptance criterion; nothing is
-implemented in the source tree. Builds on
+Status: complete. Validated locally. Builds on
 [pbc-rotation-layers.md](pbc-rotation-layers.md) (decision 7) and
 [pbc-mcr-performance.md](pbc-mcr-performance.md).
 
@@ -15,12 +14,12 @@ change.
 
 ## Problem
 
-To place rotation `j`, the function visits every earlier rotation that shares a
-wire with it. Absorption spreads the products over most wires, so this is almost
-every pair: 4.3 million commutation tests and 85 ms for one call with 3 453
-rotations on 12 qubits, of which the rest of the loop needs 0.2 ms.
+To place rotation `j`, the function visited every earlier rotation that shares a
+wire with it. Absorption spreads the products over most wires, so this was
+almost every pair. For 3 453 rotations on 12 qubits, one call needed 4.3 million
+commutation tests and 85 ms, of which the rest of the loop took 0.2 ms.
 
-In a callgrind profile at `n = 10`, the fixed point takes about 47 % of
+In a callgrind profile at `n = 10`, the fixed point took about 47 % of
 `pbc-mcr-sweep`, 79 % of `pbc-reduce-layers`, and 10 % of `pbc-mcr-merge`.
 
 The layer of `j` is one more than the last layer with a member that anticommutes
@@ -120,40 +119,40 @@ check in `reorderRotations`.
   still needs the present lists. The search already costs little more than
   building the lists.
 
-## Expected gain
+## Measured gain
 
-Prototype against the base revision, median of five circuits:
+Implementation against the base revision, median of five circuits:
 
-| `n` | Variant           | Before (s) | After (s) | Ratio | Instructions |
-| --: | :---------------- | ---------: | --------: | ----: | -----------: |
-|   9 | `pbc-sweep`       |      0.189 |     0.139 |  1.36 |        −33 % |
-|   9 | `pbc-merge`       |      0.190 |     0.174 |  1.09 |        −10 % |
-|   9 | `pbc-reduce`      |      0.029 |     0.009 |  3.11 |        −55 % |
-|   9 | `pbc-merge-sweep` |      0.189 |     0.174 |  1.08 |            – |
-|  12 | `pbc-sweep`       |      2.465 |     1.722 |  1.43 |        −35 % |
-|  12 | `pbc-merge`       |      3.972 |     3.720 |  1.07 |         −9 % |
-|  12 | `pbc-reduce`      |      0.358 |     0.072 |  4.97 |        −74 % |
-|  12 | `pbc-merge-sweep` |      4.001 |     3.697 |  1.08 |            – |
+|  `n` | Variant           | Before (s) | After (s) | Ratio | Instructions |
+| ---: | :---------------- | ---------: | --------: | ----: | -----------: |
+|    9 | `pbc-sweep`       |      0.197 |     0.139 |  1.42 |        −33 % |
+|    9 | `pbc-merge`       |      0.196 |     0.181 |  1.08 |        −10 % |
+|    9 | `pbc-reduce`      |      0.029 |     0.010 |  3.04 |        −55 % |
+|    9 | `pbc-merge-sweep` |      0.196 |     0.183 |  1.07 |            – |
+|   12 | `pbc-sweep`       |      2.557 |     1.696 |  1.51 |        −38 % |
+|   12 | `pbc-merge`       |      4.143 |     3.868 |  1.07 |         −9 % |
+|   12 | `pbc-reduce`      |      0.365 |     0.075 |  4.90 |        −74 % |
+|   12 | `pbc-merge-sweep` |      4.137 |     3.827 |  1.08 |            – |
 
 Times are those of the passes; instructions also cover building the program and
-the export. The loop over the rotations takes 0.34 ms instead of 86 ms for a
-circuit with `n = 12`, of which 0.23 ms are the supports and the lists. The
-collection of the rotations, which does not change, is not included.
+the export. In the prototype, the loop over the rotations takes 0.34 ms instead
+of 86 ms for a circuit with `n = 12`, of which 0.23 ms are the supports and the
+lists. The collection of the rotations, which does not change, is not included.
 
 Inputs that are bad for the search, one `pbc-group-layers` run:
 
 | Program                                               | Before (s) | After (s) |
 | :---------------------------------------------------- | ---------: | --------: |
-| 2 000 `Z` on disjoint wires, `W = 2000`               |      0.019 |     0.020 |
-| 5 000 commuting `Z²`, `W = 500`                       |      0.093 |     0.093 |
-| 5 000 commuting `Z⁸` in blocks of 10 wires, `W = 100` |      0.112 |     0.120 |
-| 4 000 commuting `Z⁸`, `W = 12`                        |      0.290 |     0.147 |
-| 5 000 random products of weight 2, `W = 500`          |      0.020 |     0.021 |
+| 2 000 `Z` on disjoint wires, `W = 2000`               |      0.020 |     0.020 |
+| 5 000 commuting `Z²`, `W = 500`                       |      0.095 |     0.098 |
+| 5 000 commuting `Z⁸` in blocks of 10 wires, `W = 100` |      0.114 |     0.119 |
+| 4 000 commuting `Z⁸`, `W = 12`                        |      0.295 |     0.148 |
+| 5 000 random products of weight 2, `W = 500`          |      0.021 |     0.023 |
 
-The layering alone is at most 1.3 times slower on programs of this kind. The
-worst constructed program, a chain of 200 anticommuting rotations on one wire
-and then 10 000 commuting ones, half of them on this wire, with `W = 1000`,
-takes 0.34 s instead of 0.24 s.
+In the prototype, the layering alone is at most 1.3 times slower on programs of
+this kind. The worst constructed program, a chain of 200 anticommuting rotations
+on one wire and then 10 000 commuting ones, half of them on this wire, with
+`W = 1000`, takes 0.34 s instead of 0.24 s.
 
 ## Relation to the other ideas
 
@@ -167,7 +166,7 @@ takes 0.34 s instead of 0.24 s.
 - **`matchMCRMergeStep`, the explicit layering in `mergeWithMCR`, Clifford
   absorption:** no overlap.
 
-Implement this idea first: it is local, and it changes the shares of the others.
+This idea comes first: it is local, and it changes the shares of the others.
 
 ## Risks
 
@@ -179,10 +178,10 @@ Implement this idea first: it is local, and it changes the shares of the others.
 
 No new test is necessary. `LayerReductionTest.RandomPrograms` compares `layerOf`
 and `naiveLayerOf` with Litinski's literal loop, and the `Fig6` tests of
-`test_pbc_layers.cpp` check fixed values. With the prototype, the suite fails
-for each of these mutations: the scan returns no result, skips `naiveBegin`, or
-ignores candidates in the layer `placement.layer`; the search ends one layer too
-early, does not test `naiveBegin`, or treats the whole naive layer as commuting.
+`test_pbc_layers.cpp` check fixed values. The suite fails for each of these
+mutations: the scan returns no result, skips `naiveBegin`, or ignores candidates
+in the layer `placement.layer`; the search ends one layer too early, does not
+test `naiveBegin`, or treats the whole naive layer as commuting.
 
 ## Validation
 
@@ -200,9 +199,15 @@ accepted state on the published, fresh, and random programs, including random
 programs with more than 64 qubits. The prototype gives identical results on all
 11 810 such runs, and all 268 C++ tests of the harness pass with it.
 
+The implementation gives identical circuit JSON, statistics, layer counts, and
+printed IR on all 11 810 such runs, and 268 C++ and 87 Python tests pass.
+
 ## Acceptance criterion
 
 With identical results on all compared runs, the total instruction count of
 `pbc-sweep` on the five `fresh_large_with_swap` circuits with `n = 12` falls by
-at least 30 % against the last accepted state (prototype: 35 %). This assumes
+at least 30 % against the last accepted state (measured: 38 %). This assumes
 that no change to the number of layerings was accepted before.
+
+Result: met. The instruction count falls by 38.3 %, and the median time from
+2.60 to 1.73 s.
