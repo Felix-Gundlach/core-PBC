@@ -63,10 +63,8 @@ prototype for each cause gave:
    `LayeringKind::Explicit`, `naiveLayerOf` and `rotationsOnWire` are empty and
    `numNaiveLayers` is 0, as `layerOps` is empty for the fixed point. Only
    `reorderRotations`, `summarizeLayers`, and `pbc-group-layers` read these
-   fields, and all three use the fixed point. `computeRotationLayering` also
-   reserves the value map of `WireNumbering` from the operand count of the
-   rotations. Rejected: an option that requests the fields, because it has no
-   user.
+   fields, and all three use the fixed point. Rejected: an option that requests
+   the fields, because it has no user.
 
 2. **The merge pass passes one layering through its loop.** `mergeWithinLayers`
    takes the explicit layering of the function and keeps it up to date: the

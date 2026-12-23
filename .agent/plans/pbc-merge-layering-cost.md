@@ -1,7 +1,6 @@
 # Update the layering after a merge step, and number wires by operation
 
-Status: in progress. Part 1 is implemented and validated locally. Part 2 is
-proposed; a prototype meets its acceptance criterion. Builds on
+Status: complete. Validated locally. Builds on
 [pbc-mcr-performance.md](pbc-mcr-performance.md) (decisions 2 to 4),
 [pbc-fixed-point-search.md](pbc-fixed-point-search.md),
 [pbc-regroup-reuse.md](pbc-regroup-reuse.md), and
@@ -41,8 +40,8 @@ hold 30 % of the rotations. Reusing only these layers would therefore save less
 than a third.
 
 The remaining full layerings (7 % of the exchanges, the merge rounds, and the
-fixed points) take 29 % of the instructions of `pbc-mcr-sweep`, most of it hash
-maps with one entry for each qubit value.
+fixed points) took 29 % of the instructions of `pbc-mcr-sweep` before part 2,
+most of it for hash maps with one entry for each qubit value.
 
 ## Part 1: update the layering after a step
 
@@ -123,16 +122,21 @@ All changes are in `Analysis/`.
 1. **`WireNumbering`.** Block argument `i` and result `i` of a `pbc.layer`, and
    result `i` of a `pbc.ppr`, continue operand `i`. So `visit` stores for these
    two operations only the wires of the operands, consecutively in
-   `SmallVector<unsigned> opWires_`, and their start in
-   `DenseMap<Operation*, size_t> offsets_`. `getWire` finds the operation that
-   defines the value or owns the block argument, and reads the wire there. It
-   remembers the last operation that it found, because consecutive operands
-   often come from the same one. All other values, also the results of a
-   rotation that was not visited, use the present map. Remove `reserve`. Add
-   `getOperandWires(op)` for a visited rotation or layer.
+   `SmallVector<unsigned> operandWires_`, and their start in
+   `DenseMap<Operation*, size_t> firstOperandWire_`. `getWire` finds the
+   operation that defines the value or owns the block argument, and reads the
+   wire there. It remembers the last entry of the map that was recorded or
+   found, because consecutive operands often come from one operation. All other
+   values, also the results of a rotation that was not visited, use the map from
+   values to wires. `getOperandWires(op)` returns the wires of a visited
+   rotation or layer.
 
-   Wire numbers do not change, because `visit` reads the operands in the same
-   order as `getPauliProduct` does today.
+   Wire numbers do not change, because `visit` reads the operands in the order
+   in which `getPauliProduct` read them before.
+
+   The numbering refers to operations by address, as it already did to values.
+   So the IR must not change while it is in use, which the class comment states.
+   All three users only read the IR during its lifetime.
 
 2. **`collectRotations`** visits all operations first and then builds the
    products from `getOperandWires`. The number of wires is known by then, so the
@@ -232,7 +236,7 @@ first layer each time, takes 48 % of `pbc-merge`, and the rewrite and its layers
   through every layer. With StandardMCR only, both give one step, no split, no
   regroup, and equal modules. `addIdleWire` in `PBCTestSupport` adds such a
   wire, also for `MCRSweepTest.SweepRemovesIdleWires`.
-- Part 2 needs no new test. The layer, normal form, and export tests cover the
+- Part 2 has no new test. The layer, normal form, and export tests cover the
   numbering, and `LayerTest.RejectsRotationInOtherRegion` the third item.
 
 The suite fails for each of these mutations of part 1: no pruning after the
@@ -240,8 +244,9 @@ first step, no extension by the layer before or by the layer after the window, a
 range that ignores the partners before or after the window, no shift of the
 later layer numbers or indices, a local update despite an absorption without a
 split, no pruning of the changed layers, no new layering after a regroup, and no
-groups in small layers. For part 2, the prototype fails without the search for
-rotations in other regions.
+groups in small layers. For part 2, it fails without the search for rotations in
+other regions, without the wires of layer results and arguments, and if
+`getWire` does not replace the last entry.
 
 ## Validation
 
@@ -269,10 +274,20 @@ Results of part 1:
 - 270 C++ and 87 Python tests pass, and `clang-tidy` reports nothing in the
   changed files.
 
-Results of the prototype of part 2, on top of part 1:
+Results of part 2:
 
-- Identical outputs on the 11 810 runs, and all C++ tests pass.
-- **Open:** the Python tests and `clang-tidy` did not run with it.
+- Identical outputs on all 11 810 such runs.
+- A build that runs the previous numbering next to the new one, in the layer
+  analysis, the normal form check, and the export, finds the same wire for each
+  value, the same origins, and the same diagnostics. In the same runs, it also
+  compares the products and layers of 902 214 layerings with 66 million
+  products, and finds no difference.
+- The same build reports equal diagnostics in equal order for 384 small programs
+  that combine rotations in another region, a layer in another region, registers
+  with constant and dynamic indices, and rotations outside a layer, and for a
+  function with two blocks.
+- 270 C++ and 87 Python tests pass, and `clang-tidy` reports nothing in the
+  changed files.
 
 ## Acceptance criteria
 
@@ -283,4 +298,7 @@ circuits with `n = 12`, measured alternately with the last accepted state:
   (prototype: 13.2). Result: met. The median falls from 3.42 to 0.26 s, a factor
   of 12.9, and 12.4 to 13.3 for the single circuits.
 - **Part 2:** the median time of `pbc-sweep` falls by a factor of at least 1.15
-  (prototype: 1.24, and 1.23 to 1.28 for the single circuits).
+  (prototype: 1.24, and 1.23 to 1.28 for the single circuits). Result: met. The
+  median falls from 1.59 to 1.30 s, a factor of 1.22 in two runs, and 1.20 to
+  1.27 for the single circuits. Repeated runs of one build vary by a few
+  percent; one earlier run gave 1.15.

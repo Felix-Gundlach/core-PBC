@@ -55,31 +55,27 @@ static LogicalResult collectRotations(func::FuncOp func, LayeringKind kind,
     return func.emitOpError(
         "must have one block for the layer analysis of its rotations");
   }
-  // The number of qubit operands of all rotations.
-  size_t numOperands = 0;
-  const auto nested = func.walk([&](PPROp rotation) {
-    numOperands += rotation.getQubitsIn().size();
-    Operation* outer = getFunctionLevelOp(rotation);
-    if (outer != nullptr && outer->getParentOp() == func.getOperation()) {
-      return WalkResult::advance();
+  // Only an operation with a region can contain an unsupported rotation. The
+  // rotations in a pbc.layer of the body are supported, and its verifier allows
+  // no other operation there.
+  for (Operation& op : func.getBody().front()) {
+    if (op.getNumRegions() == 0 || isa<LayerOp>(op)) {
+      continue;
     }
-    rotation.emitOpError(
-        "is not supported by the layer analysis, which supports rotations "
-        "only directly in a function body or in a pbc.layer there");
-    return WalkResult::interrupt();
-  });
-  if (nested.wasInterrupted()) {
-    return failure();
+    const auto nested = op.walk([](PPROp rotation) {
+      rotation.emitOpError(
+          "is not supported by the layer analysis, which supports rotations "
+          "only directly in a function body or in a pbc.layer there");
+      return WalkResult::interrupt();
+    });
+    if (nested.wasInterrupted()) {
+      return failure();
+    }
   }
 
-  // The products read the wires of the operands, so each rotation is added
-  // before its results are numbered.
   WireNumbering wires;
-  wires.reserve(numOperands);
   auto add = [&](PPROp rotation) {
     layering.rotations.push_back(rotation);
-    layering.products.push_back(getPauliProduct(
-        rotation, [&](Value qubit) { return wires.getWire(qubit); }));
     return wires.visit(rotation);
   };
   const bool explicitLayers = kind == LayeringKind::Explicit;
@@ -119,8 +115,13 @@ static LogicalResult collectRotations(func::FuncOp func, LayeringKind kind,
     }
   }
   layering.numWires = wires.getNumWires();
-  for (PauliString& product : layering.products) {
-    product.resize(layering.numWires);
+  // The number of wires is known only now, so the products are built last and
+  // with their final size.
+  layering.products.reserve(layering.rotations.size());
+  for (PPROp rotation : layering.rotations) {
+    const auto* wire = wires.getOperandWires(rotation).begin();
+    layering.products.push_back(getPauliProduct(
+        rotation, [&](Value) { return *wire++; }, layering.numWires));
   }
   return success();
 }

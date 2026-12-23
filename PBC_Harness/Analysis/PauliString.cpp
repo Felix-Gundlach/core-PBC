@@ -136,8 +136,9 @@ void PauliString::resize(unsigned numWires) {
 }
 
 PauliString mlir::pbc::getPauliProduct(PPROp rotation,
-                                       function_ref<unsigned(Value)> wireOf) {
-  PauliString product;
+                                       function_ref<unsigned(Value)> wireOf,
+                                       unsigned numWires) {
+  PauliString product(numWires);
   for (auto [qubit, letter] :
        llvm::zip_equal(rotation.getQubitsIn(), rotation.getLetters())) {
     product.multiply(wireOf(qubit), letter);

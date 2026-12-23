@@ -15,6 +15,7 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -54,17 +55,11 @@ struct WireOrigin {
 /// the operations in block order, and the members of a `pbc.layer` after the
 /// layer. Register values are linear, so each register root has one current
 /// slot assignment at each point of the traversal.
+///
+/// The numbering refers to operations and values of the IR, so the IR must not
+/// change while it is in use.
 class WireNumbering {
 public:
-  /// Reserves space for @p numValues qubit values.
-  ///
-  /// The numbering stores every qubit value that it visits. A caller that
-  /// knows roughly how many values follow avoids most of the rehashing. The
-  /// numbering does not depend on this call.
-  void reserve(size_t numValues) {
-    wires_.reserve(static_cast<unsigned>(numValues));
-  }
-
   /// Records the wires of the values that @p op defines.
   ///
   /// \returns Failure, with a diagnostic, for a `qtensor.extract` at an index
@@ -74,6 +69,15 @@ public:
 
   /// Returns the wire of @p qubit. An unknown value becomes a new scalar root.
   [[nodiscard]] unsigned getWire(Value qubit);
+
+  /// Returns the wires of the operands of @p op, in operand order.
+  ///
+  /// Requires that @p op is a visited `pbc.ppr` or `pbc.layer`. The next call
+  /// of `visit` invalidates the result.
+  [[nodiscard]] ArrayRef<unsigned> getOperandWires(Operation* op) const {
+    return ArrayRef(operandWires_)
+        .slice(firstOperandWire_.at(op), op->getNumOperands());
+  }
 
   /// Returns the number of wires numbered so far.
   [[nodiscard]] unsigned getNumWires() const {
@@ -99,9 +103,27 @@ private:
   /// Adds a wire that starts at @p origin and returns its number.
   unsigned addWire(WireOrigin origin);
 
+  /// Records that @p output continues the wire of @p input.
   void tie(Value input, Value output);
 
+  /// Records the wires of the operands of @p op, a `pbc.ppr` or `pbc.layer`.
+  ///
+  /// Result `i`, and block argument `i` of a layer, continue operand `i`, so
+  /// `getWire` finds their wires without an entry for each value.
+  void recordOperandWires(Operation* op);
+
+  /// The wire of each value that `operandWires_` does not cover.
   DenseMap<Value, unsigned> wires_;
+  /// The operand wires of all visited rotations and layers. The wires of one
+  /// operation are consecutive.
+  SmallVector<unsigned> operandWires_;
+  /// For each visited rotation and layer, the index of its first operand wire
+  /// in `operandWires_`.
+  DenseMap<Operation*, size_t> firstOperandWire_;
+  /// The entry of `firstOperandWire_` that was recorded or found last.
+  /// Consecutive operands often come from one operation, so most calls of
+  /// `getWire` need no lookup.
+  std::pair<Operation*, size_t> lastEntry_{nullptr, 0};
   DenseMap<Value, Value> registers_;
   /// The wire that each slot of a register root holds now.
   DenseMap<std::pair<Value, int64_t>, unsigned> slots_;

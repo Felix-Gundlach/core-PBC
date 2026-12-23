@@ -86,11 +86,13 @@ private:
 
 /// Returns the Pauli product of @p rotation over wire numbers.
 ///
+/// The product has @p numWires wires, or more if a wire number requires it.
 /// Letter `i` of @p rotation goes to the wire `wireOf(operand i)`. The
 /// function calls @p wireOf once for each operand, in operand order, also for
 /// the operands with the letter I. Two operands must not have the same wire.
 [[nodiscard]] PauliString getPauliProduct(PPROp rotation,
-                                          function_ref<unsigned(Value)> wireOf);
+                                          function_ref<unsigned(Value)> wireOf,
+                                          unsigned numWires = 0);
 
 /// A Pauli product with a sign.
 struct SignedPauliString {

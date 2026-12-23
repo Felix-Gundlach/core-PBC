@@ -24,6 +24,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
 
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
@@ -63,13 +65,8 @@ LogicalResult WireNumbering::visit(Operation* op) {
         }
         return success();
       })
-      .Case([&](LayerOp layer) {
-        for (auto [in, arg, out] : llvm::zip_equal(
-                 layer.getQubitsIn(), layer.getBody()->getArguments(),
-                 layer.getQubitsOut())) {
-          tie(in, arg);
-          tie(in, out);
-        }
+      .Case<PPROp, LayerOp>([&](Operation* rotationOrLayer) {
+        recordOperandWires(rotationOrLayer);
         return success();
       })
       .Case([&](qco::WireOpInterface wireOp) {
@@ -83,6 +80,27 @@ LogicalResult WireNumbering::visit(Operation* op) {
 }
 
 unsigned WireNumbering::getWire(Value qubit) {
+  // The operation that defines the qubit or owns the block argument.
+  Operation* op = nullptr;
+  unsigned position = 0;
+  if (auto result = dyn_cast<OpResult>(qubit)) {
+    op = result.getOwner();
+    position = result.getResultNumber();
+  } else {
+    auto argument = cast<BlockArgument>(qubit);
+    op = argument.getOwner()->getParentOp();
+    position = argument.getArgNumber();
+  }
+  if (isa_and_present<PPROp, LayerOp>(op)) {
+    if (op != lastEntry_.first) {
+      if (auto it = firstOperandWire_.find(op); it != firstOperandWire_.end()) {
+        lastEntry_ = *it;
+      }
+    }
+    if (op == lastEntry_.first) {
+      return operandWires_[lastEntry_.second + position];
+    }
+  }
   if (auto it = wires_.find(qubit); it != wires_.end()) {
     return it->second;
   }
@@ -114,4 +132,15 @@ void WireNumbering::tie(Value input, Value output) {
   // getWire can insert into the map, so it must run before the lookup below.
   const unsigned wire = getWire(input);
   wires_[output] = wire;
+}
+
+void WireNumbering::recordOperandWires(Operation* op) {
+  assert(op->getNumResults() == op->getNumOperands() &&
+         "each result must continue one operand");
+  const size_t first = operandWires_.size();
+  for (Value operand : op->getOperands()) {
+    operandWires_.push_back(getWire(operand));
+  }
+  firstOperandWire_[op] = first;
+  lastEntry_ = {op, first};
 }
