@@ -33,6 +33,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
 
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -114,9 +115,11 @@ void groupCommutingRuns(func::FuncOp func);
 /// qubit.
 void addIdleWire(ModuleOp moduleOp, unsigned index);
 
-/// Adds a `pbc.layer` without qubits and members before each `pbc.layer` of
-/// `@main` and after the last one, which keeps layered normal form.
-void addEmptyLayers(ModuleOp moduleOp);
+/// Adds a `pbc.layer` without qubits and members to `@main` before its layer
+/// @p position, or after the last layer if @p position is the number of layers.
+///
+/// The function stays in layered normal form.
+void addEmptyLayer(ModuleOp moduleOp, size_t position);
 
 /// Splits each `pbc.layer` of `@main` into one layer for each member, which
 /// keeps layered normal form but is not the fixed point.
@@ -317,5 +320,17 @@ void runMCRPass(ModuleOp moduleOp, std::unique_ptr<Pass> pass,
 /// expects failure with an error at `loc("offending")`.
 void expectMCRPassError(ModuleOp moduleOp, std::unique_ptr<Pass> pass,
                         StringRef options);
+
+/// Expects that a pass that @p createPass returns fails on `@main` of
+/// @p moduleOp, because an absorption is blocked, as `expectMCRPassError`
+/// describes, and checks what it leaves.
+///
+/// The failed function must be valid, linear, and flat, apply the unitary on
+/// @p numQubits qubits that it had before, and contain a Clifford rotation. The
+/// function adds a second, valid function to a copy of @p moduleOp, which must
+/// get the result of the pass without a failure.
+void expectMCRAbsorptionFailure(
+    ModuleOp moduleOp, unsigned numQubits,
+    function_ref<std::unique_ptr<Pass>()> createPass, StringRef options);
 
 } // namespace mlir::pbc::test

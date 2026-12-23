@@ -232,11 +232,11 @@ protected:
   /// functions and checks the function after each change.
   ///
   /// After the grouping, each plain merging, each step, and each regrouping,
-  /// the function must be in layered normal form with pruned layers and keep
-  /// the outcome distribution. The layering that each call updates must
-  /// describe the function, and the next call starts from it. Each step, padded
-  /// or not, must remove at least two π/8 rotations. The result must hold the
-  /// fixed-point layers.
+  /// the function must be in layered normal form and keep the outcome
+  /// distribution, and from the first change on, it must have pruned layers.
+  /// The layering that each call updates must describe the function, and the
+  /// next call starts from it. Each step, padded or not, must remove at least
+  /// two π/8 rotations. The result must hold the fixed-point layers.
   ///
   /// \param numSteps Gets the number of steps added.
   static void runMCRStepsChecked(ModuleOp moduleOp,
@@ -246,11 +246,14 @@ protected:
     ASSERT_TRUE(expected);
     func::FuncOp main = getMain(moduleOp);
     IRRewriter rewriter(moduleOp.getContext());
+    bool changed = false;
     auto check = [&] {
       EXPECT_TRUE(succeeded(verify(moduleOp)));
       EXPECT_TRUE(succeeded(qco::verifyLinearity(moduleOp)));
       EXPECT_TRUE(succeeded(verifyLayeredNormalForm(moduleOp)));
-      expectPrunedLayers(moduleOp);
+      if (changed) {
+        expectPrunedLayers(moduleOp);
+      }
       auto actual = test::simulateOutcomes(moduleOp);
       EXPECT_TRUE(actual);
       if (actual) {
@@ -269,12 +272,14 @@ protected:
       LayerReductionCounts reduction;
       ASSERT_TRUE(
           succeeded(mergeWithinLayers(main, *layering, rewriter, reduction)));
+      changed |= reduction.numMerges > 0;
       ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
       check();
       expectExplicitLayering(main, *layering);
       auto step = findMCRMergeStep(*layering, unpadded);
       if (!step) {
         if (regroupLayers(*layering, rewriter)) {
+          changed = true;
           ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
           check();
           expectExplicitLayering(main, *layering);
@@ -292,7 +297,9 @@ protected:
       const size_t pi8Before = countPi8Rotations(moduleOp);
       ASSERT_TRUE(
           succeeded(applyMCRMergeStep(main, *layering, *step, rewriter)));
+      ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
       ++numSteps;
+      changed = true;
       check();
       expectExplicitLayering(main, *layering);
       EXPECT_LE(countPi8Rotations(moduleOp) + 2, pi8Before);
@@ -813,12 +820,15 @@ TEST_F(MCRMergeTest, StepsKeepLayeredNormalForm) {
         buildMeasuredProgram(&context, testCase.measured, testCase.rotations);
     runMCRStepsChecked(*moduleOp, testCase.options, numSteps);
   }
-  // Steps that absorb no Clifford rotation, so they update the layering from
-  // the layers that they change. The fixed-point layers would hold the first
-  // partner of "distant partners" next to the window.
+  // Steps that absorb no Clifford rotation, also with an empty layer on both
+  // sides of the window, which is then the previous and the next layer. The
+  // fixed-point layers would hold the first partner of "distant partners" next
+  // to the window.
   struct LocalStepCase {
     const char* name;
     SmallVector<TestRotation> rotations;
+    /// The first of the two layers of the window.
+    size_t windowLayer;
     size_t pi8After;
   };
   const SmallVector<LocalStepCase, 2> localCases = {
@@ -841,6 +851,7 @@ TEST_F(MCRMergeTest, StepsKeepLayeredNormalForm) {
                   makeTestRotation("IIZ"),
                   makeTestRotation("XXI", Sign::Minus),
               },
+          .windowLayer = 3,
           .pi8After = 8,
       },
       {
@@ -856,18 +867,33 @@ TEST_F(MCRMergeTest, StepsKeepLayeredNormalForm) {
                   makeTestRotation("YXI"),
                   makeTestRotation("XXZ"),
               },
+          .windowLayer = 1,
           .pi8After = 4,
       },
   };
   for (const LocalStepCase& testCase : localCases) {
     SCOPED_TRACE(testCase.name);
-    auto moduleOp = buildMeasuredProgram(&context, makeTestLetters("XZX"),
-                                         testCase.rotations);
-    groupCommutingRuns(getMain(*moduleOp));
-    MCRMergeOptions options;
-    options.endpoint = false;
-    runMCRStepsChecked(*moduleOp, options, numSteps);
-    EXPECT_EQ(countPi8Rotations(*moduleOp), testCase.pi8After);
+    for (const bool emptyLayers : {false, true}) {
+      SCOPED_TRACE(emptyLayers ? "with empty layers" : "without empty layers");
+      auto moduleOp = buildMeasuredProgram(&context, makeTestLetters("XZX"),
+                                           testCase.rotations);
+      groupCommutingRuns(getMain(*moduleOp));
+      if (emptyLayers) {
+        addEmptyLayer(*moduleOp, testCase.windowLayer + 2);
+        addEmptyLayer(*moduleOp, testCase.windowLayer);
+      }
+      MCRMergeOptions options;
+      options.endpoint = false;
+      auto layering =
+          computeRotationLayering(getMain(*moduleOp), LayeringKind::Explicit);
+      ASSERT_TRUE(succeeded(layering));
+      const auto step = findMCRMergeStep(*layering, options);
+      ASSERT_TRUE(step);
+      EXPECT_EQ(layering->layerOf[step->window.front()],
+                testCase.windowLayer + (emptyLayers ? 1 : 0));
+      runMCRStepsChecked(*moduleOp, options, numSteps);
+      EXPECT_EQ(countPi8Rotations(*moduleOp), testCase.pi8After);
+    }
   }
   for (uint32_t seed = 0; seed < NUM_MCR_RANDOM_PROGRAMS; ++seed) {
     SCOPED_TRACE(testing::Message() << "seed " << seed);
@@ -947,8 +973,9 @@ TEST_F(MCRMergeTest, RejectsUnsupportedInputWithoutChange) {
   }
 }
 
-// Layers in layered normal form are accepted input. A layer that holds the
-// fixed point and allows no merge stays unchanged.
+// Layers in layered normal form are accepted input. Layers that hold the fixed
+// point and allow neither a merge nor a step stay unchanged, also with a wire
+// on which no member acts.
 TEST_F(MCRMergeTest, AcceptsLayeredInput) {
   auto moduleOp = parseSourceString<ModuleOp>(R"mlir(
     func.func @main() -> i1 {
@@ -966,6 +993,22 @@ TEST_F(MCRMergeTest, AcceptsLayeredInput) {
   OwningOpRef<ModuleOp> original = moduleOp->clone();
   runMCRMergePass(*moduleOp, "");
   EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *original));
+
+  SmallVector<TestRotation> rotations = {
+      makeTestRotation("XX"),
+      makeTestRotation("YY"),
+      makeTestRotation("XY"),
+      makeTestRotation("YX"),
+  };
+  for (TestRotation& rotation : rotations) {
+    rotation.qubits = {0, 1};
+  }
+  auto idle = buildMeasuredProgram(&context, makeTestLetters("XZX"), rotations);
+  groupFixedPointLayers(*idle);
+  addIdleWire(*idle, 2);
+  original = idle->clone();
+  runMCRMergePass(*idle, "");
+  EXPECT_TRUE(areModulesStructurallyEquivalent(*idle, *original));
 }
 
 // The option rewrites accepts only the names of the three rewrites.
@@ -990,14 +1033,16 @@ TEST_F(MCRMergeTest, RejectsUnknownRewrite) {
 
 // The function returns its qubits, which breaks the input contract: the
 // Clifford rotation of the split of A cannot be absorbed, so the pass fails
-// with the error of the absorption on it.
+// with the error of the absorption on it. The function is then flat, and the
+// pass still transforms the other functions.
 TEST_F(MCRMergeTest, FailsWhenSplitCannotBeAbsorbed) {
   SmallVector<TestRotation> rotations = makeMCRFig6Rotations();
   rotations[0].name = "offending";
   rotations[3] = invertTestRotation(rotations[3]);
   auto moduleOp = buildUnitaryProgram(&context, 2, rotations);
   ASSERT_TRUE(succeeded(verifyNormalForm(*moduleOp)));
-  expectMCRMergeError(*moduleOp, "rewrites=standard");
+  expectMCRAbsorptionFailure(
+      *moduleOp, 2, [] { return createMergeWithMCR(); }, "rewrites=standard");
 }
 
 } // namespace

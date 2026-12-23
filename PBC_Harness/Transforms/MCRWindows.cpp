@@ -14,10 +14,10 @@
 #include "Analysis/PauliString.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
-#include "Transforms/CliffordAbsorption.h"
 #include "Transforms/LayerEditing.h"
 #include "Transforms/MultiProductCommutation.h"
 #include "Transforms/ReduceLayers.h"
+#include "Transforms/RotationMotion.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/PatternMatch.h"
@@ -346,49 +346,6 @@ mlir::pbc::findMCRExchange(const RotationLayering& layering, MCRRewrite rewrite,
 // Rewrite
 //===----------------------------------------------------------------------===//
 
-/// Makes the window of @p step contiguous.
-///
-/// Splits each layer of the window so that each window rotation gets its own
-/// layer, in the parameter order of the rewrite: at the end of the layer of
-/// the first window rotation, and at the start of the later layers. Then
-/// inlines these one-member layers. The layers are consecutive, so the window
-/// rotations are then contiguous. The rotations keep their handles.
-static void exposeMCRWindow(const RotationLayering& layering,
-                            const MCRWindow& step, RewriterBase& rewriter) {
-  ArrayRef<unsigned> window = getMCRWindowRotations(step.rewrite, step.window);
-  const unsigned firstLayer = layering.layerOf[window.front()];
-  const unsigned lastLayer = layering.layerOf[window.back()];
-  for (unsigned layer = firstLayer; layer <= lastLayer; ++layer) {
-    // The window rotations of this layer, in parameter order.
-    SmallVector<unsigned, 2> windowMembers;
-    for (const unsigned index : window) {
-      if (layering.layerOf[index] == layer) {
-        windowMembers.push_back(index);
-      }
-    }
-    // In the first layer, the other members form part 0. In the later
-    // layers, they form the last part.
-    const unsigned offset = layer == firstLayer ? 1 : 0;
-    const auto rest =
-        static_cast<unsigned>(layer == firstLayer ? 0 : windowMembers.size());
-    SmallVector<unsigned> partOf;
-    for (const unsigned index : layering.layers[layer]) {
-      const auto* it = llvm::find(windowMembers, index);
-      partOf.push_back(
-          it == windowMembers.end()
-              ? rest
-              : offset + static_cast<unsigned>(it - windowMembers.begin()));
-    }
-    [[maybe_unused]] auto parts =
-        splitLayer(layering.layerOps[layer], partOf, rewriter);
-    assert(succeeded(parts) && "the split names a part for each member");
-  }
-  for (const unsigned index : window) {
-    inlineLayer(cast<LayerOp>(layering.rotations[index]->getParentOp()),
-                rewriter);
-  }
-}
-
 bool mlir::pbc::commutesWithAll(const PauliString& product,
                                 ArrayRef<const PauliString*> others) {
   return llvm::none_of(others, [&](const PauliString* other) {
@@ -396,16 +353,111 @@ bool mlir::pbc::commutesWithAll(const PauliString& product,
   });
 }
 
-SmallVector<PPROp>
-mlir::pbc::getMCRRunRotations(ArrayRef<MCRRunRotation> items) {
-  return llvm::map_to_vector(
-      items, [](const MCRRunRotation& item) { return item.rotation; });
+SmallVector<unsigned>
+mlir::pbc::getMCRRemainder(const RotationLayering& layering,
+                           ArrayRef<unsigned> window, unsigned layer) {
+  SmallVector<unsigned> remainder;
+  for (const unsigned index : layering.layers[layer]) {
+    if (!llvm::is_contained(window, index)) {
+      remainder.push_back(index);
+    }
+  }
+  return remainder;
 }
 
-void mlir::pbc::groupMCRLayer(ArrayRef<PPROp> members, RewriterBase& rewriter) {
-  [[maybe_unused]] auto layer = groupLayer(members, rewriter);
-  assert(succeeded(layer) && "the members are contiguous non-Clifford "
-                             "rotations");
+/// Makes the rotations @p window of the inlined layering @p layering
+/// contiguous.
+///
+/// Moves them, in parameter order, between the other members @p firstRest of
+/// their first layer and the other members @p lastRest of their last layer. A
+/// layer between these two is the middle layer of EndpointMCR, which is wholly
+/// in the window. The rotations keep their handles, and @p layering keeps its
+/// old order.
+static void exposeMCRWindow(const RotationLayering& layering,
+                            ArrayRef<unsigned> window,
+                            ArrayRef<unsigned> firstRest,
+                            ArrayRef<unsigned> lastRest,
+                            RewriterBase& rewriter) {
+  SmallVector<unsigned> order(firstRest);
+  llvm::append_range(order, window);
+  llvm::append_range(order, lastRest);
+  if (llvm::is_sorted(order)) {
+    return;
+  }
+  const unsigned begin =
+      layering.layers[layering.layerOf[window.front()]].front();
+  permuteRotations(
+      ArrayRef(layering.rotations).slice(begin, order.size()),
+      llvm::map_to_vector(
+          order, [&](unsigned index) { return layering.rotations[index]; }),
+      rewriter);
+}
+
+namespace {
+
+/// The result of the rewrite of a window.
+struct MCRWindowResult {
+  /// The window positions of the non-Clifford rotations, in program order
+  /// (`getMCRResultOrder`).
+  ArrayRef<unsigned> order;
+  /// The non-Clifford rotation at each window position.
+  SmallVector<PPROp, 5> rotationAt;
+  /// The Clifford rotation of a split, which comes first, or null.
+  PPROp clifford;
+  /// The axis of the pad and the compensation of a padded window.
+  std::optional<PauliString> padAxis;
+};
+
+} // namespace
+
+/// Applies the rewrite of @p step to its window, which is contiguous.
+static FailureOr<MCRWindowResult>
+rewriteMCRWindow(const RotationLayering& layering, const MCRWindow& step,
+                 RewriterBase& rewriter) {
+  const SmallVector<PPROp, 4> window = llvm::map_to_vector<4>(
+      getMCRWindowRotations(step.rewrite, step.window),
+      [&](unsigned index) { return layering.rotations[index]; });
+  MCRWindowResult result;
+  // The non-Clifford rotations of the result in program order.
+  SmallVector<PPROp, 5> rotations;
+  bool padsBefore = false;
+  switch (step.rewrite) {
+  case MCRRewrite::Standard:
+  case MCRRewrite::Endpoint: {
+    const FailureOr<MultiProductRewrite> rewritten =
+        step.rewrite == MCRRewrite::Standard
+            ? applyStandardMCR(window[0], window[1], window[2], window[3],
+                               rewriter)
+            : applyEndpointMCR(window[0], window[1], window[2], window[3],
+                               rewriter);
+    if (failed(rewritten)) {
+      return failure();
+    }
+    rotations.append(rewritten->rotations.begin(), rewritten->rotations.end());
+    result.clifford = rewritten->clifford;
+    break;
+  }
+  case MCRRewrite::Padded: {
+    result.padAxis = getMCRPadAxis(layering, step.window);
+    assert(result.padAxis && "the step matches a padded window");
+    padsBefore = padsMCRWindowBefore(layering, step.window);
+    const FailureOr<PaddedMultiProductRewrite> rewritten =
+        applyPaddedStandardMCR(window[0], window[1], window[2], rewriter);
+    if (failed(rewritten)) {
+      return failure();
+    }
+    rotations.append(rewritten->rotations.begin(), rewritten->rotations.end());
+    break;
+  }
+  }
+  assert(bool(result.clifford) == step.splits &&
+         "the rewrite selects the case of the match");
+  result.order = getMCRResultOrder(step.rewrite, padsBefore);
+  result.rotationAt.resize(rotations.size());
+  for (auto [position, rotation] : llvm::zip_equal(result.order, rotations)) {
+    result.rotationAt[position] = rotation;
+  }
+  return result;
 }
 
 /// Replaces the elements of @p all from @p begin up to, but not including,
@@ -427,176 +479,115 @@ static void replaceRange(SmallVectorImpl<T>& all, size_t begin, size_t end,
   }
 }
 
-/// Updates @p layering after a rewrite that absorbed no Clifford rotation.
-///
-/// The rewrite replaced the layers @p firstLayer to @p lastLayer of @p layering
-/// with @p newLayers and changed no other layer. The function reads only
-/// @p newLayers from the IR. Each member is a rotation of @p run or a rotation
-/// of the old layers, which keeps its handle and its product.
-///
-/// \param window The rotations of the window, which the rewrite erased.
-/// \param run The result of the rewrite. The products can point into
-///            @p layering. Rotations that a merge erased are not in
-///            @p newLayers.
-static void updateMCRLayers(RotationLayering& layering, unsigned firstLayer,
-                            unsigned lastLayer, ArrayRef<LayerOp> newLayers,
-                            ArrayRef<unsigned> window,
-                            ArrayRef<MCRRunRotation> run) {
-  // The rotations are in layer order, so the old ones have consecutive
-  // indices. A layer of the range can be empty.
-  const auto begin =
-      static_cast<unsigned>(llvm::lower_bound(layering.layerOf, firstLayer) -
-                            layering.layerOf.begin());
-  const auto end =
-      static_cast<unsigned>(llvm::upper_bound(layering.layerOf, lastLayer) -
-                            layering.layerOf.begin());
-  // The product of each rotation that a new layer can hold. A new rotation can
-  // have the address of an erased window rotation, so the map leaves those out
-  // and gets the new rotations last. The merges erase the partners only after
-  // all new rotations exist, so no new rotation has the address of a partner.
-  DenseMap<Operation*, const PauliString*> productOf;
-  for (unsigned index = begin; index < end; ++index) {
-    if (!llvm::is_contained(window, index)) {
-      productOf[layering.rotations[index]] = &layering.products[index];
-    }
-  }
-  for (const MCRRunRotation& item : run) {
-    productOf[item.rotation] = item.product;
+namespace {
+
+/// Collects the layers that replace consecutive layers of an inlined layering.
+class LayerReplacement {
+public:
+  /// Starts the replacement of the layers @p firstLayer to @p lastLayer of
+  /// @p layering.
+  LayerReplacement(const RotationLayering& layering, unsigned firstLayer,
+                   unsigned lastLayer)
+      : firstLayer_(firstLayer), lastLayer_(lastLayer),
+        // The rotations are in layer order. A layer of the range can be empty.
+        begin_(static_cast<unsigned>(
+            llvm::lower_bound(layering.layerOf, firstLayer) -
+            layering.layerOf.begin())),
+        end_(static_cast<unsigned>(
+            llvm::upper_bound(layering.layerOf, lastLayer) -
+            layering.layerOf.begin())) {}
+
+  /// Adds an empty layer after the previous ones.
+  void startLayer() { layers_.emplace_back(); }
+
+  /// Adds @p rotation at the end of the last layer.
+  void addRotation(PPROp rotation, const PauliString& product) {
+    layers_.back().push_back(getNextIndex());
+    layerOf_.push_back(firstLayer_ + static_cast<unsigned>(layers_.size()) - 1);
+    rotations_.push_back(rotation);
+    products_.push_back(product);
   }
 
-  // The map points into the old products, so copy the products before the new
-  // ones replace them.
-  SmallVector<PPROp> rotations;
-  SmallVector<PauliString> products;
-  SmallVector<unsigned> layerOf;
-  SmallVector<SmallVector<unsigned>> layers;
-  for (auto [number, layerOp] : llvm::enumerate(newLayers)) {
-    LayerOp layer = layerOp;
-    layers.emplace_back();
-    for (PPROp member : layer.getMembers()) {
-      layers.back().push_back(begin + static_cast<unsigned>(rotations.size()));
-      layerOf.push_back(firstLayer + static_cast<unsigned>(number));
-      rotations.push_back(member);
-      products.push_back(*productOf.at(member));
-    }
+  /// Adds the Clifford rotation @p rotation after the rotations added so far.
+  /// It is in no layer.
+  void addClifford(PPROp rotation, const PauliString& product) {
+    cliffords_.push_back(
+        {.rotation = rotation, .product = product, .index = getNextIndex()});
   }
 
-  // The later layers keep their members, but the layers and the rotations get
-  // new numbers. A negative difference wraps around, and so does the sum.
-  const unsigned addedLayers =
-      static_cast<unsigned>(newLayers.size()) - (lastLayer - firstLayer + 1);
-  const unsigned addedRotations =
-      static_cast<unsigned>(rotations.size()) - (end - begin);
-  if (addedLayers != 0) {
-    for (unsigned& layer :
-         MutableArrayRef<unsigned>(layering.layerOf).drop_front(end)) {
-      layer += addedLayers;
-    }
-  }
-  if (addedRotations != 0) {
-    for (auto& layer : MutableArrayRef<SmallVector<unsigned>>(layering.layers)
-                           .drop_front(lastLayer + 1)) {
-      for (unsigned& index : layer) {
-        index += addedRotations;
+  /// Replaces the layers of @p layering, which has not changed since the
+  /// constructor read it, and gives the later layers and rotations their new
+  /// numbers.
+  ///
+  /// \returns The Clifford rotations, in program order.
+  [[nodiscard]] SmallVector<PendingClifford>
+  apply(RotationLayering& layering) && {
+    // The differences wrap around if they are negative, and so do the sums.
+    const unsigned addedLayers =
+        static_cast<unsigned>(layers_.size()) - (lastLayer_ - firstLayer_ + 1);
+    const unsigned addedRotations =
+        static_cast<unsigned>(rotations_.size()) - (end_ - begin_);
+    if (addedLayers != 0) {
+      for (unsigned& layer :
+           MutableArrayRef(layering.layerOf).drop_front(end_)) {
+        layer += addedLayers;
       }
     }
+    if (addedRotations != 0) {
+      for (auto& layer :
+           MutableArrayRef(layering.layers).drop_front(lastLayer_ + 1)) {
+        for (unsigned& index : layer) {
+          index += addedRotations;
+        }
+      }
+    }
+    replaceRange(layering.rotations, begin_, end_, rotations_);
+    replaceRange(layering.products, begin_, end_, products_);
+    replaceRange(layering.layerOf, begin_, end_, layerOf_);
+    replaceRange(layering.layers, firstLayer_, lastLayer_ + 1, layers_);
+    return std::move(cliffords_);
   }
-  SmallVector<LayerOp> layerOps(newLayers);
-  replaceRange(layering.rotations, begin, end, rotations);
-  replaceRange(layering.products, begin, end, products);
-  replaceRange(layering.layerOf, begin, end, layerOf);
-  replaceRange(layering.layers, firstLayer, lastLayer + 1, layers);
-  replaceRange(layering.layerOps, firstLayer, lastLayer + 1, layerOps);
-}
+
+private:
+  /// Returns the index of the next rotation in the changed layering.
+  [[nodiscard]] unsigned getNextIndex() const {
+    return begin_ + static_cast<unsigned>(rotations_.size());
+  }
+
+  /// The replaced layers.
+  unsigned firstLayer_;
+  unsigned lastLayer_;
+  /// The replaced rotations, up to but not including `end_`.
+  unsigned begin_;
+  unsigned end_;
+  SmallVector<PPROp> rotations_;
+  SmallVector<PauliString> products_;
+  SmallVector<unsigned> layerOf_;
+  SmallVector<SmallVector<unsigned>> layers_;
+  SmallVector<PendingClifford> cliffords_;
+};
+
+} // namespace
 
 LogicalResult mlir::pbc::applyMCRWindow(func::FuncOp func,
                                         RotationLayering& layering,
                                         const MCRWindow& step,
-                                        RewriterBase& rewriter,
-                                        MCRPlacement place) {
-  assert(layering.layerOps.size() == layering.layers.size() &&
-         "the layering is the explicit layering of the function");
-  ArrayRef<unsigned> windowIndices =
-      getMCRWindowRotations(step.rewrite, step.window);
-  // The layers that change if no Clifford rotation is absorbed: those of the
-  // window and of the partners. The placement of a step with merges can also
-  // extend the layers next to the window.
-  unsigned firstLayer = layering.layerOf[windowIndices.front()];
-  unsigned lastLayer = layering.layerOf[windowIndices.back()];
-  for (const auto& [position, partnerIndex] : step.merges) {
-    firstLayer = std::min(firstLayer, layering.layerOf[partnerIndex]);
-    lastLayer = std::max(lastLayer, layering.layerOf[partnerIndex]);
+                                        const MCRPlacement& placement,
+                                        RewriterBase& rewriter) {
+  inlineLayers(layering, rewriter);
+  ArrayRef<unsigned> window = getMCRWindowRotations(step.rewrite, step.window);
+  const unsigned firstWindowLayer = layering.layerOf[window.front()];
+  const unsigned lastWindowLayer = layering.layerOf[window.back()];
+  const SmallVector<unsigned> firstRest =
+      getMCRRemainder(layering, window, firstWindowLayer);
+  const SmallVector<unsigned> lastRest =
+      getMCRRemainder(layering, window, lastWindowLayer);
+  exposeMCRWindow(layering, window, firstRest, lastRest, rewriter);
+  const FailureOr<MCRWindowResult> result =
+      rewriteMCRWindow(layering, step, rewriter);
+  if (failed(result)) {
+    return failure();
   }
-  if (!step.merges.empty()) {
-    firstLayer -= firstLayer > 0 ? 1 : 0;
-    lastLayer += lastLayer + 1 < layering.layers.size() ? 1 : 0;
-  }
-  // The operations around these layers, which stay. The first one is null if
-  // the body starts with a layer.
-  Operation* before = layering.layerOps[firstLayer]->getPrevNode();
-  Operation* after = layering.layerOps[lastLayer]->getNextNode();
-
-  exposeMCRWindow(layering, step, rewriter);
-  const SmallVector<PPROp, 4> window = llvm::map_to_vector(
-      windowIndices, [&](unsigned index) { return layering.rotations[index]; });
-  // The non-Clifford rotations of the result in their new order, and the
-  // Clifford rotation of a split.
-  SmallVector<PPROp, 5> resultRotations;
-  PPROp clifford;
-  // The axis of the pad and the compensation of a padded step.
-  std::optional<PauliString> padAxis;
-  bool padsBefore = false;
-  switch (step.rewrite) {
-  case MCRRewrite::Standard:
-  case MCRRewrite::Endpoint: {
-    const FailureOr<MultiProductRewrite> result =
-        step.rewrite == MCRRewrite::Standard
-            ? applyStandardMCR(window[0], window[1], window[2], window[3],
-                               rewriter)
-            : applyEndpointMCR(window[0], window[1], window[2], window[3],
-                               rewriter);
-    if (failed(result)) {
-      return failure();
-    }
-    resultRotations.append(result->rotations.begin(), result->rotations.end());
-    clifford = result->clifford;
-    break;
-  }
-  case MCRRewrite::Padded: {
-    padAxis = getMCRPadAxis(layering, step.window);
-    assert(padAxis && "the step matches a padded window");
-    padsBefore = padsMCRWindowBefore(layering, step.window);
-    const FailureOr<PaddedMultiProductRewrite> result =
-        applyPaddedStandardMCR(window[0], window[1], window[2], rewriter);
-    if (failed(result)) {
-      return failure();
-    }
-    resultRotations.append(result->rotations.begin(), result->rotations.end());
-    break;
-  }
-  }
-  assert(bool(clifford) == step.splits &&
-         "the rewrite selects the case of the match");
-
-  // The rewrite keeps the axes of the window rotations and changes only
-  // signs. The split rotation is at window position 0. The pad and the
-  // compensation have the axis `padAxis`.
-  auto productAt = [&](unsigned position) {
-    return position < windowIndices.size()
-               ? &layering.products[windowIndices[position]]
-               : &*padAxis;
-  };
-  SmallVector<MCRRunRotation, 5> run;
-  if (clifford != nullptr) {
-    run.push_back({clifford, productAt(0)});
-  }
-  SmallVector<PPROp, 5> newRotationAt(resultRotations.size());
-  for (auto [position, rotation] : llvm::zip_equal(
-           getMCRResultOrder(step.rewrite, padsBefore), resultRotations)) {
-    newRotationAt[position] = rotation;
-    run.push_back({rotation, productAt(position)});
-  }
-  place(run);
 
   // Each merge replaces its own two rotations. The sum takes the place of a
   // rotation with the same axis, so every rotation between the members of
@@ -604,57 +595,126 @@ LogicalResult mlir::pbc::applyMCRWindow(func::FuncOp func,
   // layers up to that of the first window rotation precede the window, and
   // the others follow it. This holds for the partners of the pad and the
   // compensation too, because every partner is a rotation of the layering.
-  const unsigned windowLayer = layering.layerOf[windowIndices.front()];
-  SmallVector<PPROp> cliffords;
-  if (clifford != nullptr) {
-    cliffords.push_back(clifford);
-  }
-  for (const auto& [position, partnerIndex] : step.merges) {
-    PPROp rotation = newRotationAt[position];
-    PPROp partner = layering.rotations[partnerIndex];
-    const std::array<PPROp, 2> members =
-        layering.layerOf[partnerIndex] <= windowLayer
-            ? std::array<PPROp, 2>{partner, rotation}
-            : std::array<PPROp, 2>{rotation, partner};
+  //
+  // Both rotations of a pair leave the layering. For each partner, by its
+  // index, and for each merged rotation of the result, by its window position,
+  // the maps hold the Clifford rotation in its place, or null.
+  llvm::SmallDenseMap<unsigned, PPROp, 4> cliffordAtPartner;
+  llvm::SmallDenseMap<unsigned, PPROp, 4> cliffordAtPosition;
+  unsigned firstLayer = firstWindowLayer;
+  unsigned lastLayer = lastWindowLayer;
+  for (const auto& [position, partner] : step.merges) {
+    const unsigned partnerLayer = layering.layerOf[partner];
+    const bool partnerIsFirst = partnerLayer <= firstWindowLayer;
+    std::array<PPROp, 2> members = {layering.rotations[partner],
+                                    result->rotationAt[position]};
+    if (!partnerIsFirst) {
+      std::swap(members[0], members[1]);
+    }
     const AngleSum sum = sumAngles(members);
     // Two π/8 rotations sum to ±π/4 or to nothing.
     assert(sum.nonClifford.empty() && !sum.negates &&
            "two pi_8 rotations merge into a Clifford rotation or cancel");
-    if (PPROp remainder = mergeRotationGroup(members, sum, rewriter)) {
-      cliffords.push_back(remainder);
-    }
-  }
-  if (cliffords.empty()) {
-    auto collectChangedLayers = [&] {
-      SmallVector<LayerOp> layers;
-      for (Operation* op = before != nullptr ? before->getNextNode()
-                                             : &func.getBody().front().front();
-           op != after; op = op->getNextNode()) {
-        layers.push_back(cast<LayerOp>(op));
-      }
-      return layers;
-    };
-    // Only merges can leave empty layers and idle wires.
-    if (!step.merges.empty()) {
-      pruneLayers(collectChangedLayers(), rewriter);
-    }
-    updateMCRLayers(layering, firstLayer, lastLayer, collectChangedLayers(),
-                    windowIndices, run);
-    return success();
+    PPROp clifford = mergeRotationGroup(members, sum, rewriter);
+    cliffordAtPartner[partner] = partnerIsFirst ? clifford : PPROp();
+    cliffordAtPosition[position] = partnerIsFirst ? PPROp() : clifford;
+    firstLayer = std::min(firstLayer, partnerLayer);
+    lastLayer = std::max(lastLayer, partnerLayer);
   }
 
-  // The function absorbs the last Clifford rotation first. In the split case
-  // of EndpointMCR, the sum of D and its partner can precede the Clifford
-  // rotation of the split.
-  if (failed(absorbCliffordRotations(cliffords, rewriter))) {
-    return failure();
+  // The previous and the next layer are outside the window layers if these have
+  // no other members.
+  if (placement.numJoinPrevious > 0 && firstRest.empty()) {
+    assert(firstWindowLayer > 0 && "there is a previous layer");
+    firstLayer = std::min(firstLayer, firstWindowLayer - 1);
   }
-  // Absorption conjugates later rotations and can replace every later layer.
-  pruneLayers(func, rewriter);
-  auto updated = computeRotationLayering(func, LayeringKind::Explicit);
-  if (failed(updated)) {
-    return failure();
+  if (placement.numJoinNext > 0 && lastRest.empty()) {
+    assert(lastWindowLayer + 1 < layering.layers.size() &&
+           "there is a next layer");
+    lastLayer = std::max(lastLayer, lastWindowLayer + 1);
   }
-  layering = std::move(*updated);
-  return success();
+
+  LayerReplacement replacement(layering, firstLayer, lastLayer);
+  auto add = [&](PPROp rotation, const PauliString& product,
+                 const auto& cliffordAt, unsigned key) {
+    const auto merged = cliffordAt.find(key);
+    if (merged == cliffordAt.end()) {
+      replacement.addRotation(rotation, product);
+    } else if (PPROp clifford = merged->second) {
+      replacement.addClifford(clifford, product);
+    }
+  };
+  auto addOld = [&](ArrayRef<unsigned> members) {
+    for (const unsigned index : members) {
+      add(layering.rotations[index], layering.products[index],
+          cliffordAtPartner, index);
+    }
+  };
+  // Adds the next `count` rotations of the result. The rewrite keeps the axes
+  // of the window rotations, and the positions after them are the pad and the
+  // compensation.
+  ArrayRef<unsigned> remaining = result->order;
+  auto addResult = [&](unsigned count) {
+    for (const unsigned position : remaining.take_front(count)) {
+      add(result->rotationAt[position],
+          position < window.size() ? layering.products[window[position]]
+                                   : *result->padAxis,
+          cliffordAtPosition, position);
+    }
+    remaining = remaining.drop_front(count);
+  };
+
+  for (unsigned layer = firstLayer; layer < firstWindowLayer; ++layer) {
+    replacement.startLayer();
+    addOld(layering.layers[layer]);
+  }
+  if (!firstRest.empty()) {
+    replacement.startLayer();
+    addOld(firstRest);
+  }
+  if (step.splits) {
+    assert(placement.numJoinPrevious == 0 &&
+           "the Clifford rotation separates the result from the previous "
+           "layer");
+    // The split rotation is at window position 0.
+    replacement.addClifford(result->clifford, layering.products[window[0]]);
+  }
+  // The previous layer is the last one so far.
+  addResult(placement.numJoinPrevious);
+  for (const unsigned size : placement.newLayers) {
+    replacement.startLayer();
+    addResult(size);
+  }
+  // The end of the result starts the next layer if it joins that layer.
+  bool nextIsStarted = placement.numJoinNext > 0;
+  if (nextIsStarted) {
+    replacement.startLayer();
+    addResult(placement.numJoinNext);
+  }
+  assert(remaining.empty() && "the placement covers the result");
+  auto addNextLayer = [&](ArrayRef<unsigned> members) {
+    if (!nextIsStarted) {
+      replacement.startLayer();
+    }
+    nextIsStarted = false;
+    addOld(members);
+  };
+  if (!lastRest.empty()) {
+    addNextLayer(lastRest);
+  }
+  for (unsigned layer = lastWindowLayer + 1; layer <= lastLayer; ++layer) {
+    addNextLayer(layering.layers[layer]);
+  }
+
+  const SmallVector<PendingClifford> cliffords =
+      std::move(replacement).apply(layering);
+  // Only merges can empty a layer.
+  if (!step.merges.empty()) {
+    dropEmptyLayers(layering);
+  }
+  // Without a Clifford rotation, all handles of the layering are valid.
+  if (cliffords.empty()) {
+    return success();
+  }
+  return absorbPendingCliffords(func, layering, cliffords, rewriter);
 }

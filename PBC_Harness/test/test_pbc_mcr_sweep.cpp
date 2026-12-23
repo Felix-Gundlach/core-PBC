@@ -20,6 +20,7 @@
 #include "OutcomeSimulator.h"
 #include "PBCTestSupport.h"
 #include "Support/IRVerification.h"
+#include "Transforms/LayerEditing.h"
 #include "Transforms/MCRMerge.h"
 #include "Transforms/MCRSweep.h"
 #include "Transforms/MultiProductCommutation.h"
@@ -295,6 +296,7 @@ protected:
       const auto placement =
           applyMCRExchange(main, *layering, *exchange, rewriter);
       ASSERT_TRUE(succeeded(placement));
+      ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
       expectMCRSweptLayers(moduleOp, *expected);
       expectExplicitLayering(main, *layering);
 
@@ -491,6 +493,7 @@ TEST_F(MCRSweepTest, SweepRemovesIdleWires) {
       ASSERT_FALSE(exchange->splits);
       ASSERT_TRUE(succeeded(
           applyMCRExchange(singleMain, *layering, *exchange, rewriter)));
+      ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
       expectExplicitLayering(singleMain, *layering);
       EXPECT_TRUE(succeeded(verifyLayeredNormalForm(*single)));
     }

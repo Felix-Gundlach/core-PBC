@@ -770,7 +770,12 @@ TEST_F(LayerReductionTest, MergingAndRegroupingUpdateLayering) {
       if (StringRef(input) == "split") {
         splitIntoRotationLayers(*moduleOp);
       } else if (StringRef(input) == "empty layers") {
-        addEmptyLayers(*moduleOp);
+        // Between every two layers and at both ends.
+        const size_t numLayers =
+            llvm::range_size(getMain(*moduleOp).getOps<LayerOp>());
+        for (size_t position = numLayers + 1; position-- > 0;) {
+          addEmptyLayer(*moduleOp, position);
+        }
       }
       func::FuncOp main = getMain(*moduleOp);
       auto layering = computeRotationLayering(main, LayeringKind::Explicit);

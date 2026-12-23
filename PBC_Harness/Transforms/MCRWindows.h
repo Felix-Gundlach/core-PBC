@@ -15,12 +15,10 @@
 /// The rewrites StandardMCR and EndpointMCR (`MultiProductCommutation.h`)
 /// exchange two pairs of π/8 rotations by the multi-product commutation
 /// relation (MCR) of Mori, Hakoshima, and Fujii (arXiv:2509.20052). Their
-/// windows come from adjacent layers of a function in layered normal form
-/// (`pbc::verifyLayeredNormalForm`), read through its explicit layering
-/// (`pbc::computeRotationLayering` with `LayeringKind::Explicit`). At the
-/// fixed point of `pbc::computeRotationLayering`, the layers equal the T layers
-/// of the paper (Definition 1). `MultiProductCommutation.h` describes the
-/// notation.
+/// windows come from adjacent layers of a function, read through its
+/// `pbc::RotationLayering`. At the fixed point of
+/// `pbc::computeRotationLayering`, the layers equal the T layers of the paper
+/// (Definition 1). `MultiProductCommutation.h` describes the notation.
 ///
 /// Two strategies use the windows. The MCR merge step of `pbc-mcr-merge`
 /// (`MCRMerge.h`) applies a rewrite only together with the merges that it
@@ -28,7 +26,7 @@
 /// StandardMCR or EndpointMCR without merges, as one step of a sweep of the
 /// paper's MCR compiler (Algorithm 2). Both share the windows, their search
 /// order, and the rewrite (`applyMCRWindow`), and differ in how they put the
-/// result of the rewrite into layers.
+/// result of the rewrite into layers (`MCRPlacement`).
 
 #pragma once
 
@@ -156,9 +154,8 @@ matchMCRPaddedWindow(const RotationLayering& layering,
 /// cost is `O(W/64)` for `W` wires. The IR does not change.
 ///
 /// \param layering A valid layering of a function in PBC normal form: the
-///                 fixed point, or the explicit layering of a function in
-///                 layered normal form. `applyMCRWindow` requires the
-///                 explicit layering.
+///                 fixed point, or a layering in one of the two states of
+///                 `RotationLayering`, which `applyMCRWindow` requires.
 /// \param rewrite `MCRRewrite::Standard` or `MCRRewrite::Endpoint`. A padded
 ///                window is never an exchange.
 /// \param window Indices into `layering.rotations`, in the parameter order of
@@ -216,92 +213,84 @@ findMCRWindowAtLevel(const RotationLayering& layering, MCRRewrite rewrite,
 findMCRExchange(const RotationLayering& layering, MCRRewrite rewrite,
                 size_t level);
 
-/// A rotation of the result of a rewrite, with its Pauli product.
-struct MCRRunRotation {
-  PPROp rotation;
-  const PauliString* product;
+/// The layers of the result of a rewrite.
+///
+/// The non-Clifford rotations of the result keep their order
+/// (`getMCRResultOrder`): a prefix joins the previous layer, then come new
+/// layers, and a suffix joins the next layer. The numbers add up to the number
+/// of these rotations, which is 4, or 5 for a padded window.
+///
+/// The _previous_ layer has the other members of the first window layer. If
+/// there are none, it is the layer before the first window layer, even if that
+/// has no members. The _next_ layer is defined in the same way at the last
+/// window layer.
+///
+/// Each layer must commute in pairs. The Clifford rotation of a split lies
+/// before the result and is in no layer, so no rotation can join the previous
+/// layer after a split.
+struct MCRPlacement {
+  /// The number of rotations that join the previous layer, at its end.
+  unsigned numJoinPrevious = 0;
+  /// The number of rotations in each new layer.
+  SmallVector<unsigned, 5> newLayers;
+  /// The number of rotations that join the next layer, at its start.
+  unsigned numJoinNext = 0;
 };
 
-/// Puts the rotations of the result of a rewrite into layers without changing
-/// their order. The result lies flat where the window was: the Clifford
-/// rotation of a split first, then the non-Clifford rotations in their new
+/// Returns the members of layer @p layer that are not in @p window, in program
 /// order.
-///
-/// A placement can change only the layers of the window and, for a step with
-/// merges, the layers directly before and after the window. The update of the
-/// layering in `applyMCRWindow` depends on this.
-using MCRPlacement = function_ref<void(ArrayRef<MCRRunRotation>)>;
+[[nodiscard]] SmallVector<unsigned>
+getMCRRemainder(const RotationLayering& layering, ArrayRef<unsigned> window,
+                unsigned layer);
 
-/// Applies the rewrite of the window @p step to the layers of @p func and
-/// updates @p layering.
+/// Applies the rewrite of the window @p step to @p func and updates
+/// @p layering.
 ///
 /// The function:
 ///
-/// 1. makes the window contiguous: it splits the layers of the window
-///    (`splitLayer`) so that the window rotations of the first layer are at
-///    its end and those of the later layers at their start, and inlines the
-///    window rotations (`inlineLayer`). Because no operation lies between two
-///    layers, the window is then contiguous, after the other rotations of the
-///    layer of its first rotation;
-/// 2. applies the rewrite to the window. A padded window gets its pad and
+/// 1. inlines the layers if they are in the IR (`inlineLayers`);
+/// 2. makes the window contiguous: it moves the window rotations of the first
+///    layer after its other members, and those of the last layer before its
+///    other members (`permuteRotations`);
+/// 3. applies the rewrite to the window. A padded window gets its pad and
 ///    compensation here;
-/// 3. calls @p place with the result;
 /// 4. merges each rotation of `step.merges` with its partner
 ///    (`mergeRotationGroup`), also across layers;
-/// 5. absorbs the Clifford rotation of a split and the Clifford rotations of
-///    the merges (`absorbCliffordRotations`);
-/// 6. removes empty layers and the wires on which no member acts
-///    (`pruneLayers`): from all layers of @p func after an absorption, and from
-///    the changed layers after merges without one. An exchange without a split
-///    needs no pruning, because `groupLayer` builds its layers from the qubits
-///    of their members;
-/// 7. updates @p layering.
+/// 5. puts the result into the layers of @p placement. If the step has merges,
+///    it then removes all layers without members, also those of the input
+///    (`dropEmptyLayers`);
+/// 6. absorbs the Clifford rotation of a split and the Clifford rotations of
+///    the merges (`absorbPendingCliffords`).
 ///
-/// Without a Clifford rotation to absorb, the function changes only the layers
-/// from the first to the last one that holds a window rotation or a partner
-/// and, for a step with merges, one more layer on each side, which the
-/// placement can extend. All other layers keep their operations and their
-/// members, and the function reads only the changed layers again. The cost of
-/// this update is linear in the size of these layers, plus cheap updates of the
-/// later layer numbers and rotation indices. An absorbed Clifford rotation
-/// conjugates later rotations, so the function then reads all layers again.
-///
-/// Wire numbers follow the first use of each wire, which a rewrite at the start
-/// of the function can change. A merge can also remove the last rotation on a
-/// wire. The updated layering keeps the old numbers and `numWires`, so both can
-/// differ from those of a new `computeRotationLayering` call. The products
-/// still agree on equality and commutation.
+/// The rewrite and the merges change only the layers from the first to the last
+/// one that holds a window rotation or a partner or that the result joins. The
+/// cost of their update is linear in the size of these layers, plus cheap
+/// updates of the later layer numbers and rotation indices. An absorbed
+/// Clifford rotation conjugates later rotations, but moves none to another
+/// layer.
 ///
 /// \param func A function in layered normal form
-///             (`pbc::verifyLayeredNormalForm`).
-/// \param layering The explicit layering of @p func
-///                 (`computeRotationLayering(func, LayeringKind::Explicit)`),
-///                 without a change to @p func since it was computed. On
-///                 success, it is the explicit layering of the changed
-///                 function, up to the wire numbers.
+///             (`pbc::verifyLayeredNormalForm`), or its inlined form.
+/// \param layering The layering of @p func, with the layers in the IR or
+///                 inlined (see `RotationLayering`). On success, it is the
+///                 inlined layering of the changed function. A wire that loses
+///                 its last rotation keeps its number.
 /// \param step A window that a match or a search returned for @p layering.
+/// \param placement The layers of the result.
 /// \param rewriter The rewriter that makes and reports every change.
-/// \param place Puts the result into layers without changing its order.
 /// \returns Failure, with a diagnostic, if a Clifford rotation cannot be
 ///          absorbed, for example because @p func returns its qubit. The
-///          function is then changed and not in normal form, but it keeps the
-///          outcome distribution. The layering is then not valid.
+///          function is then flat, partially rewritten, and not in normal form,
+///          because the Clifford rotation remains in it, but it keeps the
+///          outcome distribution. The layering is not valid.
 [[nodiscard]] LogicalResult applyMCRWindow(func::FuncOp func,
                                            RotationLayering& layering,
                                            const MCRWindow& step,
-                                           RewriterBase& rewriter,
-                                           MCRPlacement place);
+                                           const MCRPlacement& placement,
+                                           RewriterBase& rewriter);
 
 /// Returns true if @p product commutes with each of @p others.
 [[nodiscard]] bool commutesWithAll(const PauliString& product,
                                    ArrayRef<const PauliString*> others);
-
-/// Returns the rotations of @p items.
-[[nodiscard]] SmallVector<PPROp>
-getMCRRunRotations(ArrayRef<MCRRunRotation> items);
-
-/// Wraps @p members, contiguous non-Clifford rotations that commute in pairs,
-/// in a layer (`groupLayer`), as a placement does.
-void groupMCRLayer(ArrayRef<PPROp> members, RewriterBase& rewriter);
 
 } // namespace mlir::pbc

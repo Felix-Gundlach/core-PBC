@@ -95,8 +95,8 @@ struct MCRSweepCounts : LayerOptimizationCounts {
 /// end of the window: `A'` and `B'` for StandardMCR and `C'` for EndpointMCR.
 /// The remainder is the layer of the other members of the last window layer.
 struct MCRExchangePlacement {
-  /// The index of the layer of the trailing rotations in the explicit
-  /// layering after the exchange.
+  /// The index of the layer of the trailing rotations in the layering after the
+  /// exchange.
   unsigned trailingLayer;
   /// True if the remainder has members and a trailing rotation anticommutes
   /// with one of them. The remainder is then the layer after the trailing
@@ -105,8 +105,7 @@ struct MCRExchangePlacement {
   bool remainderSeparate;
 };
 
-/// Applies the MCR exchange @p step to the layers of @p func and updates
-/// @p layering.
+/// Applies the MCR exchange @p step to @p func and updates @p layering.
 ///
 /// The function applies the rewrite with `applyMCRWindow`, without merges,
 /// and puts the result into layers without changing the order of the
@@ -120,28 +119,21 @@ struct MCRExchangePlacement {
 ///
 /// The other members of the first window layer stay a layer before the
 /// window. No rotation of the result joins a layer outside the window, so
-/// the layers before and after the window keep their members. After a split,
-/// the function then absorbs the Clifford rotation
-/// (`absorbCliffordRotations`), which conjugates the rotations after it, and
-/// removes the wires on which no member acts (`pruneLayers`).
-///
-/// An exchange without a split changes only the layers of the window: it
-/// permutes their rotations and changes signs, but no axis. `applyMCRWindow`
-/// then updates @p layering from these layers alone, and computes it again
-/// after a split.
+/// the layers before and after the window keep their members. An exchange
+/// without a split permutes the rotations of the window layers and changes
+/// signs, but no axis. After a split, the absorbed Clifford rotation also
+/// conjugates the rotations after it.
 ///
 /// The exchange keeps the number of π/8 rotations, the measurement outcomes,
 /// and their probabilities. It keeps the unitary, including global phase,
-/// unless it absorbs a Clifford rotation. The result is in layered normal
-/// form. It has the layers of @p layering, plus one if the first window layer
-/// has other members, and plus one if the remainder stays separate.
+/// unless it absorbs a Clifford rotation. The layers stay valid. Their number
+/// grows by one if the first window layer has other members, and by one if the
+/// remainder stays separate. Layers without members stay.
 ///
-/// \param func A function in layered normal form
-///             (`pbc::verifyLayeredNormalForm`).
-/// \param layering The explicit layering of @p func, without a change to
-///                 @p func since it was computed. On success, it is the
-///                 explicit layering of the changed function, up to the wire
-///                 numbers (`applyMCRWindow`).
+/// \param func A function as for `applyMCRWindow`.
+/// \param layering The layering of @p func, as for `applyMCRWindow`. On
+/// success,
+///                 it is the inlined layering of the changed function.
 /// \param step A window that `matchMCRExchange` or `findMCRExchange` returned
 ///             for @p layering.
 /// \param rewriter The rewriter that makes and reports every change.

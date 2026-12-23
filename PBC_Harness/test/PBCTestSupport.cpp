@@ -19,9 +19,11 @@
 
 #include "Analysis/Layering.h"
 #include "Analysis/NormalForm.h"
+#include "ExactUnitaryTest.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
 #include "OutcomeSimulator.h"
+#include "Support/IRVerification.h"
 #include "Transforms/LayerEditing.h"
 #include "Transforms/Passes.h"
 
@@ -48,6 +50,7 @@
 
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -203,24 +206,21 @@ void addIdleWire(ModuleOp moduleOp, unsigned index) {
   }
 }
 
-void addEmptyLayers(ModuleOp moduleOp) {
+void addEmptyLayer(ModuleOp moduleOp, size_t position) {
   IRRewriter rewriter(moduleOp.getContext());
-  auto addLayer = [&] {
-    auto layer =
-        LayerOp::create(rewriter, rewriter.getUnknownLoc(), ValueRange{});
-    const OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToEnd(layer.getBody());
-    YieldOp::create(rewriter, layer.getLoc(), ValueRange{});
-  };
-  SmallVector<LayerOp> layers =
+  const SmallVector<LayerOp> layers =
       llvm::to_vector(getMain(moduleOp).getBody().front().getOps<LayerOp>());
   ASSERT_FALSE(layers.empty());
-  for (LayerOp layer : layers) {
-    rewriter.setInsertionPoint(layer);
-    addLayer();
+  ASSERT_LE(position, layers.size());
+  if (position < layers.size()) {
+    rewriter.setInsertionPoint(layers[position]);
+  } else {
+    rewriter.setInsertionPointAfter(layers.back());
   }
-  rewriter.setInsertionPointAfter(layers.back());
-  addLayer();
+  auto layer =
+      LayerOp::create(rewriter, rewriter.getUnknownLoc(), ValueRange{});
+  rewriter.setInsertionPointToEnd(layer.getBody());
+  YieldOp::create(rewriter, layer.getLoc(), ValueRange{});
 }
 
 bool splitIntoRotationLayers(ModuleOp moduleOp) {
@@ -819,6 +819,37 @@ void expectMCRPassError(ModuleOp moduleOp, std::unique_ptr<Pass> pass,
   pm.addPass(std::move(pass));
   EXPECT_TRUE(failed(pm.run(moduleOp)));
   EXPECT_TRUE(onOffendingOp) << diagnostics;
+}
+
+void expectMCRAbsorptionFailure(
+    ModuleOp moduleOp, unsigned numQubits,
+    function_ref<std::unique_ptr<Pass>()> createPass, StringRef options) {
+  OwningOpRef<ModuleOp> valid = buildMeasuredProgram(
+      moduleOp.getContext(), makeTestLetters("XZ"), makeMCRFig6Rotations());
+  OwningOpRef<ModuleOp> both = moduleOp.clone();
+  func::FuncOp other = getMain(*valid).clone();
+  other.setName("other");
+  both->push_back(other);
+  expectMCRPassError(*both, createPass(), options);
+  EXPECT_TRUE(succeeded(verify(*both)));
+  EXPECT_TRUE(succeeded(qco::verifyLinearity(*both)));
+
+  // The other function has the result of a run on it alone.
+  func::FuncOp transformed = other.clone();
+  transformed.setName("main");
+  other.erase();
+  OwningOpRef<ModuleOp> alone = ModuleOp::create(moduleOp.getLoc());
+  alone->push_back(transformed);
+  expectFixedPointLayers(*alone);
+  runMCRPass(*valid, createPass(), options);
+  EXPECT_TRUE(areModulesStructurallyEquivalent(*alone, *valid));
+
+  Block& body = getMain(*both).getBody().front();
+  EXPECT_TRUE(body.getOps<LayerOp>().empty());
+  EXPECT_TRUE(llvm::any_of(body.getOps<PPROp>(), [](PPROp rotation) {
+    return rotation.isClifford();
+  }));
+  ::mqt::test::expectFullUnitaryEqual(moduleOp, *both, numQubits);
 }
 
 } // namespace mlir::pbc::test

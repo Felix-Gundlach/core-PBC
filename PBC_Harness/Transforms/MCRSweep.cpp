@@ -56,62 +56,6 @@ using namespace mlir::pbc;
 // Exchange
 //===----------------------------------------------------------------------===//
 
-/// Puts the rotations of @p run, the result of an exchange, into layers as a
-/// sweep needs them.
-///
-/// The non-Clifford rotations of @p run form maximal runs of rotations that
-/// commute in pairs: `C', D'` and `A', B'` for StandardMCR, and `D'`, `A', B'`,
-/// and `C'` for EndpointMCR. Each run becomes a new layer, except the last
-/// one, the trailing rotations: they join the remainder at its start if they
-/// commute with each of its members. The remainder is the layer of the other
-/// members of the last window layer, which directly follows @p run. The
-/// Clifford rotation of a split stays where it is. No rotation joins the layer
-/// before @p run, and the trailing rotations never join a layer that was not
-/// in the window.
-///
-/// \param remainder The products of the members of the remainder. Empty if
-///                  the last window layer has no other members.
-/// \returns True if the remainder is not empty and the trailing rotations do
-///          not join it.
-static bool placeMCRExchangeRun(ArrayRef<MCRRunRotation> run,
-                                ArrayRef<const PauliString*> remainder,
-                                RewriterBase& rewriter) {
-  SmallVector<SmallVector<MCRRunRotation, 2>, 3> runs;
-  SmallVector<const PauliString*, 2> currentProducts;
-  for (MCRRunRotation item : run) {
-    if (item.rotation.isClifford()) {
-      continue;
-    }
-    if (runs.empty() || !commutesWithAll(*item.product, currentProducts)) {
-      runs.emplace_back();
-      currentProducts.clear();
-    }
-    runs.back().push_back(item);
-    currentProducts.push_back(item.product);
-  }
-  assert(!runs.empty() && "an exchange has non-Clifford rotations");
-
-  // The members of a layer are contiguous: the Clifford rotation of a split
-  // comes first in the run, and the remainder directly follows it.
-  const bool joins = !remainder.empty() &&
-                     llvm::all_of(runs.back(), [&](const MCRRunRotation& item) {
-                       return commutesWithAll(*item.product, remainder);
-                     });
-  LayerOp remainderOp;
-  if (joins) {
-    remainderOp = cast<LayerOp>(runs.back().back().rotation->getNextNode());
-  }
-  for (ArrayRef<MCRRunRotation> leading : ArrayRef(runs).drop_back()) {
-    groupMCRLayer(getMCRRunRotations(leading), rewriter);
-  }
-  SmallVector<PPROp> trailing = getMCRRunRotations(runs.back());
-  if (joins) {
-    llvm::append_range(trailing, inlineLayer(remainderOp, rewriter));
-  }
-  groupMCRLayer(trailing, rewriter);
-  return !remainder.empty() && !joins;
-}
-
 FailureOr<MCRExchangePlacement>
 mlir::pbc::applyMCRExchange(func::FuncOp func, RotationLayering& layering,
                             const MCRWindow& step, RewriterBase& rewriter) {
@@ -119,37 +63,51 @@ mlir::pbc::applyMCRExchange(func::FuncOp func, RotationLayering& layering,
          "an exchange is a StandardMCR or EndpointMCR window without merges");
   const bool standard = step.rewrite == MCRRewrite::Standard;
   // StandardMCR has A, B in its first layer and C, D in its last. EndpointMCR
-  // has C in its first layer and D in its last.
+  // has C in its first layer and D in its last. The rotations of the first
+  // layer become the trailing rotations.
   const unsigned firstLayer = layering.layerOf[step.window.front()];
   const unsigned lastLayer = layering.layerOf[step.window.back()];
-  // The window rotations of the first layer, which become the trailing
-  // rotations, and those of the last layer.
-  const size_t numAtEnd = standard ? 2 : 1;
+  const unsigned numTrailing = standard ? 2 : 1;
   // The other members of the first window layer stay a layer before the
   // window if there are any.
-  const bool keepsFirstRest = layering.layers[firstLayer].size() > numAtEnd;
-  SmallVector<const PauliString*> remainder;
-  for (const unsigned index : layering.layers[lastLayer]) {
-    if (!llvm::is_contained(step.window, index)) {
-      remainder.push_back(&layering.products[index]);
-    }
-  }
+  const bool keepsFirstRest = layering.layers[firstLayer].size() > numTrailing;
 
-  bool remainderSeparate = false;
-  if (failed(applyMCRWindow(
-          func, layering, step, rewriter, [&](ArrayRef<MCRRunRotation> run) {
-            remainderSeparate = placeMCRExchangeRun(run, remainder, rewriter);
-          }))) {
+  // The trailing rotations join the remainder if they commute with each of its
+  // members. The rewrite keeps their axes.
+  const SmallVector<const PauliString*> remainder = llvm::map_to_vector(
+      getMCRRemainder(layering, step.window, lastLayer), [&](unsigned index) {
+        return static_cast<const PauliString*>(&layering.products[index]);
+      });
+  const bool joins =
+      !remainder.empty() &&
+      llvm::all_of(
+          ArrayRef(step.window).take_front(numTrailing), [&](unsigned index) {
+            return commutesWithAll(layering.products[index], remainder);
+          });
+  // C', D' for StandardMCR, or D' and then A', B' for EndpointMCR, form new
+  // layers, and so do the trailing rotations if they do not join the remainder.
+  MCRPlacement placement;
+  placement.newLayers.push_back(standard ? 2 : 1);
+  if (!standard) {
+    placement.newLayers.push_back(2);
+  }
+  const auto numLeadingLayers =
+      static_cast<unsigned>(placement.newLayers.size());
+  if (joins) {
+    placement.numJoinNext = numTrailing;
+  } else {
+    placement.newLayers.push_back(numTrailing);
+  }
+  const bool remainderSeparate = !remainder.empty() && !joins;
+  if (failed(applyMCRWindow(func, layering, step, placement, rewriter))) {
     return failure();
   }
 
-  // Before the trailing layer come the rest of the first layer, if any, and
-  // the layer C', D' of StandardMCR or the layers D' and A', B' of
-  // EndpointMCR. Placement adds only layers with members, and absorption and
-  // `pruneLayers` remove none of them.
+  // Before the trailing layer come the rest of the first layer, if any, and the
+  // leading new layers. Absorption keeps the layers.
   return MCRExchangePlacement{
       .trailingLayer =
-          firstLayer + (keepsFirstRest ? 1U : 0U) + (standard ? 1U : 2U),
+          firstLayer + (keepsFirstRest ? 1U : 0U) + numLeadingLayers,
       .remainderSeparate = remainderSeparate,
   };
 }
@@ -242,7 +200,7 @@ LogicalResult mlir::pbc::runMCRSweep(func::FuncOp func, MCRRewrite rewrite,
       level = trailing - 1;
     }
   }
-  return success();
+  return writeLayers(*layering, rewriter);
 }
 
 //===----------------------------------------------------------------------===//

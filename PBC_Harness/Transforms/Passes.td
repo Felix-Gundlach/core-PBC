@@ -263,9 +263,11 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
     with one axis merge into a π/4 rotation or cancel, so each step removes
     at least two π/8 rotations.
 
-    The pass works on the `pbc.layer` operations of a function, as
-    `pbc-reduce-layers` does. The windows of the two rewrites come from
-    adjacent layers, and all their rotations are π/8 rotations:
+    The pass handles layers as `pbc-reduce-layers` does: it reads them from the
+    `pbc.layer` operations of a function, keeps them outside the IR while the
+    rotations lie directly in the function body, and writes them back at the
+    end. The windows of the two rewrites come from adjacent layers, and all
+    their rotations are π/8 rotations:
 
     - StandardMCR: `A` and `B` are in layer l, and `C` and `D` in layer l+1.
     - EndpointMCR: layer l contains exactly `A` and `B`, `C` is in layer l-1,
@@ -291,8 +293,8 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
 
     1. It merges within the layers as `pbc-reduce-layers` does, until no
        merge applies (`pbc::mergeWithinLayers`).
-    2. It reads the layers of the IR and searches for the first step in a
-       fixed order (`pbc::findMCRMergeStep`): for l = 0, 1, …, first the
+    2. It searches the layers for the first step in a fixed order
+       (`pbc::findMCRMergeStep`): for l = 0, 1, …, first the
        StandardMCR windows of layers l and l+1, then the EndpointMCR windows
        with middle layer l+1. If there is a step, it applies the step
        (`pbc::applyMCRMergeStep`) and starts again.
@@ -305,17 +307,16 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
        step, it applies the step and starts again.
     5. Otherwise it stops.
 
-    A step splits the layers of its window so that the window is contiguous,
-    applies the rewrite, and puts the result into layers without changing the
-    order of the rotations: the longest prefix that commutes with the layer
-    before the result joins that layer, the longest such suffix joins the
-    layer after it, and the other non-Clifford rotations form new layers of
-    pairwise commuting rotations. Then it merges and absorbs, which can empty
-    layers and conjugates later rotations. The step changes only the layers
-    that it touches, and they stay valid, but they need not be the fixed
-    point. The pass regroups only when neither a merge nor a step applies, so
-    it uses the layers that the steps create as long as they allow progress,
-    and it stops only when the fixed point allows neither.
+    A step moves the rotations of its window next to each other, applies the
+    rewrite, and puts the result into layers without changing the order of the
+    rotations: the longest prefix that commutes with the layer before the
+    result joins that layer, the longest such suffix joins the layer after it,
+    and the other non-Clifford rotations form new layers of pairwise commuting
+    rotations. It also merges and absorbs, which can empty layers and
+    conjugates later rotations. The layers stay valid, but they need not be the
+    fixed point. The pass regroups only when neither a merge nor a step
+    applies, so it uses the layers that the steps create as long as they allow
+    progress, and it stops only when the fixed point allows neither.
 
     Plain merging after each step finds merges that the absorption creates.
     For `T` π/8 rotations in the input, there are at most `T/2` steps. The
@@ -336,9 +337,9 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
     form (`pbc::verifyLayeredNormalForm`), such as the output of
     `pbc-group-layers` or `pbc-reduce-layers`, or a flat function in PBC
     normal form (`pbc::verifyNormalForm`) that passes
-    `pbc::checkReorderable`, which the pass groups first. Every qubit must end
-    in the function after its measurements, at `qco.sink`, `qco.reset`, or in
-    a register that the program deallocates, as
+    `pbc::checkReorderable`, for which the pass starts with the fixed-point
+    layers. Every qubit must end in the function after its measurements, at
+    `qco.sink`, `qco.reset`, or in a register that the program deallocates, as
     `pbc-absorb-clifford-rotations` defines it. Programs that `qco-to-pbc`
     converts from QC programs meet this condition.
 
@@ -348,15 +349,20 @@ def MergeWithMCR : Pass<"pbc-mcr-merge", "mlir::ModuleOp"> {
     by at least two. The pass keeps the measurement outcomes and their
     probabilities. It does not keep the unitary when it absorbs a Clifford
     rotation. The number of fixed-point layers can grow, because the steps
-    target the T count.
+    target the T count. As for `pbc-reduce-layers`, fixed-point layers on which
+    the pass finds nothing stay unchanged, and otherwise the pass creates every
+    `pbc.layer` again.
 
     The pass fails with a diagnostic and without a change to the function if
     the input checks fail, for example for layers with another operation
     between them. It works in place, without a copy. If a Clifford rotation of
-    a step cannot be absorbed, for example because the function returns its
-    qubit, the pass reports the diagnostics of the absorption and fails. The
-    function then keeps its outcome distribution, but it is partially
-    rewritten and not in normal form.
+    a step or a merge cannot be absorbed, for example because the function
+    returns its qubit, the pass reports the diagnostics of the absorption and
+    fails. The function is then flat, without a `pbc.layer`, because a Clifford
+    rotation cannot be in a layer and no other operation may lie between two
+    layers. It is valid and linear and keeps its outcome distribution, but it is
+    partially rewritten and not in normal form: the blocked Clifford rotation
+    remains in it. The pass still transforms the other functions of the module.
 
     The statistics sum over all functions and count only in builds with
     `LLVM_ENABLE_STATS`. `num-regroups` counts the regroupings that changed

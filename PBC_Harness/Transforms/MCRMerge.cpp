@@ -280,99 +280,95 @@ mlir::pbc::findMCRMergeStep(const RotationLayering& layering,
 // Step
 //===----------------------------------------------------------------------===//
 
-/// Puts the rotations of @p run, the result of a rewrite, into layers.
+/// Returns the products of the previous layer (@p before) or of the next layer
+/// of a window, as `MCRPlacement` defines them.
 ///
-/// @p run lies flat between two layers or at the end of the layers. The
-/// longest prefix of non-Clifford rotations that commute with each other and
-/// with each member of the layer before the run joins that layer at its end.
-/// Of the rest, the longest such suffix for the layer after the run joins
-/// that layer at its start. Each maximal run of the remaining non-Clifford
-/// rotations that commute in pairs becomes a new layer, as in Litinski's
-/// naive partition. The Clifford rotation of a split stays where it is. The
-/// order of the rotations does not change, so the layering stays valid.
-static void placeMCRRun(ArrayRef<MCRRunRotation> run,
-                        const RotationLayering& layering,
-                        RewriterBase& rewriter) {
-  DenseMap<Operation*, unsigned> indexOf;
-  for (auto [index, rotation] : llvm::enumerate(layering.rotations)) {
-    indexOf[rotation] = static_cast<unsigned>(index);
-  }
-  // The products of the members of a layer, which the rewrite does not
-  // change.
-  auto productsOf = [&](LayerOp layer) {
-    return llvm::map_to_vector(layer.getMembers(), [&](PPROp member) {
-      return &layering.products[indexOf.at(member)];
-    });
-  };
-  // Returns the length of the longest run at the start of `rotations` of
-  // non-Clifford rotations that commute in pairs and with `group`.
-  auto countJoining = [](const auto& rotations,
-                         SmallVector<const PauliString*> group) {
-    size_t count = 0;
-    for (MCRRunRotation item : rotations) {
-      if (item.rotation.isClifford() ||
-          !commutesWithAll(*item.product, group)) {
-        break;
-      }
-      group.push_back(item.product);
-      ++count;
+/// \returns The products of its members, or `std::nullopt` if the function has
+///          no such layer.
+static std::optional<SmallVector<const PauliString*>>
+getMCRNeighbour(const RotationLayering& layering, ArrayRef<unsigned> window,
+                bool before) {
+  const unsigned layer =
+      layering.layerOf[before ? window.front() : window.back()];
+  SmallVector<unsigned> members = getMCRRemainder(layering, window, layer);
+  if (members.empty()) {
+    if (before ? layer == 0 : layer + 1 == layering.layers.size()) {
+      return std::nullopt;
     }
-    return count;
-  };
+    members = layering.layers[before ? layer - 1 : layer + 1];
+  }
+  return llvm::map_to_vector(members, [&](unsigned index) {
+    return static_cast<const PauliString*>(&layering.products[index]);
+  });
+}
 
-  // Decide the prefix and the suffix before any change.
-  auto previous =
-      dyn_cast_if_present<LayerOp>(run.front().rotation->getPrevNode());
-  auto next = dyn_cast_if_present<LayerOp>(run.back().rotation->getNextNode());
-  const size_t begin = previous ? countJoining(run, productsOf(previous)) : 0;
-  const size_t end =
-      run.size() - (next ? countJoining(llvm::reverse(run.drop_front(begin)),
-                                        productsOf(next))
-                         : 0);
+/// Returns the number of leading products of @p run that commute with each
+/// other and with each product of @p group.
+template <typename Range>
+static unsigned countCommuting(const Range& run,
+                               SmallVector<const PauliString*> group) {
+  unsigned count = 0;
+  for (const PauliString* product : run) {
+    if (!commutesWithAll(*product, group)) {
+      break;
+    }
+    group.push_back(product);
+    ++count;
+  }
+  return count;
+}
 
-  // The members of a layer are contiguous after inlining, and the layer is a
-  // neighbour of the run.
-  if (begin > 0) {
-    SmallVector<PPROp> members = inlineLayer(previous, rewriter);
-    llvm::append_range(members, getMCRRunRotations(run.take_front(begin)));
-    groupMCRLayer(members, rewriter);
+/// Decides the layers of the result of the merge step @p step.
+///
+/// The longest prefix of the result that commutes with each other and with the
+/// previous layer joins that layer, except after a split. Of the rest, the
+/// longest such suffix for the next layer joins that layer. Each maximal run of
+/// the remaining rotations that commute in pairs becomes a new layer, as in
+/// Litinski's naive partition.
+static MCRPlacement placeMCRMergeStep(const RotationLayering& layering,
+                                      const MCRWindow& step) {
+  ArrayRef<unsigned> window = getMCRWindowRotations(step.rewrite, step.window);
+  // The axis of the pad and the compensation of a padded step.
+  std::optional<PauliString> padAxis;
+  bool padsBefore = false;
+  if (step.rewrite == MCRRewrite::Padded) {
+    padAxis = matchMCRPaddedWindow(layering, step.window);
+    padsBefore = padsMCRWindowBefore(layering, step.window);
   }
-  if (end < run.size()) {
-    SmallVector<PPROp> members = getMCRRunRotations(run.drop_front(end));
-    llvm::append_range(members, inlineLayer(next, rewriter));
-    groupMCRLayer(members, rewriter);
+  const SmallVector<const PauliString*, 5> products =
+      llvm::map_to_vector<5>(getMCRResultOrder(step.rewrite, padsBefore),
+                             [&](unsigned position) -> const PauliString* {
+                               return position < window.size()
+                                          ? &layering.products[window[position]]
+                                          : &*padAxis;
+                             });
+
+  MCRPlacement placement;
+  ArrayRef<const PauliString*> rest = products;
+  if (!step.splits) {
+    if (auto previous = getMCRNeighbour(layering, window, /*before=*/true)) {
+      placement.numJoinPrevious = countCommuting(rest, std::move(*previous));
+      rest = rest.drop_front(placement.numJoinPrevious);
+    }
   }
-  SmallVector<PPROp> current;
-  SmallVector<const PauliString*> currentProducts;
-  auto flush = [&] {
-    if (!current.empty()) {
-      groupMCRLayer(current, rewriter);
-    }
-    current.clear();
-    currentProducts.clear();
-  };
-  for (MCRRunRotation item : run.slice(begin, end - begin)) {
-    if (item.rotation.isClifford()) {
-      flush();
-      continue;
-    }
-    if (!commutesWithAll(*item.product, currentProducts)) {
-      flush();
-    }
-    current.push_back(item.rotation);
-    currentProducts.push_back(item.product);
+  if (auto next = getMCRNeighbour(layering, window, /*before=*/false)) {
+    placement.numJoinNext =
+        countCommuting(llvm::reverse(rest), std::move(*next));
+    rest = rest.drop_back(placement.numJoinNext);
   }
-  flush();
+  while (!rest.empty()) {
+    placement.newLayers.push_back(countCommuting(rest, /*group=*/{}));
+    rest = rest.drop_front(placement.newLayers.back());
+  }
+  return placement;
 }
 
 LogicalResult mlir::pbc::applyMCRMergeStep(func::FuncOp func,
                                            RotationLayering& layering,
                                            const MCRWindow& step,
                                            RewriterBase& rewriter) {
-  return applyMCRWindow(func, layering, step, rewriter,
-                        [&](ArrayRef<MCRRunRotation> run) {
-                          placeMCRRun(run, layering, rewriter);
-                        });
+  return applyMCRWindow(func, layering, step, placeMCRMergeStep(layering, step),
+                        rewriter);
 }
 
 //===----------------------------------------------------------------------===//
@@ -385,33 +381,21 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
   if (func.isDeclaration()) {
     return counts;
   }
-  // Check the input before any change, because there is no copy to restore,
-  // and group a flat function.
+  // Check the input before any change, because there is no copy to restore. The
+  // steps, the merges, and the regroupings keep the layering up to date.
   IRRewriter rewriter(func.getContext());
   FailureOr<RotationLayering> layering =
       beginLayerOptimization(func, rewriter, counts);
-  if (failed(layering) || failed(writeLayers(*layering, rewriter))) {
+  if (failed(layering)) {
     return failure();
   }
 
   // Padded steps come last, so they are not part of the first search.
   MCRMergeOptions unpadded = options;
   unpadded.padded = false;
-  // Layered input can have empty layers and idle wires. The first step removes
-  // them from the whole function. A later step leaves none outside the layers
-  // that it prunes itself.
-  bool pruned = false;
   auto applyStep = [&](const MCRWindow& step) -> LogicalResult {
     if (failed(applyMCRMergeStep(func, *layering, step, rewriter))) {
       return failure();
-    }
-    if (!pruned) {
-      pruneLayers(func, rewriter);
-      layering = computeRotationLayering(func, LayeringKind::Explicit);
-      if (failed(layering)) {
-        return failure();
-      }
-      pruned = true;
     }
     switch (step.rewrite) {
     case MCRRewrite::Standard:
@@ -430,12 +414,11 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
   };
 
   // Each merge removes a non-Clifford rotation, each step removes at least
-  // two π/8 rotations, and a regroup that changes the IR follows a merge or a
-  // step, except for the first one. So the loop ends.
+  // two π/8 rotations, and a regroup that changes the layers follows a merge or
+  // a step, except for the first one. So the loop ends.
   while (true) {
     LayerReductionCounts reduction;
-    if (failed(mergeWithinLayers(func, *layering, rewriter, reduction)) ||
-        failed(writeLayers(*layering, rewriter))) {
+    if (failed(mergeWithinLayers(func, *layering, rewriter, reduction))) {
       return failure();
     }
     counts.numPlainMerges += reduction.numMerges;
@@ -446,22 +429,13 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
       }
       continue;
     }
-    // No merge and no unpadded step applies to the layers of the IR. If they
-    // are not the fixed point, search the fixed point.
-    auto regrouped = regroupLayers(func, rewriter);
-    if (failed(regrouped)) {
-      return failure();
-    }
-    if (*regrouped) {
+    // No merge and no unpadded step applies to the current layers. If they are
+    // not the fixed point, search the fixed point.
+    if (regroupLayers(*layering, rewriter)) {
       ++counts.numRegroups;
-      layering = computeRotationLayering(func, LayeringKind::Explicit);
-      if (failed(layering)) {
-        return failure();
-      }
       continue;
     }
-    // The layers are the fixed point, and `layering` is still valid. Padded
-    // steps are the last choice.
+    // The layers are the fixed point. Padded steps are the last choice.
     if (options.padded) {
       const MCRMergeOptions paddedOnly = {
           .standard = false,
