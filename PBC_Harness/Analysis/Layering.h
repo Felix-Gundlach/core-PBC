@@ -51,14 +51,27 @@ namespace mlir::pbc {
 /// partition and the rotations on each wire, and the explicit layering has the
 /// layer operations.
 ///
+/// The layer optimizations keep one layering in the form of the explicit one
+/// while they change the function: `rotations` lists the rotations in program
+/// order, `layerOf` never decreases, and each layer is a run of consecutive
+/// indices, so program order and layer order are the same. `layerOps` tells
+/// where these layers are:
+///
+/// - If it is not empty, the IR holds the layers, one operation for each.
+/// - If it is empty, the layering is _inlined_: the rotations are directly in
+///   the function body, in the order of `rotations`, without another operation
+///   between them. Only the layering knows the layers.
+///
+/// A layering without layers is in both states.
+///
 /// Layer numbers count from 0. Rotation indices refer to `rotations`.
 struct RotationLayering {
   /// The rotations in program order: the rotations directly in the function
   /// body in block order, with the members of each `pbc.layer` in body order
   /// at the position of the layer.
   SmallVector<PPROp> rotations;
-  /// The Pauli product of each rotation over the wires of `WireNumbering`.
-  /// Every product has `numWires` wires.
+  /// The Pauli product of each rotation over the wires of `WireNumbering`,
+  /// without its sign. Every product has `numWires` wires.
   SmallVector<PauliString> products;
   /// For each wire, the rotations with a letter other than I on it, in
   /// ascending order. Empty for the explicit layering.
@@ -78,7 +91,7 @@ struct RotationLayering {
   /// members is empty.
   SmallVector<SmallVector<unsigned>> layers;
   /// The `pbc.layer` operation of each explicit layer, in block order. Empty
-  /// for the fixed point.
+  /// for the fixed point and for an inlined layering.
   SmallVector<LayerOp> layerOps;
   /// The number of naive layers. 0 for the explicit layering.
   unsigned numNaiveLayers = 0;
@@ -137,6 +150,19 @@ enum class LayeringKind : uint8_t {
 [[nodiscard]] FailureOr<RotationLayering>
 computeRotationLayering(func::FuncOp func,
                         LayeringKind kind = LayeringKind::FixedPoint);
+
+/// Computes the fixed-point layers of @p layering from its products.
+///
+/// The function reads `rotations`, `products`, and `numWires`, which it keeps
+/// in their order, and replaces all other fields with those of the fixed point
+/// of `computeRotationLayering`. It does not read the IR and clears `layerOps`.
+/// Only `products` decide the layers; of `rotations`, only the number counts.
+/// The cost is that of the fixed point in `computeRotationLayering` without the
+/// traversal of the function.
+///
+/// \param layering A layering with one product for each rotation, each with
+///                 `numWires` wires.
+void computeFixedPointLayers(RotationLayering& layering);
 
 /// Returns the groups of rotations that share a layer and an axis.
 ///

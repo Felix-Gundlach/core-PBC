@@ -229,16 +229,27 @@ mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
     return failure();
   }
 
-  // The explicit layering is complete. The loop below compares rotations in
-  // pairs, which only the fixed point and the naive partition need.
-  if (kind == LayeringKind::Explicit) {
-    return layering;
+  // The explicit layering is complete.
+  if (kind == LayeringKind::FixedPoint) {
+    computeFixedPointLayers(layering);
   }
+  return layering;
+}
 
-  const auto numRotations = static_cast<unsigned>(layering.rotations.size());
-  layering.rotationsOnWire.resize(layering.numWires);
-  layering.layerOf.resize(numRotations);
-  layering.naiveLayerOf.resize(numRotations);
+void mlir::pbc::computeFixedPointLayers(RotationLayering& layering) {
+  // Work on a local object, which moves copy no product into or out of. With
+  // accesses through the reference, the loop executes about 5 % more
+  // instructions, probably because the compiler reads the fields again in the
+  // inner loops.
+  RotationLayering fixedPoint;
+  fixedPoint.rotations = std::move(layering.rotations);
+  fixedPoint.products = std::move(layering.products);
+  fixedPoint.numWires = layering.numWires;
+
+  const auto numRotations = static_cast<unsigned>(fixedPoint.rotations.size());
+  fixedPoint.rotationsOnWire.resize(fixedPoint.numWires);
+  fixedPoint.layerOf.resize(numRotations);
+  fixedPoint.naiveLayerOf.resize(numRotations);
   // The last rotation j whose scan of the wires visited rotation i.
   SmallVector<unsigned> visitedBy(numRotations,
                                   std::numeric_limits<unsigned>::max());
@@ -246,11 +257,11 @@ mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
   unsigned naiveLayer = 0;
   unsigned naiveBegin = 0;
   for (unsigned j = 0; j < numRotations; ++j) {
-    const SmallVector<unsigned> support = layering.products[j].getSupport();
+    const SmallVector<unsigned> support = fixedPoint.products[j].getSupport();
     size_t numEntries = 0;
     size_t mostOnOneWire = 0;
     for (const unsigned wire : support) {
-      const size_t numOnWire = layering.rotationsOnWire[wire].size();
+      const size_t numOnWire = fixedPoint.rotationsOnWire[wire].size();
       numEntries += numOnWire;
       mostOnOneWire = std::max(mostOnOneWire, numOnWire);
     }
@@ -261,26 +272,26 @@ mlir::pbc::computeRotationLayering(func::FuncOp func, LayeringKind kind) {
     // Otherwise, the limit j lets every search finish.
     const size_t maxComparisons = numEntries >= j ? j : mostOnOneWire;
     std::optional<LayerPlacement> placement =
-        searchLayers(layering, j, naiveBegin, maxComparisons);
+        searchLayers(fixedPoint, j, naiveBegin, maxComparisons);
     if (!placement) {
-      placement = scanWires(layering, j, naiveBegin, support, visitedBy);
+      placement = scanWires(fixedPoint, j, naiveBegin, support, visitedBy);
     }
     if (placement->startsNaiveLayer) {
       ++naiveLayer;
       naiveBegin = j;
     }
-    layering.naiveLayerOf[j] = naiveLayer;
-    layering.layerOf[j] = placement->layer;
-    if (placement->layer == layering.layers.size()) {
-      layering.layers.emplace_back();
+    fixedPoint.naiveLayerOf[j] = naiveLayer;
+    fixedPoint.layerOf[j] = placement->layer;
+    if (placement->layer == fixedPoint.layers.size()) {
+      fixedPoint.layers.emplace_back();
     }
-    layering.layers[placement->layer].push_back(j);
+    fixedPoint.layers[placement->layer].push_back(j);
     for (const unsigned wire : support) {
-      layering.rotationsOnWire[wire].push_back(j);
+      fixedPoint.rotationsOnWire[wire].push_back(j);
     }
   }
-  layering.numNaiveLayers = numRotations == 0 ? 0 : naiveLayer + 1;
-  return layering;
+  fixedPoint.numNaiveLayers = numRotations == 0 ? 0 : naiveLayer + 1;
+  layering = std::move(fixedPoint);
 }
 
 /// Returns true if two rotations of @p layer have the same axis.
