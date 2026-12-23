@@ -12,6 +12,7 @@
 
 #include "Analysis/Layering.h"
 #include "Analysis/NormalForm.h"
+#include "IR/PBCOps.h"
 #include "Transforms/LayerEditing.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -28,32 +29,45 @@
 using namespace mlir;
 using namespace mlir::pbc;
 
-LogicalResult
+FailureOr<RotationLayering>
 mlir::pbc::beginLayerOptimization(func::FuncOp func, RewriterBase& rewriter,
                                   LayerOptimizationCounts& counts) {
   assert(!func.isDeclaration() && "the function has a body");
-  auto grouped = ensureLayeredNormalForm(func, rewriter);
-  if (failed(grouped)) {
+  if (func.getBody().front().getOps<LayerOp>().empty()) {
+    auto layering = reorderIntoFixedPointLayers(func, rewriter);
+    if (failed(layering)) {
+      return failure();
+    }
+    counts.numRegroups = layering->rotations.empty() ? 0 : 1;
+    counts.numRotationsBefore = layering->rotations.size();
+    counts.numLayersBefore = layering->layers.size();
+    return layering;
+  }
+
+  if (failed(verifyLayeredNormalForm(func))) {
     return failure();
   }
-  counts.numRegroups = *grouped ? 1 : 0;
-  auto before = computeRotationLayering(func);
-  if (failed(before)) {
+  auto layering = computeRotationLayering(func, LayeringKind::Explicit);
+  if (failed(layering)) {
     return failure();
   }
-  counts.numRotationsBefore = before->rotations.size();
-  counts.numLayersBefore = before->layers.size();
-  return success();
+  RotationLayering fixedPoint = *layering;
+  computeFixedPointLayers(fixedPoint);
+  counts.numRegroups = 0;
+  counts.numRotationsBefore = fixedPoint.rotations.size();
+  counts.numLayersBefore = fixedPoint.layers.size();
+  return layering;
 }
 
 LogicalResult mlir::pbc::endLayerOptimization(func::FuncOp func,
+                                              RotationLayering& layering,
+                                              RewriterBase& rewriter,
                                               LayerOptimizationCounts& counts) {
-  auto after = computeRotationLayering(func, LayeringKind::Explicit);
-  if (failed(after)) {
+  counts.numRotationsAfter = layering.rotations.size();
+  counts.numLayersAfter = layering.layers.size();
+  if (failed(writeLayers(layering, rewriter))) {
     return failure();
   }
-  counts.numRotationsAfter = after->rotations.size();
-  counts.numLayersAfter = after->layers.size();
   assert(succeeded(verifyLayeredNormalForm(func)) &&
          "the result is in layered normal form");
   return success();

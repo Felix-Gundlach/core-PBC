@@ -431,7 +431,10 @@ runMCRSweepSequence(func::FuncOp func, MCRRewrite first, unsigned numSweeps,
       return failure();
     }
     ++counts.numSweeps;
-    if (failed(mergeToFixedPoint(func, rewriter, reduction))) {
+    auto layering = computeRotationLayering(func, LayeringKind::Explicit);
+    if (failed(layering) ||
+        failed(mergeToFixedPoint(func, *layering, rewriter, reduction)) ||
+        failed(writeLayers(*layering, rewriter))) {
       return failure();
     }
     if (sweep == 1 && roundTarget &&
@@ -472,7 +475,8 @@ mlir::pbc::sweepWithMCR(func::FuncOp func, const MCRSweepOptions& options) {
   // Check the input before any change, because there is no copy to restore,
   // and group a flat function.
   IRRewriter rewriter(func.getContext());
-  if (failed(beginLayerOptimization(func, rewriter, counts))) {
+  auto layering = beginLayerOptimization(func, rewriter, counts);
+  if (failed(layering) || failed(writeLayers(*layering, rewriter))) {
     return failure();
   }
   // Each sweep starts on the T layers.
@@ -555,7 +559,9 @@ mlir::pbc::sweepWithMCR(func::FuncOp func, const MCRSweepOptions& options) {
     }
   }
 
-  if (failed(endLayerOptimization(func, counts))) {
+  layering = computeRotationLayering(func, LayeringKind::Explicit);
+  if (failed(layering) ||
+      failed(endLayerOptimization(func, *layering, rewriter, counts))) {
     return failure();
   }
   return counts;

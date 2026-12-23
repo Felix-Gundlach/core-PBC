@@ -84,15 +84,19 @@ void expectValidNormalForm(ModuleOp moduleOp);
 void expectFixedPointLayers(ModuleOp moduleOp);
 
 /// Expects that each `pbc.layer` of `@main` has members and that a member
-/// acts on each of its wires, as `pruneLayers` leaves them.
+/// acts on each of its wires, as `writeLayers` creates them.
 void expectPrunedLayers(ModuleOp moduleOp);
 
 /// Expects that @p layering is the explicit layering of @p func as a new
 /// `computeRotationLayering` call returns it, up to the wire numbers.
 ///
-/// The rotations, their layers, and the layer operations must be equal. The
-/// products must agree for every pair of rotations on equality of the axes
-/// and on commutation, which do not depend on the numbers of the wires.
+/// This finds a stale layering, which a pass would otherwise use without an
+/// error. Write an inlined layering with `writeLayers` first. The rotations,
+/// their layers, and the layer operations must be equal. The products must
+/// agree for every pair of rotations on equality of the axes and on
+/// commutation, which do not depend on the numbers of the wires. A wire that
+/// lost its last rotation keeps its number in @p layering, so `numWires` can be
+/// larger.
 void expectExplicitLayering(func::FuncOp func,
                             const RotationLayering& layering);
 
@@ -109,6 +113,10 @@ void groupCommutingRuns(func::FuncOp func);
 /// The layers must directly follow each other, and no rotation may act on the
 /// qubit.
 void addIdleWire(ModuleOp moduleOp, unsigned index);
+
+/// Adds a `pbc.layer` without qubits and members before each `pbc.layer` of
+/// `@main` and after the last one, which keeps layered normal form.
+void addEmptyLayers(ModuleOp moduleOp);
 
 /// Splits each `pbc.layer` of `@main` into one layer for each member, which
 /// keeps layered normal form but is not the fixed point.

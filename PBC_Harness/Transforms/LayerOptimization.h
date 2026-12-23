@@ -15,9 +15,15 @@
 /// The layer optimizations `pbc-reduce-layers`, `pbc-mcr-merge`, and
 /// `pbc-mcr-sweep` accept the same input, a function in layered normal form or
 /// a flat function in PBC normal form whose rotations can be reordered, and
-/// report the same counts of their input and output.
+/// report the same counts of their input and output. In between, a
+/// `RotationLayering` holds the layers and the rotations lie directly in the
+/// function body. `beginLayerOptimization` reads the layers of the input, and
+/// `endLayerOptimization` writes the fixed-point layers as `pbc.layer`
+/// operations.
 
 #pragma once
+
+#include "Analysis/Layering.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Operation.h"
@@ -51,36 +57,49 @@ struct LayerOptimizationCounts {
   size_t numRegroups = 0;
 };
 
-/// Checks the input of a layer optimization and records its counts.
+/// Checks the input of a layer optimization, reads its layers, and records its
+/// counts.
 ///
-/// Brings @p func into layered normal form (`ensureLayeredNormalForm`): a
-/// function with layers must be in layered normal form, and a flat function
-/// must be in PBC normal form and pass `checkReorderable`, and is then
-/// grouped. Sets `numRegroups` to 1 if the function grouped flat input and to
-/// 0 otherwise, and sets `numRotationsBefore` and `numLayersBefore` from the
-/// fixed-point layering (`computeRotationLayering`). Grouping changes neither
-/// the rotations nor their fixed point. The other counts do not change.
+/// A function with a `pbc.layer` directly in its body must be in layered normal
+/// form (`verifyLayeredNormalForm`). Its layers need not be the fixed point.
+/// The function reads them and does not change the IR, so an optimization that
+/// finds nothing keeps its input. A flat function must be in PBC normal form
+/// and pass `checkReorderable`. Its rotations move into their fixed-point
+/// layers, which only the layering holds (`reorderIntoFixedPointLayers`).
+///
+/// Sets `numRegroups` to 1 for flat input with rotations and to 0 otherwise,
+/// and sets `numRotationsBefore` and `numLayersBefore`, the number of
+/// fixed-point layers. The other counts do not change.
 ///
 /// \param func A function with a body.
 /// \param rewriter The rewriter that makes and reports every change.
 /// \param counts Receives the counts of the input.
-/// \returns Failure, with a diagnostic and without a change, for input that
-///          `ensureLayeredNormalForm` rejects.
-[[nodiscard]] LogicalResult
+/// \returns The layering of @p func: the explicit layering of layered input, or
+///          the inlined fixed point of flat input (see `RotationLayering`).
+///          Failure, with a diagnostic and without a change, for other input,
+///          for example for layers with an operation between them.
+[[nodiscard]] FailureOr<RotationLayering>
 beginLayerOptimization(func::FuncOp func, RewriterBase& rewriter,
                        LayerOptimizationCounts& counts);
 
-/// Records the counts of the output of a layer optimization.
+/// Writes the layers at the end of a layer optimization and records the counts
+/// of its output.
 ///
-/// Sets `numRotationsAfter` and `numLayersAfter` from the explicit layering
-/// of @p func (`computeRotationLayering` with `LayeringKind::Explicit`). In
-/// builds with assertions, checks that @p func is in layered normal form.
+/// Sets `numRotationsAfter` and `numLayersAfter` from @p layering and wraps its
+/// layers in `pbc.layer` operations if they are inlined (`writeLayers`). In
+/// builds with assertions, checks that @p func is in layered normal form. This
+/// check does not compute the layering again.
 ///
-/// \param func The function after the optimization, in layered normal form.
+/// \param func The function after the optimization.
+/// \param layering The layering of @p func, with its fixed-point layers.
+/// \param rewriter The rewriter that makes and reports every change.
 /// \param counts Receives the counts of the output.
-/// \returns Failure, with a diagnostic, if `computeRotationLayering` fails.
+/// \returns Failure, with a diagnostic, if `writeLayers` fails, which means
+/// that
+///          @p layering does not describe @p func.
 [[nodiscard]] LogicalResult
-endLayerOptimization(func::FuncOp func, LayerOptimizationCounts& counts);
+endLayerOptimization(func::FuncOp func, RotationLayering& layering,
+                     RewriterBase& rewriter, LayerOptimizationCounts& counts);
 
 /// Calls @p transform for each `func.func` under @p root.
 ///

@@ -171,19 +171,71 @@ PPROp mlir::pbc::mergeRotationGroup(ArrayRef<PPROp> members,
   return clifford;
 }
 
+namespace {
+
+/// What takes the place of one rotation of a layering in a round of merges.
+struct MergedRotation {
+  /// The number of non-Clifford rotations with the axis of the rotation: 1 if
+  /// it does not merge, the number of those of the sum for the first member of
+  /// a group, and 0 for every other member.
+  unsigned numNonClifford = 1;
+  /// The Clifford rotation of a sum, which follows them, or null.
+  PPROp clifford;
+};
+
+} // namespace
+
+/// Updates the layers and products of the inlined layering @p layering after a
+/// round of merges, and removes the empty layers.
+///
+/// `rotations` keeps its old handles, as `absorbPendingCliffords` accepts it.
+///
+/// \param merged One entry for each rotation of @p layering.
+/// \returns The Clifford rotations of the sums, in program order.
+static SmallVector<PendingClifford>
+updateMergedLayers(RotationLayering& layering,
+                   ArrayRef<MergedRotation> merged) {
+  SmallVector<PendingClifford> cliffords;
+  SmallVector<PauliString> products;
+  SmallVector<unsigned> layerOf;
+  for (auto [number, layer] : llvm::enumerate(layering.layers)) {
+    SmallVector<unsigned> updated;
+    for (const unsigned index : layer) {
+      for (unsigned i = 0; i < merged[index].numNonClifford; ++i) {
+        updated.push_back(static_cast<unsigned>(products.size()));
+        layerOf.push_back(static_cast<unsigned>(number));
+        products.push_back(layering.products[index]);
+      }
+      if (PPROp clifford = merged[index].clifford) {
+        cliffords.push_back({.rotation = clifford,
+                             .product = layering.products[index],
+                             .index = products.size()});
+      }
+    }
+    layer = std::move(updated);
+  }
+  layering.products = std::move(products);
+  layering.layerOf = std::move(layerOf);
+  dropEmptyLayers(layering);
+  return cliffords;
+}
+
 LogicalResult mlir::pbc::mergeWithinLayers(func::FuncOp func,
                                            RotationLayering& layering,
                                            RewriterBase& rewriter,
                                            LayerReductionCounts& counts) {
+  auto getRotations = [&](ArrayRef<unsigned> group) {
+    return llvm::map_to_vector(
+        group, [&](unsigned index) { return layering.rotations[index]; });
+  };
   bool negates = false;
   while (true) {
     // Decide every merge before any change: a merge does not change where
     // the qubits of another group end.
-    SmallVector<std::pair<SmallVector<PPROp>, AngleSum>> merges;
+    SmallVector<std::pair<SmallVector<unsigned>, AngleSum>> merges;
     size_t skipped = 0;
-    for (const auto& group : findMergeGroups(layering)) {
-      SmallVector<PPROp> members = llvm::map_to_vector(
-          group, [&](unsigned i) { return layering.rotations[i]; });
+    for (auto& group : findMergeGroups(layering)) {
+      SmallVector<PPROp> members = getRotations(group);
       AngleSum sum = sumAngles(members);
       if (sum.nonClifford.size() >= members.size()) {
         continue;
@@ -192,31 +244,30 @@ LogicalResult mlir::pbc::mergeWithinLayers(func::FuncOp func,
         ++skipped;
         continue;
       }
-      merges.emplace_back(std::move(members), std::move(sum));
+      merges.emplace_back(std::move(group), std::move(sum));
     }
     counts.numSkippedMerges = skipped;
     if (merges.empty()) {
       break;
     }
 
-    // The sums stay in the layers of their groups.
-    SmallVector<PPROp> cliffords;
-    for (const auto& [members, sum] : merges) {
+    inlineLayers(layering, rewriter);
+    SmallVector<MergedRotation> merged(layering.rotations.size());
+    for (const auto& [group, sum] : merges) {
       negates = negates != sum.negates;
-      if (PPROp clifford = mergeRotationGroup(members, sum, rewriter)) {
-        cliffords.push_back(clifford);
+      for (const unsigned index : group) {
+        merged[index].numNonClifford = 0;
       }
+      MergedRotation& first = merged[group.front()];
+      first.numNonClifford = static_cast<unsigned>(sum.nonClifford.size());
+      first.clifford = mergeRotationGroup(getRotations(group), sum, rewriter);
     }
     counts.numMerges += merges.size();
-    if (failed(absorbCliffordRotations(cliffords, rewriter))) {
+    const SmallVector<PendingClifford> cliffords =
+        updateMergedLayers(layering, merged);
+    if (failed(absorbPendingCliffords(func, layering, cliffords, rewriter))) {
       return failure();
     }
-    pruneLayers(func, rewriter);
-    auto updated = computeRotationLayering(func, LayeringKind::Explicit);
-    if (failed(updated)) {
-      return failure();
-    }
-    layering = std::move(*updated);
   }
 
   if (negates) {
@@ -230,23 +281,18 @@ LogicalResult mlir::pbc::mergeWithinLayers(func::FuncOp func,
 }
 
 LogicalResult mlir::pbc::mergeToFixedPoint(func::FuncOp func,
+                                           RotationLayering& layering,
                                            RewriterBase& rewriter,
                                            LayerReductionCounts& counts) {
-  // Merge within the layers of the IR, and regroup only when no merge
-  // applies. Each merge removes a non-Clifford rotation, and a regroup that
-  // changes the IR follows a merge, except for the first one, so the loop
-  // ends. It stops at the fixed point, where no merge applies.
+  // Merge within the current layers, and regroup only when no merge applies.
+  // Each merge removes a non-Clifford rotation, and a regroup that changes the
+  // layers follows a merge, except for the first one, so the loop ends. It
+  // stops at the fixed point, where no merge applies.
   while (true) {
-    auto layering = computeRotationLayering(func, LayeringKind::Explicit);
-    if (failed(layering) ||
-        failed(mergeWithinLayers(func, *layering, rewriter, counts))) {
+    if (failed(mergeWithinLayers(func, layering, rewriter, counts))) {
       return failure();
     }
-    auto regrouped = regroupLayers(func, rewriter);
-    if (failed(regrouped)) {
-      return failure();
-    }
-    if (!*regrouped) {
+    if (!regroupLayers(layering, rewriter)) {
       return success();
     }
     ++counts.numRegroups;
@@ -257,11 +303,12 @@ LogicalResult mlir::pbc::mergeToFixedPoint(func::FuncOp func,
 /// a step fails.
 static LogicalResult reduce(func::FuncOp func, LayerReductionCounts& counts) {
   IRRewriter rewriter(func.getContext());
-  if (failed(beginLayerOptimization(func, rewriter, counts)) ||
-      failed(mergeToFixedPoint(func, rewriter, counts))) {
+  auto layering = beginLayerOptimization(func, rewriter, counts);
+  if (failed(layering) ||
+      failed(mergeToFixedPoint(func, *layering, rewriter, counts))) {
     return failure();
   }
-  return endLayerOptimization(func, counts);
+  return endLayerOptimization(func, *layering, rewriter, counts);
 }
 
 FailureOr<LayerReductionCounts> mlir::pbc::reduceLayers(func::FuncOp func) {

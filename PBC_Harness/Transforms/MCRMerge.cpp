@@ -388,20 +388,15 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
   // Check the input before any change, because there is no copy to restore,
   // and group a flat function.
   IRRewriter rewriter(func.getContext());
-  if (failed(beginLayerOptimization(func, rewriter, counts))) {
+  FailureOr<RotationLayering> layering =
+      beginLayerOptimization(func, rewriter, counts);
+  if (failed(layering) || failed(writeLayers(*layering, rewriter))) {
     return failure();
   }
 
   // Padded steps come last, so they are not part of the first search.
   MCRMergeOptions unpadded = options;
   unpadded.padded = false;
-  // The explicit layering of the current function. The steps and the merges
-  // keep it up to date. Any other change of the layers requires a new one.
-  FailureOr<RotationLayering> layering =
-      computeRotationLayering(func, LayeringKind::Explicit);
-  if (failed(layering)) {
-    return failure();
-  }
   // Layered input can have empty layers and idle wires. The first step removes
   // them from the whole function. A later step leaves none outside the layers
   // that it prunes itself.
@@ -439,7 +434,8 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
   // step, except for the first one. So the loop ends.
   while (true) {
     LayerReductionCounts reduction;
-    if (failed(mergeWithinLayers(func, *layering, rewriter, reduction))) {
+    if (failed(mergeWithinLayers(func, *layering, rewriter, reduction)) ||
+        failed(writeLayers(*layering, rewriter))) {
       return failure();
     }
     counts.numPlainMerges += reduction.numMerges;
@@ -482,7 +478,7 @@ mlir::pbc::mergeWithMCR(func::FuncOp func, const MCRMergeOptions& options) {
     }
     break;
   }
-  if (failed(endLayerOptimization(func, counts))) {
+  if (failed(endLayerOptimization(func, *layering, rewriter, counts))) {
     return failure();
   }
   return counts;

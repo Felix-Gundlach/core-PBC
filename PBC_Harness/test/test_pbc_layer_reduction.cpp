@@ -437,6 +437,22 @@ TEST_F(LayerReductionTest, SkipsMergeOnReturnedQubit) {
   ::mqt::test::expectFullUnitaryEqual(*original, *moduleOp, 1);
 }
 
+// Layers that hold the fixed point and allow no merge stay as they are, with a
+// wire on which no member acts.
+TEST_F(LayerReductionTest, KeepsLayersWithoutMerge) {
+  SmallVector<TestRotation> rotations = {
+      makeTestRotation("ZZ"), makeTestRotation("XX"), makeTestRotation("XI")};
+  for (TestRotation& rotation : rotations) {
+    rotation.qubits = {0, 1};
+  }
+  auto moduleOp =
+      buildMeasuredProgram(&context, makeTestLetters("XZX"), rotations);
+  groupFixedPointLayers(*moduleOp);
+  addIdleWire(*moduleOp, 2);
+  ASSERT_TRUE(succeeded(verifyLayeredNormalForm(*moduleOp)));
+  expectPassKeepsIR(*moduleOp, [] { return createReduceLayers(); });
+}
+
 //===----------------------------------------------------------------------===//
 // Unsupported input
 //===----------------------------------------------------------------------===//
@@ -729,6 +745,71 @@ TEST_F(LayerReductionTest, RandomPrograms) {
     ASSERT_TRUE(succeeded(verifyNormalForm(*measured)));
     EXPECT_TRUE(succeeded(expectSameOutcomes(*measured)));
   }
+}
+
+// Merging and regrouping keep the layering up to date. The random programs
+// start with their fixed-point layers, with one layer per rotation, and with
+// empty layers. Each call starts from the layering that the previous one left,
+// as in a pass. Across the programs, sums with a π/4 rotation, which changes
+// the axes of later rotations, and with a π/2 rotation, which changes only
+// signs, occur.
+TEST_F(LayerReductionTest, MergingAndRegroupingUpdateLayering) {
+  size_t numHalfPi = 0;
+  size_t numQuarterPi = 0;
+  size_t numRegroups = 0;
+  for (uint32_t seed = 0; seed < 40; ++seed) {
+    SCOPED_TRACE(testing::Message() << "seed " << seed);
+    std::mt19937 rng(seed);
+    const TestProgram program = makeRandomLayerProgram(rng);
+    for (const char* input : {"fixed point", "split", "empty layers"}) {
+      SCOPED_TRACE(input);
+      auto moduleOp = buildRegisterMeasuredProgram(&context, program);
+      auto expected = simulateOutcomes(*moduleOp);
+      ASSERT_TRUE(expected);
+      groupFixedPointLayers(*moduleOp);
+      if (StringRef(input) == "split") {
+        splitIntoRotationLayers(*moduleOp);
+      } else if (StringRef(input) == "empty layers") {
+        addEmptyLayers(*moduleOp);
+      }
+      func::FuncOp main = getMain(*moduleOp);
+      auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+      ASSERT_TRUE(succeeded(layering));
+      for (const auto& group : findMergeGroups(*layering)) {
+        const AngleSum sum = sumAngles(llvm::map_to_vector(
+            group, [&](unsigned i) { return layering->rotations[i]; }));
+        if (sum.clifford) {
+          ++(sum.clifford->exponent == 1 ? numHalfPi : numQuarterPi);
+        }
+      }
+
+      IRRewriter rewriter(&context);
+      auto check = [&] {
+        ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
+        expectExplicitLayering(main, *layering);
+        EXPECT_TRUE(succeeded(verify(*moduleOp)));
+        EXPECT_TRUE(succeeded(qco::verifyLinearity(*moduleOp)));
+        EXPECT_TRUE(succeeded(verifyLayeredNormalForm(*moduleOp)));
+        auto actual = simulateOutcomes(*moduleOp);
+        ASSERT_TRUE(actual);
+        expectSameDistribution(*expected, *actual);
+      };
+      bool changed = true;
+      while (changed) {
+        LayerReductionCounts counts;
+        ASSERT_TRUE(
+            succeeded(mergeWithinLayers(main, *layering, rewriter, counts)));
+        check();
+        changed = regroupLayers(*layering, rewriter);
+        numRegroups += changed ? 1 : 0;
+        check();
+      }
+      expectReduced(*moduleOp);
+    }
+  }
+  EXPECT_GT(numHalfPi, 0U);
+  EXPECT_GT(numQuarterPi, 0U);
+  EXPECT_GT(numRegroups, 0U);
 }
 
 } // namespace

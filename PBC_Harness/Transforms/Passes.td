@@ -129,29 +129,33 @@ def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
     they combine into a π/4 rotation, which the measurements absorb, so the T
     count drops. The number of layers never grows and can drop.
 
-    The pass works on the `pbc.layer` operations of a function, which hold its
-    layers. A layer is a set of pairwise commuting rotations. Two rotations
-    have the same axis if they have equal letters on equal wires, ignoring the
-    letter I. Rotations with the same axis in one layer can merge, because
-    every rotation between them commutes with the axis
-    (`pbc::findMergeGroups`).
+    A layer is a set of pairwise commuting rotations. Two rotations have the
+    same axis if they have equal letters on equal wires, ignoring the letter I.
+    Rotations with the same axis in one layer can merge, because every rotation
+    between them commutes with the axis (`pbc::findMergeGroups`).
+
+    The pass reads the layers of a function from its `pbc.layer` operations and
+    inlines them before its first change. While it works, the rotations lie
+    directly in the function body and a `pbc::RotationLayering` outside the IR
+    holds the layers. At the end, the pass writes the layers back as `pbc.layer`
+    operations (`pbc::writeLayers`).
 
     The input is a function in layered normal form
     (`pbc::verifyLayeredNormalForm`), as `pbc-group-layers` produces it: every
     rotation is a member of a `pbc.layer`, no other operation lies between two
     layers, and the members of each layer are non-Clifford rotations that
-    commute in pairs. The layers need not be the fixed point. The pass also
-    accepts a flat function in PBC normal form (`pbc::verifyNormalForm`) that
-    passes `pbc::checkReorderable`, and groups it first as `pbc-group-layers`
-    does.
+    commute in pairs. The layers need not be the fixed point; they decide which
+    rotations the pass merges first. The pass also accepts a flat function in
+    PBC normal form (`pbc::verifyNormalForm`) that passes
+    `pbc::checkReorderable`, and starts with its fixed-point layers, as
+    `pbc-group-layers` finds them.
 
     The pass then repeats these steps:
 
-    1. It merges within the layers of the IR until no merge applies
+    1. It merges within the layers until no merge applies
        (`pbc::mergeWithinLayers`): it merges each group of rotations with the
-       same axis in one layer, absorbs the Clifford rotations of the merges as
-       `pbc-absorb-clifford-rotations` does, and removes the empty layers and
-       the wires on which no member acts.
+       same axis in one layer, removes the empty layers, and absorbs the
+       Clifford rotations of the merges as `pbc-absorb-clifford-rotations` does.
     2. It stops if the layers are the fixed point of Litinski's greedy
        algorithm (`pbc::computeRotationLayering`), where the layer of a
        rotation is the length of the longest chain of anticommuting rotations
@@ -163,8 +167,8 @@ def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
     be the fixed point: a merge can empty a layer or let a later rotation
     commute with a whole earlier layer, and absorption conjugates the later
     rotations. The pass regroups only when no merge applies. Each merge removes
-    at least one non-Clifford rotation, and each regrouping that changes the IR
-    follows a merge, except for the grouping of flat input, so the loop ends.
+    at least one non-Clifford rotation, and each regrouping that changes the
+    layers follows a merge, except for the first one, so the loop ends.
     At the fixed point, two rotations with the same axis share a layer exactly
     when no rotation between them anticommutes with the axis, so the result
     allows no further merge.
@@ -200,6 +204,12 @@ def ReduceLayers : Pass<"pbc-reduce-layers", "mlir::ModuleOp"> {
     layers do not grow. A second run gives the same IR. The pass keeps the
     measurement outcomes and their probabilities. Without merges that have a
     Clifford rotation, it keeps the unitary, including global phase.
+
+    If the input layers are the fixed point and no merge applies, the pass does
+    not change them, also if they have qubits on which no member acts.
+    Otherwise it creates every `pbc.layer` again: each acts only on the qubits
+    of its members and has their fused location, and discardable attributes of
+    the input layers are lost.
 
     The pass fails with a diagnostic for other input: a function with
     rotations or layers that is not in normal form, a flat function that fails

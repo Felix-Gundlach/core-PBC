@@ -346,7 +346,12 @@ TEST_F(MCRSweepTest, StandardSweepGuardsMergeOfFig6) {
   EXPECT_EQ(countPi8Rotations(*moduleOp), 8U);
 
   LayerReductionCounts reduction;
-  ASSERT_TRUE(succeeded(mergeToFixedPoint(main, rewriter, reduction)));
+  auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+  ASSERT_TRUE(succeeded(layering));
+  ASSERT_TRUE(
+      succeeded(mergeToFixedPoint(main, *layering, rewriter, reduction)));
+  ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
+  expectExplicitLayering(main, *layering);
   expectMCRResult(*moduleOp, *expected, 8);
   EXPECT_EQ(countPi8Rotations(*moduleOp), 0U);
 }

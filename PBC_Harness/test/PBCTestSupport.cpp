@@ -138,7 +138,7 @@ void expectExplicitLayering(func::FuncOp func,
   EXPECT_EQ(layering.layerOf, expected->layerOf);
   EXPECT_EQ(layering.layers, expected->layers);
   EXPECT_EQ(layering.layerOps, expected->layerOps);
-  EXPECT_EQ(layering.numWires, expected->numWires);
+  EXPECT_GE(layering.numWires, expected->numWires);
   ASSERT_EQ(layering.products.size(), expected->products.size());
   for (size_t j = 0; j < layering.products.size(); ++j) {
     for (size_t i = 0; i < j; ++i) {
@@ -201,6 +201,26 @@ void addIdleWire(ModuleOp moduleOp, unsigned index) {
     rewriter.replaceAllUsesExcept(qubit, rebuilt.getQubitsOut().back(),
                                   rebuilt);
   }
+}
+
+void addEmptyLayers(ModuleOp moduleOp) {
+  IRRewriter rewriter(moduleOp.getContext());
+  auto addLayer = [&] {
+    auto layer =
+        LayerOp::create(rewriter, rewriter.getUnknownLoc(), ValueRange{});
+    const OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToEnd(layer.getBody());
+    YieldOp::create(rewriter, layer.getLoc(), ValueRange{});
+  };
+  SmallVector<LayerOp> layers =
+      llvm::to_vector(getMain(moduleOp).getBody().front().getOps<LayerOp>());
+  ASSERT_FALSE(layers.empty());
+  for (LayerOp layer : layers) {
+    rewriter.setInsertionPoint(layer);
+    addLayer();
+  }
+  rewriter.setInsertionPointAfter(layers.back());
+  addLayer();
 }
 
 bool splitIntoRotationLayers(ModuleOp moduleOp) {

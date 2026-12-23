@@ -233,9 +233,10 @@ protected:
   ///
   /// After the grouping, each plain merging, each step, and each regrouping,
   /// the function must be in layered normal form with pruned layers and keep
-  /// the outcome distribution. Each step, padded or not, must remove at least
-  /// two π/8 rotations. The layering that the merging and the steps update must
-  /// describe the function. The result must hold the fixed-point layers.
+  /// the outcome distribution. The layering that each call updates must
+  /// describe the function, and the next call starts from it. Each step, padded
+  /// or not, must remove at least two π/8 rotations. The result must hold the
+  /// fixed-point layers.
   ///
   /// \param numSteps Gets the number of steps added.
   static void runMCRStepsChecked(ModuleOp moduleOp,
@@ -256,25 +257,27 @@ protected:
         test::expectSameDistribution(*expected, *actual);
       }
     };
-    ASSERT_TRUE(succeeded(ensureLayeredNormalForm(main, rewriter)));
+    if (main.getBody().front().getOps<LayerOp>().empty()) {
+      groupFixedPointLayers(moduleOp);
+    }
     check();
     MCRMergeOptions unpadded = options;
     unpadded.padded = false;
     auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+    ASSERT_TRUE(succeeded(layering));
     while (true) {
-      ASSERT_TRUE(succeeded(layering));
       LayerReductionCounts reduction;
       ASSERT_TRUE(
           succeeded(mergeWithinLayers(main, *layering, rewriter, reduction)));
+      ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
       check();
       expectExplicitLayering(main, *layering);
       auto step = findMCRMergeStep(*layering, unpadded);
       if (!step) {
-        auto regrouped = regroupLayers(main, rewriter);
-        ASSERT_TRUE(succeeded(regrouped));
-        if (*regrouped) {
+        if (regroupLayers(*layering, rewriter)) {
+          ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
           check();
-          layering = computeRotationLayering(main, LayeringKind::Explicit);
+          expectExplicitLayering(main, *layering);
           continue;
         }
         if (options.padded) {
