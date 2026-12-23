@@ -421,8 +421,10 @@ def SweepWithMCR : Pass<"pbc-mcr-sweep", "mlir::ModuleOp"> {
     `pbc-mcr-merge` uses the same rewrites with another strategy: it applies
     a rewrite only together with the merges that it enables.
 
-    The pass works on the `pbc.layer` operations of a function. It first
-    regroups them into the fixed-point layers of
+    The pass handles layers as `pbc-reduce-layers` does: it reads them from the
+    `pbc.layer` operations of a function, keeps them outside the IR while the
+    rotations lie directly in the function body, and writes them back at the
+    end. It first regroups the rotations into the fixed-point layers of
     `pbc::computeRotationLayering`, the T layers of the paper, and each
     sweep starts on these layers. A sweep moves a cursor over the layers and
     looks for the first window at the cursor (`pbc::findMCRExchange`), in the
@@ -467,9 +469,9 @@ def SweepWithMCR : Pass<"pbc-mcr-sweep", "mlir::ModuleOp"> {
       next triple has the changed list in its middle.
 
     These skips decide only which exchanges a sweep takes. Each window comes
-    from adjacent layers of the IR, so every exchange is exact. Without the
-    merge guard, a StandardMCR sweep on Fig. 6 of the paper moves the second
-    pair away from the first again, and nothing merges.
+    from adjacent layers of the current layering, so every exchange is exact.
+    Without the merge guard, a StandardMCR sweep on Fig. 6 of the paper moves
+    the second pair away from the first again, and nothing merges.
 
     An exchange keeps the number of π/8 rotations, a split keeps it too, and
     each merge of two π/8 rotations removes both. So the pass never adds a
@@ -527,29 +529,34 @@ def SweepWithMCR : Pass<"pbc-mcr-sweep", "mlir::ModuleOp"> {
 
     The input is that of `pbc-mcr-merge`: a function in layered normal form
     (`pbc::verifyLayeredNormalForm`) or a flat function in PBC normal form
-    (`pbc::verifyNormalForm`) that passes `pbc::checkReorderable`, which the
-    pass groups first. Every qubit must end in the function after its
-    measurements, at `qco.sink`, `qco.reset`, or in a register that the
-    program deallocates, as `pbc-absorb-clifford-rotations` defines it.
-    Programs that `qco-to-pbc` converts from QC programs meet this condition.
+    (`pbc::verifyNormalForm`) that passes `pbc::checkReorderable`. Every qubit
+    must end in the function after its measurements, at `qco.sink`,
+    `qco.reset`, or in a register that the program deallocates, as
+    `pbc-absorb-clifford-rotations` defines it. Programs that `qco-to-pbc`
+    converts from QC programs meet this condition.
 
     On success, the result is in layered normal form, and each `pbc.layer`
     holds one fixed-point layer, so `pbc-group-layers` afterwards changes
-    nothing. Each layer acts only on the qubits of its members, also if the
-    input has layers with other qubits and the pass changes no rotation. The
-    number of π/8 rotations does not grow. The pass keeps the measurement
-    outcomes and their probabilities. It does not keep the unitary when it
-    absorbs a Clifford rotation. The number of fixed-point layers can grow.
+    nothing. The pass creates every `pbc.layer` again. Each layer acts only on
+    the qubits of its members, also if the input has layers with other qubits
+    and the pass changes no rotation. The number of π/8 rotations does not
+    grow. The pass keeps the measurement outcomes and their probabilities. It
+    does not keep the unitary when it absorbs a Clifford rotation. The number
+    of fixed-point layers can grow.
 
     The pass fails with a diagnostic and without a change to the function if
     the input checks fail, for example for layers with another operation
     between them. It works in place; only a padding attempt works on a copy.
-    If the Clifford rotation of a split cannot be absorbed, for example
-    because the function returns its qubit, the pass reports the diagnostics
-    of the absorption and fails. The function then keeps its outcome
-    distribution, but it is partially rewritten and not in normal form. If
-    this happens in a padding attempt, the function keeps its state from
-    before the attempt.
+    If the Clifford rotation of a split or a merge cannot be absorbed, for
+    example because the function returns its qubit, the pass reports the
+    diagnostics of the absorption and fails. The function is then flat, without
+    a `pbc.layer`, because a Clifford rotation cannot be in a layer and no
+    other operation may lie between two layers. It is valid and linear and
+    keeps its outcome distribution, but it is partially rewritten and not in
+    normal form: the blocked Clifford rotation remains in it. If this happens
+    in a padding attempt, the function keeps its state from before the attempt,
+    in layered normal form with its fixed-point layers. The pass still
+    transforms the other functions of the module.
 
     The statistics sum over all functions and count only in builds with
     `LLVM_ENABLE_STATS`. `num-skipped-pairs` and `num-skipped-triples` count
@@ -615,11 +622,12 @@ def GroupLayers : Pass<"pbc-group-layers", "mlir::ModuleOp"> {
     partition of the input order can have more layers; the statistics report
     both counts. The pass does not change any rotation.
 
-    The layers are the working representation of the layer optimizations:
-    they merge and move rotations within and between the `pbc.layer`
-    operations in place, and regroup them with the code of this pass
-    (`pbc::regroupLayers`). Consumers such as schedulers, resource estimates,
-    and exports read the same operations.
+    The `pbc.layer` operations hold the layers of a function between passes.
+    The layer optimizations read them, inline them before their first change,
+    keep the layers outside the IR (`pbc::RotationLayering`), and write the
+    fixed-point layers back at their end, as this pass gives them. Consumers
+    such as schedulers, resource estimates, and exports read the same
+    operations.
 
     The input is a function in PBC normal form (`pbc::verifyNormalForm`),
     with or without `pbc.layer`. If its layers already hold the fixed point,
@@ -668,8 +676,8 @@ def InlineLayers : Pass<"pbc-inline-layers", "mlir::ModuleOp"> {
     Replaces every `pbc.layer` with its members, in body order, at the
     position of the layer. The result applies the same unitary. Consumers
     that do not support layers, such as `pbc-to-qco`, need this flat form.
-    `pbc-group-layers` groups the rotations again, and the layer
-    optimizations group flat input before they work on its layers.
+    `pbc-group-layers` groups the rotations again. The layer optimizations also
+    accept flat input and return layers.
   }];
 
   let dependentDialects = ["mlir::pbc::PBCDialect"];

@@ -824,8 +824,9 @@ void expectMCRPassError(ModuleOp moduleOp, std::unique_ptr<Pass> pass,
 void expectMCRAbsorptionFailure(
     ModuleOp moduleOp, unsigned numQubits,
     function_ref<std::unique_ptr<Pass>()> createPass, StringRef options) {
-  OwningOpRef<ModuleOp> valid = buildMeasuredProgram(
-      moduleOp.getContext(), makeTestLetters("XZ"), makeMCRFig6Rotations());
+  OwningOpRef<ModuleOp> valid =
+      buildMeasuredProgram(moduleOp.getContext(), makeTestLetters("XYZ"),
+                           makeMCRIdentityAfterRotation());
   OwningOpRef<ModuleOp> both = moduleOp.clone();
   func::FuncOp other = getMain(*valid).clone();
   other.setName("other");
@@ -834,12 +835,13 @@ void expectMCRAbsorptionFailure(
   EXPECT_TRUE(succeeded(verify(*both)));
   EXPECT_TRUE(succeeded(qco::verifyLinearity(*both)));
 
-  // The other function has the result of a run on it alone.
+  // The other function has the result of a run on it alone, with a layer.
   func::FuncOp transformed = other.clone();
   transformed.setName("main");
   other.erase();
   OwningOpRef<ModuleOp> alone = ModuleOp::create(moduleOp.getLoc());
   alone->push_back(transformed);
+  EXPECT_FALSE(transformed.getBody().front().getOps<LayerOp>().empty());
   expectFixedPointLayers(*alone);
   runMCRPass(*valid, createPass(), options);
   EXPECT_TRUE(areModulesStructurallyEquivalent(*alone, *valid));

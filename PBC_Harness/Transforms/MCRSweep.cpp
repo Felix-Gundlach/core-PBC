@@ -31,16 +31,17 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
-#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -130,25 +131,23 @@ static bool sharesMCRSweepAxis(const RotationLayering& layering,
   });
 }
 
-LogicalResult mlir::pbc::runMCRSweep(func::FuncOp func, MCRRewrite rewrite,
-                                     RewriterBase& rewriter,
+LogicalResult mlir::pbc::runMCRSweep(func::FuncOp func,
+                                     RotationLayering& layering,
+                                     MCRRewrite rewrite, RewriterBase& rewriter,
                                      MCRSweepCounts& counts) {
   assert(rewrite != MCRRewrite::Padded && "a sweep does not pad");
   const bool standard = rewrite == MCRRewrite::Standard;
   // A StandardMCR window spans two layers and an EndpointMCR window three.
   const size_t width = standard ? 2 : 3;
-  // An exchange without a split does not prune, so that the handles of the
-  // other layers stay valid.
-  pruneLayers(func, rewriter);
-  auto layering = computeRotationLayering(func, LayeringKind::Explicit);
-  if (failed(layering)) {
-    return failure();
-  }
+  // An exchange does not remove empty layers, which would separate the layers
+  // of a window.
+  inlineLayers(layering, rewriter);
+  dropEmptyLayers(layering);
   // The levels of the pairs that the merge guard skips. Each names a layer,
   // and moves with it when an exchange adds layers before it.
   SmallVector<unsigned, 2> skipped;
   unsigned level = 0;
-  while (level + width <= layering->layers.size()) {
+  while (level + width <= layering.layers.size()) {
     llvm::erase_if(skipped, [&](unsigned skip) { return skip < level; });
     if (llvm::is_contained(skipped, level)) {
       ++counts.numSkippedPairs;
@@ -156,14 +155,14 @@ LogicalResult mlir::pbc::runMCRSweep(func::FuncOp func, MCRRewrite rewrite,
       continue;
     }
     const std::optional<MCRWindow> exchange =
-        findMCRExchange(*layering, rewrite, level);
+        findMCRExchange(layering, rewrite, level);
     if (!exchange) {
       ++level;
       continue;
     }
-    const size_t numLayersBefore = layering->layers.size();
+    const size_t numLayersBefore = layering.layers.size();
     const auto placement =
-        applyMCRExchange(func, *layering, *exchange, rewriter);
+        applyMCRExchange(func, layering, *exchange, rewriter);
     if (failed(placement)) {
       return failure();
     }
@@ -175,7 +174,7 @@ LogicalResult mlir::pbc::runMCRSweep(func::FuncOp func, MCRRewrite rewrite,
     // which holds its rotations. The layers after the window shift by the
     // layers that the exchange added.
     const auto added =
-        static_cast<unsigned>(layering->layers.size() - numLayersBefore);
+        static_cast<unsigned>(layering.layers.size() - numLayersBefore);
     for (unsigned& skip : skipped) {
       skip = skip == level + 1 ? trailing : skip + added;
     }
@@ -191,7 +190,7 @@ LogicalResult mlir::pbc::runMCRSweep(func::FuncOp func, MCRRewrite rewrite,
     if (standard) {
       // The merge guard protects a merge that the exchange prepared.
       level = trailing;
-      if (sharesMCRSweepAxis(*layering, trailing) &&
+      if (sharesMCRSweepAxis(layering, trailing) &&
           !llvm::is_contained(skipped, trailing + 1)) {
         skipped.push_back(trailing + 1);
       }
@@ -200,7 +199,7 @@ LogicalResult mlir::pbc::runMCRSweep(func::FuncOp func, MCRRewrite rewrite,
       level = trailing - 1;
     }
   }
-  return writeLayers(*layering, rewriter);
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -213,26 +212,30 @@ namespace {
 struct MCRSweepPad {
   /// The layer after which the pads go.
   unsigned layer;
+  /// `M`, the axis of the pads.
+  PauliString axis;
   /// The qubit values between the layer and the next one on which `M` has a
   /// letter other than I.
   SmallVector<Value> qubits;
   /// The letter of `M` on each of `qubits`.
   SmallVector<Pauli> letters;
-  /// The members of the layer that anticommute with `M`.
-  SmallVector<bool> anticommutes;
-  /// The location of the pads, which is that of `a`.
-  Location loc;
+  /// The members of the layer, as indices into the layering: those that
+  /// anticommute with `M`, and then the others.
+  SmallVector<unsigned> members;
+  /// The number of members that anticommute with `M`.
+  size_t numAnticommuting;
 };
 
 } // namespace
 
-/// Decides the pads of the position at layer @p layer of @p layering, whose
-/// next layer has exactly two members.
+/// Decides the pads of the position at layer @p layer of the inlined layering
+/// @p layering. The layer has members, and the next layer has exactly two.
 ///
 /// \returns The pads, or `std::nullopt` if `M` is the identity.
 static std::optional<MCRSweepPad>
 planMCRSweepPad(const RotationLayering& layering, unsigned layer) {
-  const unsigned a = layering.layers[layer].front();
+  ArrayRef<unsigned> members = layering.layers[layer];
+  const unsigned a = members.front();
   const unsigned b = layering.layers[layer + 1][0];
   const unsigned c = layering.layers[layer + 1][1];
   PauliString axis = layering.products[a];
@@ -243,40 +246,53 @@ planMCRSweepPad(const RotationLayering& layering, unsigned layer) {
   }
 
   // The letters of `abc` on the values between the two layers, in order of
-  // first appearance. The layers are consecutive, so a value that leaves
-  // layer ℓ and enters layer ℓ+1 is one value.
-  // Result `i` of a layer continues operand `i`, so a member operand of layer
-  // ℓ leaves it at the result of its index, and a member operand of layer ℓ+1
-  // enters it at the operand of its index.
-  LayerOp first = layering.layerOps[layer];
-  LayerOp second = layering.layerOps[layer + 1];
-  const DenseMap<Value, size_t> firstIndices = first.getQubitIndices();
-  const DenseMap<Value, size_t> secondIndices = second.getQubitIndices();
+  // first appearance. No operation lies between the layers, so a value that
+  // leaves layer ℓ and enters layer ℓ+1 is one value.
   llvm::MapVector<Value, unsigned> slotOf;
   PauliString local;
-  auto addRotation = [&](unsigned index, bool inFirst) {
+  auto addRotation = [&](unsigned index, function_ref<Value(Value)> toGap) {
     PPROp rotation = layering.rotations[index];
     for (auto [operand, letter] :
          llvm::zip_equal(rotation.getQubitsIn(), rotation.getLetters())) {
       if (letter == Pauli::I) {
         continue;
       }
-      Value qubit = inFirst ? first.getQubitsOut()[firstIndices.at(operand)]
-                            : second.getQubitsIn()[secondIndices.at(operand)];
       const auto slot = static_cast<unsigned>(slotOf.size());
-      local.multiply(slotOf.try_emplace(qubit, slot).first->second, letter);
+      local.multiply(slotOf.try_emplace(toGap(operand), slot).first->second,
+                     letter);
     }
   };
-  addRotation(a, /*inFirst=*/true);
-  addRotation(b, /*inFirst=*/false);
-  addRotation(c, /*inFirst=*/false);
+  // An operand of layer ℓ leaves the layer after its last member on the qubit.
+  // Result `i` of a rotation continues operand `i`.
+  SmallPtrSet<Operation*, 16> inLayer;
+  for (const unsigned member : members) {
+    inLayer.insert(layering.rotations[member]);
+  }
+  addRotation(a, [&](Value qubit) {
+    while (true) {
+      OpOperand& use = *qubit.use_begin();
+      if (!inLayer.contains(use.getOwner())) {
+        return qubit;
+      }
+      qubit = use.getOwner()->getResult(use.getOperandNumber());
+    }
+  });
+  // `b` is the first member of layer ℓ+1, so its operands enter the layer. An
+  // operand of `c` enters it directly or through `b`.
+  PPROp first = layering.rotations[b];
+  addRotation(b, [](Value qubit) { return qubit; });
+  addRotation(c, [&](Value qubit) {
+    return qubit.getDefiningOp() == first ? first.getInputForOutput(qubit)
+                                          : qubit;
+  });
 
   MCRSweepPad pad{
       .layer = layer,
+      .axis = std::move(axis),
       .qubits = {},
       .letters = {},
-      .anticommutes = {},
-      .loc = layering.rotations[a]->getLoc(),
+      .members = llvm::to_vector(members),
+      .numAnticommuting = 0,
   };
   for (auto [qubit, slot] : slotOf) {
     const Pauli letter = local.getLetter(slot);
@@ -286,66 +302,98 @@ planMCRSweepPad(const RotationLayering& layering, unsigned layer) {
     }
   }
   assert(!pad.qubits.empty() && "M acts on the qubits of a, b, and c");
-  for (const unsigned member : layering.layers[layer]) {
-    pad.anticommutes.push_back(layering.products[member].anticommutes(axis));
-  }
+  auto* firstCommuting = std::stable_partition(
+      pad.members.begin(), pad.members.end(), [&](unsigned index) {
+        return layering.products[index].anticommutes(pad.axis);
+      });
+  pad.numAnticommuting =
+      static_cast<size_t>(firstCommuting - pad.members.begin());
   return pad;
 }
 
-/// Inserts the pads @p pad after their layer and puts them into a layer of
-/// commuting rotations.
-static void insertMCRSweepPad(const MCRSweepPad& pad, LayerOp layer,
-                              RewriterBase& rewriter) {
+/// Inserts the rotations of @p pad after the last member of its layer and
+/// brings the members into the order of @p pad.
+///
+/// \returns `X` and `Y`.
+static std::array<PPROp, 2> insertMCRSweepPad(const MCRSweepPad& pad,
+                                              const RotationLayering& layering,
+                                              RewriterBase& rewriter) {
+  auto getRotations = [&](ArrayRef<unsigned> indices) {
+    return llvm::map_to_vector(
+        indices, [&](unsigned index) { return layering.rotations[index]; });
+  };
+  const SmallVector<PPROp> members = getRotations(layering.layers[pad.layer]);
   // X = M_{π/8} and then Y = M_{−π/8} on the values between the two layers.
   // The values have one use each, after the layer.
-  rewriter.setInsertionPointAfter(layer);
-  auto x = PPROp::create(rewriter, pad.loc, pad.qubits, pad.letters, Sign::Plus,
+  const Location loc = PPROp(members.front()).getLoc();
+  rewriter.setInsertionPointAfter(members.back());
+  auto x = PPROp::create(rewriter, loc, pad.qubits, pad.letters, Sign::Plus,
                          MCR_PI_8_EXPONENT);
-  auto y = PPROp::create(rewriter, pad.loc, x.getQubitsOut(), pad.letters,
+  auto y = PPROp::create(rewriter, loc, x.getQubitsOut(), pad.letters,
                          Sign::Minus, MCR_PI_8_EXPONENT);
   for (auto [qubit, result] : llvm::zip_equal(pad.qubits, y.getQubitsOut())) {
     rewriter.replaceAllUsesExcept(qubit, result, x);
   }
-
-  // The members that anticommute with M go first, then the others with X
-  // and Y. The members commute, so any split of the layer is valid.
-  const SmallVector<unsigned> partOf =
-      llvm::map_to_vector(pad.anticommutes, [](bool anticommutes) {
-        return anticommutes ? 0U : 1U;
-      });
-  auto parts = splitLayer(layer, partOf, rewriter);
-  assert(succeeded(parts) && "the split names a part for each member");
-  SmallVector<PPROp> members;
-  if (llvm::is_contained(pad.anticommutes, false)) {
-    members = inlineLayer(parts->back(), rewriter);
-  }
-  members.push_back(x);
-  members.push_back(y);
-  [[maybe_unused]] auto padded = groupLayer(members, rewriter);
-  assert(succeeded(padded) && "the members and the pads are contiguous");
+  permuteRotations(members, getRotations(pad.members), rewriter);
+  return {x, y};
 }
 
-FailureOr<size_t> mlir::pbc::padMCRSweepLayers(func::FuncOp func,
-                                               RewriterBase& rewriter) {
-  auto layering = computeRotationLayering(func, LayeringKind::Explicit);
-  if (failed(layering)) {
-    return failure();
-  }
-  SmallVector<MCRSweepPad> pads;
-  for (unsigned layer = 0; layer + 1 < layering->layers.size(); ++layer) {
-    if (layering->layers[layer + 1].size() != 2) {
+size_t mlir::pbc::padMCRSweepLayers(RotationLayering& layering,
+                                    RewriterBase& rewriter) {
+  inlineLayers(layering, rewriter);
+  SmallVector<MCRSweepPad, 0> pads;
+  for (unsigned layer = 0; layer + 1 < layering.layers.size(); ++layer) {
+    if (layering.layers[layer].empty() ||
+        layering.layers[layer + 1].size() != 2) {
       continue;
     }
-    if (auto pad = planMCRSweepPad(*layering, layer)) {
+    if (auto pad = planMCRSweepPad(layering, layer)) {
       pads.push_back(std::move(*pad));
     }
   }
   // From the last position to the first: the pads of a position rewire the
-  // values after its layer, which a later position can also use. Each
-  // position replaces only its own layer.
-  for (const MCRSweepPad& pad : llvm::reverse(pads)) {
-    insertMCRSweepPad(pad, layering->layerOps[pad.layer], rewriter);
+  // values after its layer, which a later position can also use.
+  SmallVector<std::array<PPROp, 2>> inserted(pads.size());
+  for (size_t i = pads.size(); i-- > 0;) {
+    inserted[i] = insertMCRSweepPad(pads[i], layering, rewriter);
   }
+
+  RotationLayering padded;
+  padded.numWires = layering.numWires;
+  auto addRotation = [&](PPROp rotation, const PauliString& product) {
+    padded.layers.back().push_back(
+        static_cast<unsigned>(padded.rotations.size()));
+    padded.layerOf.push_back(static_cast<unsigned>(padded.layers.size() - 1));
+    padded.rotations.push_back(rotation);
+    padded.products.push_back(product);
+  };
+  auto addMembers = [&](ArrayRef<unsigned> members) {
+    for (const unsigned index : members) {
+      addRotation(layering.rotations[index], layering.products[index]);
+    }
+  };
+  size_t next = 0;
+  for (auto [number, layer] : llvm::enumerate(layering.layers)) {
+    padded.layers.emplace_back();
+    if (next == pads.size() || pads[next].layer != number) {
+      addMembers(layer);
+      continue;
+    }
+    // The members that anticommute with M are a layer, if there are any. The
+    // others form a layer with X and Y.
+    const MCRSweepPad& pad = pads[next];
+    ArrayRef<unsigned> members = pad.members;
+    if (pad.numAnticommuting > 0) {
+      addMembers(members.take_front(pad.numAnticommuting));
+      padded.layers.emplace_back();
+    }
+    addMembers(members.drop_front(pad.numAnticommuting));
+    for (PPROp rotation : inserted[next]) {
+      addRotation(rotation, pad.axis);
+    }
+    ++next;
+  }
+  layering = std::move(padded);
   return pads.size();
 }
 
@@ -353,15 +401,9 @@ FailureOr<size_t> mlir::pbc::padMCRSweepLayers(func::FuncOp func,
 // Schedule
 //===----------------------------------------------------------------------===//
 
-/// Returns the number of rotations of @p func.
-static size_t countMCRSweepRotations(func::FuncOp func) {
-  size_t count = 0;
-  func.walk([&](PPROp) { ++count; });
-  return count;
-}
-
 /// Runs @p numSweeps sweeps that alternate between the two rewrites, starting
-/// with @p first, and merges to the fixed point after each.
+/// with @p first, and merges to the fixed point after each. Updates
+/// @p layering.
 ///
 /// From the third sweep on, the sequence stops after two sweeps in a row
 /// without an exchange. From the second sweep on, each sweep starts on the
@@ -374,7 +416,8 @@ static size_t countMCRSweepRotations(func::FuncOp func) {
 ///                    sweeps if the function has at least this many
 ///                    rotations then. The padded schedule uses this.
 static LogicalResult
-runMCRSweepSequence(func::FuncOp func, MCRRewrite first, unsigned numSweeps,
+runMCRSweepSequence(func::FuncOp func, RotationLayering& layering,
+                    MCRRewrite first, unsigned numSweeps,
                     std::optional<size_t> roundTarget, RewriterBase& rewriter,
                     MCRSweepCounts& counts, LayerReductionCounts& reduction) {
   const MCRRewrite second = first == MCRRewrite::Endpoint
@@ -384,19 +427,16 @@ runMCRSweepSequence(func::FuncOp func, MCRRewrite first, unsigned numSweeps,
   for (unsigned sweep = 0; sweep < numSweeps; ++sweep) {
     const size_t exchangesBefore =
         counts.numStandardExchanges + counts.numEndpointExchanges;
-    if (failed(runMCRSweep(func, sweep % 2 == 0 ? first : second, rewriter,
-                           counts))) {
+    if (failed(runMCRSweep(func, layering, sweep % 2 == 0 ? first : second,
+                           rewriter, counts))) {
       return failure();
     }
     ++counts.numSweeps;
-    auto layering = computeRotationLayering(func, LayeringKind::Explicit);
-    if (failed(layering) ||
-        failed(mergeToFixedPoint(func, *layering, rewriter, reduction)) ||
-        failed(writeLayers(*layering, rewriter))) {
+    if (failed(mergeToFixedPoint(func, layering, rewriter, reduction))) {
       return failure();
     }
     if (sweep == 1 && roundTarget &&
-        countMCRSweepRotations(func) >= *roundTarget) {
+        layering.rotations.size() >= *roundTarget) {
       break;
     }
     const bool quiet =
@@ -430,26 +470,22 @@ mlir::pbc::sweepWithMCR(func::FuncOp func, const MCRSweepOptions& options) {
   if (func.isDeclaration()) {
     return counts;
   }
-  // Check the input before any change, because there is no copy to restore,
-  // and group a flat function.
+  // Check the input before any change, because there is no copy to restore.
   IRRewriter rewriter(func.getContext());
-  auto layering = beginLayerOptimization(func, rewriter, counts);
-  if (failed(layering) || failed(writeLayers(*layering, rewriter))) {
+  auto input = beginLayerOptimization(func, rewriter, counts);
+  if (failed(input)) {
     return failure();
   }
+  RotationLayering layering = std::move(*input);
   // Each sweep starts on the T layers.
-  auto regrouped = regroupLayers(func, rewriter);
-  if (failed(regrouped)) {
-    return failure();
-  }
-  counts.numRegroups += *regrouped ? 1 : 0;
+  counts.numRegroups += regroupLayers(layering, rewriter) ? 1 : 0;
 
   // The schedule: EndpointMCR, then `rounds` times StandardMCR and
   // EndpointMCR. It leaves the fixed-point layers.
   auto runSchedule = [&]() -> LogicalResult {
     LayerReductionCounts reduction;
     if (failed(runMCRSweepSequence(
-            func, MCRRewrite::Endpoint, (2 * options.rounds) + 1,
+            func, layering, MCRRewrite::Endpoint, (2 * options.rounds) + 1,
             /*roundTarget=*/std::nullopt, rewriter, counts, reduction))) {
       return failure();
     }
@@ -468,7 +504,7 @@ mlir::pbc::sweepWithMCR(func::FuncOp func, const MCRSweepOptions& options) {
   // many rotations as the padded program has, the authors' later rounds
   // repeat it exactly, so the padded schedule ends after it.
   for (unsigned attempt = 0; attempt < options.paddingAttempts; ++attempt) {
-    const size_t numRotations = countMCRSweepRotations(func);
+    const size_t numRotations = layering.rotations.size();
     if (numRotations <= 1) {
       break;
     }
@@ -478,29 +514,37 @@ mlir::pbc::sweepWithMCR(func::FuncOp func, const MCRSweepOptions& options) {
         func, [&](func::FuncOp copy) -> FailureOr<bool> {
           IRRewriter copyRewriter(copy.getContext());
           MCRSweepCounts trial;
-          auto pads = padMCRSweepLayers(copy, copyRewriter);
-          if (failed(pads)) {
-            return failure();
-          }
-          trial.numPads = *pads;
+          // The schedule inlined the layers, so the copy has the rotations of
+          // the function in the same order in its body.
+          RotationLayering padded = layering;
+          padded.rotations =
+              llvm::to_vector(copy.getBody().front().getOps<PPROp>());
+          trial.numPads = padMCRSweepLayers(padded, copyRewriter);
           LayerReductionCounts reduction;
-          if (failed(runMCRSweepSequence(
-                  copy, MCRRewrite::Standard, 2 * std::max(options.rounds, 1U),
-                  /*roundTarget=*/countMCRSweepRotations(copy), copyRewriter,
-                  trial, reduction))) {
+          if (failed(
+                  runMCRSweepSequence(copy, padded, MCRRewrite::Standard,
+                                      2 * std::max(options.rounds, 1U),
+                                      /*roundTarget=*/padded.rotations.size(),
+                                      copyRewriter, trial, reduction))) {
             return failure();
           }
           trial.numMerges = reduction.numMerges;
           trial.numRegroups = reduction.numRegroups;
-          numTrialRotations = countMCRSweepRotations(copy);
+          numTrialRotations = padded.rotations.size();
           // A trial with as many rotations as the function replaces it.
           if (numTrialRotations > numRotations) {
             return false;
           }
           addMCRSweepCounts(counts, trial);
+          layering = std::move(padded);
           return true;
         });
     if (failed(kept)) {
+      // The attempt did not change the function or its layering, which holds
+      // the fixed point that the schedule left.
+      [[maybe_unused]] const LogicalResult written =
+          writeLayers(layering, rewriter);
+      assert(succeeded(written) && "the layering describes the function");
       return failure();
     }
     if (!*kept) {
@@ -517,9 +561,7 @@ mlir::pbc::sweepWithMCR(func::FuncOp func, const MCRSweepOptions& options) {
     }
   }
 
-  layering = computeRotationLayering(func, LayeringKind::Explicit);
-  if (failed(layering) ||
-      failed(endLayerOptimization(func, *layering, rewriter, counts))) {
+  if (failed(endLayerOptimization(func, layering, rewriter, counts))) {
     return failure();
   }
   return counts;

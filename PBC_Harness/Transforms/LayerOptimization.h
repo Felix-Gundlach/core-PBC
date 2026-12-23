@@ -94,8 +94,7 @@ beginLayerOptimization(func::FuncOp func, RewriterBase& rewriter,
 /// \param layering The layering of @p func, with its fixed-point layers.
 /// \param rewriter The rewriter that makes and reports every change.
 /// \param counts Receives the counts of the output.
-/// \returns Failure, with a diagnostic, if `writeLayers` fails, which means
-/// that
+/// \returns Failure, with a diagnostic, if `writeLayers` fails, because
 ///          @p layering does not describe @p func.
 [[nodiscard]] LogicalResult
 endLayerOptimization(func::FuncOp func, RotationLayering& layering,

@@ -60,8 +60,8 @@ namespace mlir::pbc {
 ///
 /// Layered normal form is the contract between the passes that work on the
 /// layers of a function: `pbc-group-layers` produces it, and the layer
-/// optimizations change the layers in place and keep it. A function body is in
-/// layered normal form if:
+/// optimizations accept it and return it. A function body is in layered normal
+/// form if:
 ///
 /// 1. it is in PBC normal form (`verifyNormalForm`);
 /// 2. every `pbc.ppr` is a member of a `pbc.layer` directly in the body;
@@ -71,9 +71,9 @@ namespace mlir::pbc {
 ///
 /// The layers need not be the fewest layers of the rotations, which
 /// `pbc::computeRotationLayering` computes. Because no other operation lies
-/// between two layers, inlining the layers makes all rotations contiguous,
-/// and a pass can split a layer and move rotations between neighbouring
-/// layers without moving other operations.
+/// between two layers, inlining the layers makes all rotations contiguous.
+/// A pass can then exchange rotations that commute without moving other
+/// operations.
 ///
 /// Reports the first violation as a diagnostic and does not change the IR:
 /// the diagnostics of `verifyNormalForm`, an error on the first rotation

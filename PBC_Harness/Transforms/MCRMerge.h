@@ -188,9 +188,8 @@ findMCRMergeStep(const RotationLayering& layering,
 /// number of layers can grow by up to two, or by up to three for a padded step.
 ///
 /// \param func A function as for `applyMCRWindow`.
-/// \param layering The layering of @p func, as for `applyMCRWindow`. On
-/// success,
-///                 it is the inlined layering of the changed function.
+/// \param layering The layering of @p func, as for `applyMCRWindow`. It is the
+///                 inlined layering of the changed function on success.
 /// \param step A step that `matchMCRMergeStep` or `findMCRMergeStep`
 ///             returned for @p layering.
 /// \param rewriter The rewriter that makes and reports every change.

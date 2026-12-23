@@ -25,6 +25,10 @@
 /// a sweep and skips some windows after an exchange. The description of
 /// `pbc-mcr-sweep` in `Transforms/Passes.td` defines these skips.
 ///
+/// The rotations lie directly in the function body during the schedule, and one
+/// `RotationLayering` holds the T layers from the first sweep to the last
+/// merge.
+///
 /// An option adds the authors' identity padding between runs of the schedule
 /// (`full_optimization` and `attempt_mcr_retry`): on a copy, it inserts
 /// identities `M_{−π/8}·M_{π/8}` that can let StandardMCR exchange where it
@@ -131,9 +135,8 @@ struct MCRExchangePlacement {
 /// remainder stays separate. Layers without members stay.
 ///
 /// \param func A function as for `applyMCRWindow`.
-/// \param layering The layering of @p func, as for `applyMCRWindow`. On
-/// success,
-///                 it is the inlined layering of the changed function.
+/// \param layering The layering of @p func, as for `applyMCRWindow`. It is the
+///                 inlined layering of the changed function on success.
 /// \param step A window that `matchMCRExchange` or `findMCRExchange` returned
 ///             for @p layering.
 /// \param rewriter The rewriter that makes and reports every change.
@@ -145,53 +148,56 @@ struct MCRExchangePlacement {
 applyMCRExchange(func::FuncOp func, RotationLayering& layering,
                  const MCRWindow& step, RewriterBase& rewriter);
 
-/// Runs one sweep of @p rewrite over the layers of @p func.
+/// Runs one sweep of @p rewrite over the layers of @p func and updates
+/// @p layering.
 ///
 /// The description of `pbc-mcr-sweep` in `Transforms/Passes.td` defines the
 /// sweep: the windows that it visits, the exchange that it takes at each, and
-/// the windows that it skips after an exchange. The sweep first removes the
-/// empty layers and the wires on which no member acts (`pruneLayers`), also
-/// if no exchange follows. Then it computes the explicit layering once, and
-/// each exchange updates it. The sweep does not merge; equal axes can share a
-/// layer afterwards.
+/// the windows that it skips after an exchange. The sweep first inlines the
+/// layers and removes the empty ones, also if no exchange follows. It does not
+/// merge; equal axes can share a layer afterwards.
 ///
-/// The sweep works on the explicit layers. The schedule calls it on the
+/// The sweep works on the given layers. The schedule calls it on the
 /// fixed-point layers, the T layers of the paper, except for the first sweep
 /// after padding, which runs on the padded layers.
 ///
 /// \param func A function in layered normal form
-///             (`pbc::verifyLayeredNormalForm`).
+///             (`pbc::verifyLayeredNormalForm`), or its form with inlined
+///             layers.
+/// \param layering The layering of @p func in one of the two states of
+///                 `RotationLayering`. On success, it is the inlined layering
+///                 of the changed function.
 /// \param rewrite `MCRRewrite::Standard` or `MCRRewrite::Endpoint`.
 /// \param rewriter The rewriter that makes and reports every change.
 /// \param counts Gets the exchanges, splits, and skips of the sweep added.
 ///               The other counts do not change.
 /// \returns Failure, with a diagnostic and after a partial rewrite, if the
 ///          Clifford rotation of a split cannot be absorbed
-///          (`applyMCRExchange`).
-[[nodiscard]] LogicalResult runMCRSweep(func::FuncOp func, MCRRewrite rewrite,
-                                        RewriterBase& rewriter,
-                                        MCRSweepCounts& counts);
+///          (`applyMCRExchange`). The layering is then not valid, and the
+///          function has no `pbc.layer`.
+[[nodiscard]] LogicalResult
+runMCRSweep(func::FuncOp func, RotationLayering& layering, MCRRewrite rewrite,
+            RewriterBase& rewriter, MCRSweepCounts& counts);
 
-/// Inserts the identities of one padding attempt into the layers of @p func.
+/// Inserts the identities of one padding attempt into the layers of
+/// @p layering and updates the layering.
 ///
 /// The description of `pbc-mcr-sweep` in `Transforms/Passes.td` defines the
-/// positions and the pads. The function reads the explicit layering once and
-/// pads every position. For layer ℓ whose next layer has exactly two members
-/// `b` and `c`, it inserts `X = M_{π/8}` and then `Y = M_{−π/8}`, where `M` is
-/// the unsigned axis of `abc` and `a` is the first member of layer ℓ. It
-/// skips a position where `M` is the identity. Layer ℓ splits into its
-/// members that anticommute with `M` and a layer with its other members, `X`,
-/// and `Y`. The result applies the same unitary, including global phase, and
-/// is in layered normal form, but its layers are not the fixed point.
+/// positions and the pads. The function decides all pads on the given layers,
+/// and then pads every position. For layer ℓ whose next layer has exactly two
+/// members `b` and `c`, it inserts `X = M_{π/8}` and then `Y = M_{−π/8}`, where
+/// `M` is the unsigned axis of `abc` and `a` is the first member of layer ℓ. It
+/// skips a position where `M` is the identity or layer ℓ is empty. Layer ℓ
+/// splits into its members that anticommute with `M` and a layer with its other
+/// members, `X`, and `Y`. The result applies the same unitary, including global
+/// phase, but its layers are not the fixed point. Empty layers stay.
 ///
-/// \param func A function in layered normal form
-///             (`pbc::verifyLayeredNormalForm`). The schedule calls it on the
-///             fixed-point layers.
+/// \param layering A layering in one of the two states of `RotationLayering`,
+///                 which is inlined afterwards. The schedule calls the function
+///                 on the fixed-point layers.
 /// \param rewriter The rewriter that makes and reports every change.
-/// \returns The number of identities inserted, or failure, with a diagnostic
-///          and without a change, if `computeRotationLayering` fails.
-[[nodiscard]] FailureOr<size_t> padMCRSweepLayers(func::FuncOp func,
-                                                  RewriterBase& rewriter);
+/// \returns The number of identities inserted.
+size_t padMCRSweepLayers(RotationLayering& layering, RewriterBase& rewriter);
 
 /// Lowers the number of π/8 rotations of @p func with the sweep schedule of
 /// the MCR compiler, as `pbc-mcr-sweep` does.
@@ -200,15 +206,16 @@ applyMCRExchange(func::FuncOp func, RotationLayering& layering,
 /// schedule, its input, and its failures. A function without rotations does
 /// not change.
 ///
-/// \param func The function, which the call changes in place. A flat
-///             function is grouped first.
+/// \param func The function, which the call changes in place. On success, its
+///             `pbc.layer` operations hold the fixed-point layers.
 /// \param options The schedule.
 /// \returns The counts of the result, to which a discarded padding attempt
 ///          adds only `numPaddingAttempts`. Failure with a diagnostic if an
 ///          input check fails, and then @p func does not change, or if an
-///          absorption fails. Then @p func is partially rewritten, except if
-///          the absorption fails in a padding attempt: @p func then keeps its
-///          state from before the attempt.
+///          absorption fails. Then @p func is partially rewritten and has no
+///          `pbc.layer`, except if the absorption fails in a padding attempt:
+///          @p func then has the rotations from before the attempt in their
+///          fixed-point layers.
 [[nodiscard]] FailureOr<MCRSweepCounts>
 sweepWithMCR(func::FuncOp func, const MCRSweepOptions& options = {});
 

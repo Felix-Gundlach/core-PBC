@@ -338,18 +338,20 @@ TEST_F(MCRSweepTest, StandardSweepGuardsMergeOfFig6) {
   func::FuncOp main = getMain(*moduleOp);
   IRRewriter rewriter(&context);
 
+  auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+  ASSERT_TRUE(succeeded(layering));
   MCRSweepCounts counts;
-  ASSERT_TRUE(
-      succeeded(runMCRSweep(main, MCRRewrite::Standard, rewriter, counts)));
+  ASSERT_TRUE(succeeded(
+      runMCRSweep(main, *layering, MCRRewrite::Standard, rewriter, counts)));
   EXPECT_EQ(counts.numStandardExchanges, 1U);
   EXPECT_EQ(counts.numSkippedPairs, 1U);
   EXPECT_EQ(counts.numSplits, 0U);
+  ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
+  expectExplicitLayering(main, *layering);
   expectMCRSweptLayers(*moduleOp, *expected);
   EXPECT_EQ(countPi8Rotations(*moduleOp), 8U);
 
   LayerReductionCounts reduction;
-  auto layering = computeRotationLayering(main, LayeringKind::Explicit);
-  ASSERT_TRUE(succeeded(layering));
   ASSERT_TRUE(
       succeeded(mergeToFixedPoint(main, *layering, rewriter, reduction)));
   ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
@@ -394,19 +396,21 @@ TEST_F(MCRSweepTest, SkipsWindowAfterSeparateRemainder) {
     func::FuncOp main = getMain(*moduleOp);
     IRRewriter rewriter(&context);
 
+    auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+    ASSERT_TRUE(succeeded(layering));
     MCRSweepCounts counts;
-    ASSERT_TRUE(
-        succeeded(runMCRSweep(main, testCase.rewrite, rewriter, counts)));
+    ASSERT_TRUE(succeeded(
+        runMCRSweep(main, *layering, testCase.rewrite, rewriter, counts)));
     const bool standard = testCase.rewrite == MCRRewrite::Standard;
     EXPECT_EQ(counts.numStandardExchanges, standard ? 1U : 0U);
     EXPECT_EQ(counts.numEndpointExchanges, standard ? 0U : 1U);
     EXPECT_EQ(counts.numSkippedPairs, standard ? 1U : 0U);
     EXPECT_EQ(counts.numSkippedTriples, standard ? 0U : 1U);
+    ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
+    expectExplicitLayering(main, *layering);
     expectMCRSweptLayers(*moduleOp, *expected);
 
     // The skipped window satisfies the relation.
-    auto layering = computeRotationLayering(main, LayeringKind::Explicit);
-    ASSERT_TRUE(succeeded(layering));
     EXPECT_TRUE(
         findMCRExchange(*layering, testCase.rewrite, testCase.skippedLevel));
   }
@@ -440,12 +444,60 @@ TEST_F(MCRSweepTest, ExchangesMatchTheLayersOfTheIR) {
   }
 }
 
+// The steps of the schedule on the random programs, each on the layering that
+// the step before it updated: an EndpointMCR sweep, the merging, padding, a
+// StandardMCR sweep on the padded layers, and the merging. After each step, the
+// layering must describe the layers of the IR, which a later step relies on.
+TEST_F(MCRSweepTest, ScheduleStepsUpdateLayering) {
+  size_t numPads = 0;
+  for (uint32_t seed = 0; seed < NUM_MCR_RANDOM_PROGRAMS; ++seed) {
+    SCOPED_TRACE(testing::Message() << "seed " << seed);
+    const TestProgram program = makeRandomMCRProgram(seed);
+    auto moduleOp =
+        buildMeasuredProgram(&context, program.measured, program.rotations);
+    auto expected = test::simulateOutcomes(*moduleOp);
+    ASSERT_TRUE(expected);
+    groupFixedPointLayers(*moduleOp);
+    func::FuncOp main = getMain(*moduleOp);
+    IRRewriter rewriter(&context);
+    auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+    ASSERT_TRUE(succeeded(layering));
+    auto check = [&](StringRef step) {
+      SCOPED_TRACE(step.str());
+      ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
+      expectExplicitLayering(main, *layering);
+      expectMCRSweptLayers(*moduleOp, *expected);
+    };
+
+    MCRSweepCounts counts;
+    LayerReductionCounts reduction;
+    ASSERT_TRUE(succeeded(
+        runMCRSweep(main, *layering, MCRRewrite::Endpoint, rewriter, counts)));
+    check("EndpointMCR sweep");
+    ASSERT_TRUE(
+        succeeded(mergeToFixedPoint(main, *layering, rewriter, reduction)));
+    check("merging");
+    const size_t numRotations = layering->rotations.size();
+    const size_t pads = padMCRSweepLayers(*layering, rewriter);
+    EXPECT_EQ(layering->rotations.size(), numRotations + (2 * pads));
+    numPads += pads;
+    check("padding");
+    ASSERT_TRUE(succeeded(
+        runMCRSweep(main, *layering, MCRRewrite::Standard, rewriter, counts)));
+    check("StandardMCR sweep");
+    ASSERT_TRUE(
+        succeeded(mergeToFixedPoint(main, *layering, rewriter, reduction)));
+    check("merging after padding");
+  }
+  EXPECT_GT(numPads, 0U);
+}
+
 // Layers can have wires on which no member acts, here one in every layer. An
-// exchange without a split leaves the wires of the layers outside its window
-// alone and still updates the layering. A sweep removes the wires of all
-// layers, also if it takes no exchange, and gives the result of the program
-// without them.
-TEST_F(MCRSweepTest, SweepRemovesIdleWires) {
+// exchange without a split still updates the layering, and the layers that are
+// written afterwards act only on the qubits of their members. A sweep gives the
+// result of the program without the wires, also if it takes no exchange, and
+// also with an empty layer at both ends and between every two layers.
+TEST_F(MCRSweepTest, SweepRemovesIdleWiresAndEmptyLayers) {
   struct IdleWireCase {
     const char* name;
     SmallVector<TestRotation> rotations;
@@ -495,17 +547,29 @@ TEST_F(MCRSweepTest, SweepRemovesIdleWires) {
           applyMCRExchange(singleMain, *layering, *exchange, rewriter)));
       ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
       expectExplicitLayering(singleMain, *layering);
-      EXPECT_TRUE(succeeded(verifyLayeredNormalForm(*single)));
+      expectMCRSweptLayers(*single, *expected);
     }
 
-    for (ModuleOp moduleOp : {*idle, *plain}) {
+    OwningOpRef<ModuleOp> empty = idle->clone();
+    for (size_t position =
+             llvm::range_size(getMain(*idle).getOps<LayerOp>()) + 1;
+         position-- > 0;) {
+      addEmptyLayer(*empty, position);
+    }
+    for (ModuleOp moduleOp : {*empty, *idle, *plain}) {
+      func::FuncOp main = getMain(moduleOp);
+      auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+      ASSERT_TRUE(succeeded(layering));
       MCRSweepCounts counts;
-      ASSERT_TRUE(succeeded(runMCRSweep(getMain(moduleOp), MCRRewrite::Standard,
+      ASSERT_TRUE(succeeded(runMCRSweep(main, *layering, MCRRewrite::Standard,
                                         rewriter, counts)));
       EXPECT_EQ(counts.numStandardExchanges, testCase.numExchanges);
+      ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
+      expectExplicitLayering(main, *layering);
       expectMCRSweptLayers(moduleOp, *expected);
     }
     EXPECT_TRUE(areModulesStructurallyEquivalent(*idle, *plain));
+    EXPECT_TRUE(areModulesStructurallyEquivalent(*empty, *plain));
   }
 }
 
@@ -598,14 +662,16 @@ TEST_F(MCRSweepTest, RejectsUnsupportedInputWithoutChange) {
 // sweep exchanges directly, and the merging skips the sums that it cannot
 // absorb. The StandardMCR sweep then splits the first XY, whose Clifford
 // rotation cannot be absorbed, so the pass fails with the error of the
-// absorption on it.
+// absorption on it. The function is then flat, and the pass still transforms
+// the other functions.
 TEST_F(MCRSweepTest, FailsWhenSplitCannotBeAbsorbed) {
   SmallVector<TestRotation> rotations = makeMCRFig6Rotations();
   rotations[2].name = "offending";
   rotations[3] = invertTestRotation(rotations[3]);
   auto moduleOp = buildUnitaryProgram(&context, 2, rotations);
   ASSERT_TRUE(succeeded(verifyNormalForm(*moduleOp)));
-  expectMCRPassError(*moduleOp, createSweepWithMCR(), "");
+  expectMCRAbsorptionFailure(
+      *moduleOp, 2, [] { return createSweepWithMCR(); }, "");
 }
 
 //===----------------------------------------------------------------------===//
@@ -615,8 +681,9 @@ TEST_F(MCRSweepTest, FailsWhenSplitCannotBeAbsorbed) {
 // `padMCRSweepLayers` pads a position whose first member `a` does not
 // anticommute with both members of the next layer, as the authors' code
 // does. The pads go into a layer without the members that anticommute with
-// their axis, and the padded function keeps the outcome distribution. The
-// pass with padding keeps it too.
+// their axis, and the padded function keeps the outcome distribution. An empty
+// layer before two members is no position. The pass with padding keeps the
+// distribution too.
 TEST_F(MCRSweepTest, PadsPositionWithUnpairedFirstMember) {
   const SmallVector<Pauli> measured = makeTestLetters("XZ");
   auto moduleOp = buildMeasuredProgram(&context, measured,
@@ -624,18 +691,27 @@ TEST_F(MCRSweepTest, PadsPositionWithUnpairedFirstMember) {
   auto expected = test::simulateOutcomes(*moduleOp);
   ASSERT_TRUE(expected);
   groupFixedPointLayers(*moduleOp);
-  func::FuncOp main = getMain(*moduleOp);
+  OwningOpRef<ModuleOp> withEmpty = moduleOp->clone();
+  addEmptyLayer(*withEmpty, 0);
   IRRewriter rewriter(&context);
-  auto pads = padMCRSweepLayers(main, rewriter);
-  ASSERT_TRUE(succeeded(pads));
-  EXPECT_EQ(*pads, 1U);
-  expectMCRSweptLayers(*moduleOp, *expected);
-  auto layering = computeRotationLayering(main, LayeringKind::Explicit);
-  ASSERT_TRUE(succeeded(layering));
-  const SmallVector<size_t> sizes = llvm::map_to_vector(
-      layering->layers, [](const auto& layer) { return layer.size(); });
-  EXPECT_EQ(sizes, (SmallVector<size_t>{1, 3, 2}));
-  EXPECT_EQ(countPi8Rotations(*moduleOp), 6U);
+  for (const auto& [input, sizes] : {
+           std::pair{*moduleOp, SmallVector<size_t>{1, 3, 2}},
+           std::pair{*withEmpty, SmallVector<size_t>{0, 1, 3, 2}},
+       }) {
+    func::FuncOp main = getMain(input);
+    auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+    ASSERT_TRUE(succeeded(layering));
+    EXPECT_EQ(padMCRSweepLayers(*layering, rewriter), 1U);
+    EXPECT_EQ(llvm::map_to_vector(
+                  layering->layers,
+                  [](const auto& layer) -> size_t { return layer.size(); }),
+              sizes);
+    dropEmptyLayers(*layering);
+    ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
+    expectExplicitLayering(main, *layering);
+    expectMCRSweptLayers(input, *expected);
+    EXPECT_EQ(countPi8Rotations(input), 6U);
+  }
 
   auto padded = buildMeasuredProgram(&context, measured,
                                      makeMCRUnpairedPaddingRotations());
@@ -669,6 +745,27 @@ TEST_F(MCRSweepTest, PaddingLowersProgramWithoutWindow) {
       buildMeasuredProgram(&context, measured, makeMCRSweepPaddingRotations());
   runMCRSweepPass(*pass, "padding-attempts=3");
   EXPECT_LT(countPi8Rotations(*pass), 6U);
+}
+
+// A program that returns its qubits and in which only a padding attempt splits
+// a rotation, so its Clifford rotation cannot be absorbed. The pass fails, but
+// leaves the result of the pass without padding, with its layers.
+TEST_F(MCRSweepTest, FailureInPaddingAttemptKeepsFunction) {
+  SmallVector<TestRotation> rotations = {
+      makeTestRotation("ZII"),
+      makeTestRotation("IXI", Sign::Minus),
+      makeTestRotation("YXI"),
+      makeTestRotation("YIZ"),
+  };
+  for (TestRotation& rotation : rotations) {
+    rotation.name = "offending";
+  }
+  auto padded = buildUnitaryProgram(&context, 3, rotations);
+  OwningOpRef<ModuleOp> plain = padded->clone();
+  ASSERT_TRUE(succeeded(sweepWithMCR(getMain(*plain), makeMCRSweepOptions(3))));
+  expectFixedPointLayers(*plain);
+  expectMCRPassError(*padded, createSweepWithMCR(), "padding-attempts=1");
+  EXPECT_TRUE(areModulesStructurallyEquivalent(*padded, *plain));
 }
 
 // On the random programs, padding never leaves more rotations than the pass
