@@ -420,6 +420,71 @@ TEST_F(MCRMergeTest, SplitCliffordRotationStopsScan) {
   EXPECT_GE(counts->numSplits, 1U);
 }
 
+// A scan stops at the first rotation that anticommutes with its axis, also at
+// another member of a window layer. Otherwise, it takes the nearest rotation
+// with its axis, which must be a π/8 rotation. In each case, only a scan from C
+// or A could find a partner.
+TEST_F(MCRMergeTest, ScanFindsNearestPartner) {
+  struct ScanCase {
+    const char* name;
+    SmallVector<TestRotation> rotations;
+    std::array<unsigned, 4> window;
+    std::optional<unsigned> partner;
+  };
+  const TestRotation a = makeTestRotation("XXI");
+  const TestRotation b = makeTestRotation("YYI");
+  const TestRotation c = makeTestRotation("XYI");
+  const TestRotation d = makeTestRotation("YXI");
+  const TestRotation finerC =
+      makeTestRotation("XYI", Sign::Plus, /*exponent=*/4);
+  const SmallVector<ScanCase> cases = {
+      {
+          .name = "one candidate",
+          .rotations = {c, a, b, c, d},
+          .window = {1, 2, 3, 4},
+          .partner = 0,
+      },
+      {
+          .name = "two candidates in one layer",
+          .rotations = {c, c, a, b, c, d},
+          .window = {2, 3, 4, 5},
+          .partner = 1,
+      },
+      {
+          .name = "π/16 rotation with the same axis",
+          .rotations = {finerC, a, b, c, d},
+          .window = {1, 2, 3, 4},
+          .partner = std::nullopt,
+      },
+      {
+          .name = "blocked in the first window layer",
+          .rotations = {c, a, b, makeTestRotation("XXZ"), c, d},
+          .window = {1, 2, 4, 5},
+          .partner = std::nullopt,
+      },
+      {
+          .name = "blocked in the second window layer",
+          .rotations = {a, b, c, d, makeTestRotation("XYZ"), a},
+          .window = {0, 1, 2, 3},
+          .partner = std::nullopt,
+      },
+  };
+  for (const ScanCase& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    auto moduleOp = buildMeasuredProgram(&context, makeTestLetters("XYZ"),
+                                         testCase.rotations);
+    auto layering = computeRotationLayering(getMain(*moduleOp));
+    ASSERT_TRUE(succeeded(layering));
+    const auto step =
+        matchMCRMergeStep(*layering, MCRRewrite::Standard, testCase.window);
+    ASSERT_EQ(step.has_value(), testCase.partner.has_value());
+    if (step) {
+      ASSERT_EQ(step->merges.size(), 1U);
+      EXPECT_EQ(step->merges.front().second, *testCase.partner);
+    }
+  }
+}
+
 // Windows that satisfy the relation but enable no merge: neither rewrite
 // applies, and the pass only groups the program.
 TEST_F(MCRMergeTest, KeepsProgramWithoutEnabledMerge) {

@@ -204,20 +204,19 @@ and `YII`): 8 → 6. The reverse program has the fixed-point layers
    rotations, 3 for `X`, and 4 for `Y`. The step derives the side from the
    layers: the pad goes before the window if the first two window rotations are
    in different layers. Changing `window` to a `SmallVector` would touch every
-   caller for one variant. `NO_MCR_ROTATION` is public and also marks result
-   items in the scan.
+   caller for one variant. `NO_MCR_ROTATION` is public, because callers of
+   `matchMCRMergeStep` pass it.
 
 6. **Matching.** `matchMCRMergeStep(layering, MCRRewrite::Padded, window)`
    checks the layers of the table above, `k = 3` for the three rotations, the
-   sentinel, and the conditions on `P, Q, S` (`getMultiProductAxis`). It builds
-   the scan order of decision 4 of
-   [pbc-mcr-merge.md](pbc-mcr-merge.md#decisions), with the window replaced by
-   the five-rotation result, and scans both directions from each result
-   rotation, including `Y`. `Y` and `X` are result items, so neither is a
-   partner, and `Y` stops the scans of `P` and `Q` that cross it. It accepts the
-   window only with at least two merges. Only `X` and `Y` share an axis, and
-   their scans that can find a partner go in opposite directions, so no partner
-   is found twice (asserted).
+   sentinel, and the conditions on `P, Q, S` (`getMultiProductAxis`). It scans
+   the order of decision 4 of [pbc-mcr-merge.md](pbc-mcr-merge.md#decisions),
+   with the window replaced by the five-rotation result, in both directions from
+   each result rotation, including `Y`. `Y` and `X` belong to the result, so
+   neither is a partner, and `Y` stops the scans of `P` and `Q` that cross it.
+   It accepts the window only with at least two merges. Only `X` and `Y` share
+   an axis, and their scans that can find a partner go in opposite directions,
+   so no partner is found twice (asserted).
 
 7. **Search.** `findMCRMergeStep` tries padded windows only when
    `options.padded` is set, after the StandardMCR and EndpointMCR windows of
@@ -226,8 +225,8 @@ and `YII`): 8 → 6. The reverse program has the fixed-point layers
    positions), then the "after" windows (pairs of layer ℓ, `S` over layer ℓ+1).
    Candidates must be π/8 rotations, and `S` must anticommute with `P` and `Q`.
    The first accepted window wins. The cost is
-   `O(Σ_ℓ (m_ℓ·m_{ℓ+1}² + m_ℓ²·m_{ℓ+1})·W/64)` for the condition tests, plus
-   `O(n·W/64)` for each candidate's scans.
+   `O(Σ_ℓ (m_ℓ·m_{ℓ+1}² + m_ℓ²·m_{ℓ+1})·W/64)` for the condition tests, plus at
+   most `O(n·W/64)` for each candidate's scans.
 
 8. **Application.** `applyMCRMergeStep` handles `Padded` with the existing
    steps. `exposeMCRWindow` makes the three rotations contiguous (it loops over

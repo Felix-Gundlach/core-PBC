@@ -115,8 +115,9 @@ struct MCRMergeCounts : LayerOptimizationCounts {
 /// A partner could not merge with `R` before the rewrite. A step must enable
 /// at least one merge, and a padded step at least two.
 ///
-/// The cost is `O(n·W/64)` for `n` rotations on `W` wires. The IR does not
-/// change.
+/// The cost is at most `O(n·W/64)` for `n` rotations on `W` wires, because
+/// each scan reads only the rotations up to the one that stops it. The IR does
+/// not change.
 ///
 /// Every valid layering supports this order, because the rotations of one
 /// layer commute and the layers execute in order. With the explicit layering
@@ -155,10 +156,10 @@ matchMCRMergeStep(const RotationLayering& layering, MCRRewrite rewrite,
 /// order of their positions in their layer.
 ///
 /// The cost is `O(Σ_ℓ m_ℓ²·m_{ℓ+1}·W/64)` for the relation tests, where `m_ℓ`
-/// is the size of layer ℓ and `W` the number of wires, plus `O(n·W/64)` for
-/// each window that satisfies the relation. The padded windows add
-/// `O(Σ_ℓ (m_ℓ·m_{ℓ+1}² + m_ℓ²·m_{ℓ+1})·W/64)` and `O(n·W/64)` for each
-/// window that satisfies the conditions.
+/// is the size of layer ℓ and `W` the number of wires, plus at most
+/// `O(n·W/64)` for each window that satisfies the relation. The padded windows
+/// add `O(Σ_ℓ (m_ℓ·m_{ℓ+1}² + m_ℓ²·m_{ℓ+1})·W/64)` and at most `O(n·W/64)` for
+/// each window that satisfies the conditions.
 ///
 /// \param layering A valid layering, as for `matchMCRMergeStep`.
 /// \param options The rewrites to try. The search skips the windows of the

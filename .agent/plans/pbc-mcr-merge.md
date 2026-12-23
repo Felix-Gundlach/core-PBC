@@ -270,8 +270,9 @@ Qiskit.
    one axis in a layer.
 
    Cost of one search: `O(Σ_ℓ m_ℓ²·m_{ℓ+1}·W/64)` for the relation tests, where
-   `m_ℓ` is the size of layer ℓ and `W` the number of wires, plus `O(n·W/64)`
-   for the scans of each window that satisfies the relation, with `n` rotations.
+   `m_ℓ` is the size of layer ℓ and `W` the number of wires, plus at most
+   `O(n·W/64)` for the scans of each window that satisfies the relation, with
+   `n` rotations. A scan reads only the rotations up to the one that stops it.
    Each step adds the splits of two or three layers, the placement, which is
    linear in the sizes of the neighbouring layers, and the absorption. This is
    acceptable for the paper's benchmark sizes (at most five qubits and about 300

@@ -269,7 +269,9 @@ mlir::pbc::findMCRWindowAtLevel(const RotationLayering& layering,
     }
     const auto& first = layers[level];
     const auto& second = layers[level + 1];
-    const auto byAxis = indexMCRCandidates(layering, second);
+    // The first candidate C builds the index of D, because many levels have
+    // no candidate.
+    std::optional<DenseMap<PauliString, SmallVector<unsigned, 1>>> byAxis;
     for (size_t i = 0; i < first.size(); ++i) {
       for (size_t j = i + 1; j < first.size(); ++j) {
         const unsigned a = first[i];
@@ -282,8 +284,12 @@ mlir::pbc::findMCRWindowAtLevel(const RotationLayering& layering,
           if (!isCandidateC(c, a, b)) {
             continue;
           }
-          const auto d = findMCRFourthRotation(byAxis, ab, layering.products[c],
-                                               /*after=*/c);
+          if (!byAxis) {
+            byAxis = indexMCRCandidates(layering, second);
+          }
+          const auto d =
+              findMCRFourthRotation(*byAxis, ab, layering.products[c],
+                                    /*after=*/c);
           if (!d) {
             continue;
           }

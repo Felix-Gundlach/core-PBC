@@ -194,11 +194,12 @@ contract case for regrouping when stuck.
      function.** `splitLayer` gives each window rotation its own one-member
      layer, at the end of the first window layer and at the start of the later
      ones, and `inlineLayer` inlines these layers. Because no operation lies
-     between layers, the window is then contiguous in the order of
-     `buildMCRStepOrder`. One part per window rotation also keeps the parameter
-     order for a caller's window that lists `A` and `B` against body order. The
-     helpers move members without a copy, so the handles of the layering stay
-     valid, and the cost is linear in the size of the two or three layers.
+     between layers, the window is then contiguous in the order that
+     `matchMCRMergeStep` scans. One part per window rotation also keeps the
+     parameter order for a caller's window that lists `A` and `B` against body
+     order. The helpers move members without a copy, so the handles of the
+     layering stay valid, and the cost is linear in the size of the two or three
+     layers.
    - **The result is placed into layers before the merges** (decision 6),
      because `groupLayer` rejects Clifford members and a merge can leave a
      Clifford rotation in a layer. A partner precedes the window exactly when

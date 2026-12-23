@@ -37,7 +37,6 @@
 #include <array>
 #include <cassert>
 #include <cstddef>
-#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -54,85 +53,63 @@ using namespace mlir::pbc;
 // Matching
 //===----------------------------------------------------------------------===//
 
-namespace {
-
-/// One rotation of the order of a step, with the window replaced by the
-/// result of the rewrite.
-struct MCRScanItem {
-  /// The Pauli product of the rotation.
-  const PauliString* product;
-  /// The angle exponent of the rotation.
-  uint64_t exponent;
-  /// The index into `RotationLayering::rotations`, or `NO_MCR_ROTATION` for a
-  /// rotation of the result of the rewrite.
-  unsigned rotation;
-};
-
-/// The order of all rotations that a step executes before the rewrite.
-struct MCRStepOrder {
-  /// Indices into `RotationLayering::rotations`.
-  SmallVector<unsigned> rotations;
-  /// The position of the first window rotation in `rotations`. The window
-  /// rotations follow there in parameter order.
-  size_t windowStart = 0;
-};
-
-} // namespace
-
-/// Returns the order of all rotations in which @p window is contiguous.
+/// Scans in one direction from rotation @p from of @p result for a partner.
 ///
-/// The layers follow in order, each in program order. The window starts after
-/// the other rotations of the layer of its first rotation, and its rotations
-/// leave their places in their layers. The window rotations of a later layer
-/// therefore move only before the other rotations of that layer, which
-/// commute with them.
-static MCRStepOrder buildMCRStepOrder(const RotationLayering& layering,
-                                      ArrayRef<unsigned> window) {
-  MCRStepOrder order;
-  order.rotations.reserve(layering.rotations.size());
-  const unsigned windowLayer = layering.layerOf[window.front()];
-  for (auto [number, layer] : llvm::enumerate(layering.layers)) {
-    for (const unsigned index : layer) {
-      if (!llvm::is_contained(window, index)) {
-        order.rotations.push_back(index);
-      }
-    }
-    if (number == windowLayer) {
-      order.windowStart = order.rotations.size();
-      llvm::append_range(order.rotations, window);
-    }
-  }
-  return order;
-}
-
-/// Scans @p items from position @p from in one direction for a partner.
+/// The scan walks the order of the step, in which @p result replaces the
+/// contiguous window. The layers follow in order, each in program order. The
+/// rotations of @p window leave their places in their layers, and @p result
+/// comes after the other rotations of the layer of the first window rotation.
+/// The window rotations of a later layer therefore move only before the other
+/// rotations of that layer, which commute with them. No window rotation is in
+/// a layer before that of the first one.
 ///
-/// The scan stops at the first rotation that anticommutes with the rotation
-/// at @p from. The first rotation with the same axis before that point is the
-/// partner if it is a π/8 rotation of the layering.
+/// The scan stops at the first rotation that anticommutes with the rotation at
+/// @p from. The first rotation with the same axis before that point is the
+/// partner if it is a π/8 rotation of the layering. A rotation of @p result
+/// can stop the scan, but is never a partner.
 ///
+/// \param window The window rotations, as indices into
+///               `RotationLayering::rotations`.
+/// \param result The axes of the result of the rewrite, in its order. They
+///               include the Clifford rotation of a split.
 /// \returns The index of the partner in `RotationLayering::rotations`, or
 ///          `std::nullopt` if there is none.
-static std::optional<unsigned> findMCRPartner(ArrayRef<MCRScanItem> items,
-                                              size_t from, bool forward) {
-  const PauliString& axis = *items[from].product;
-  for (size_t distance = 1;; ++distance) {
-    if (forward ? from + distance >= items.size() : distance > from) {
-      return std::nullopt;
-    }
-    const MCRScanItem& item =
-        items[forward ? from + distance : from - distance];
-    if (item.product->anticommutes(axis)) {
-      return std::nullopt;
-    }
-    if (*item.product == axis) {
-      if (item.rotation != NO_MCR_ROTATION &&
-          item.exponent == MCR_PI_8_EXPONENT) {
-        return item.rotation;
+static std::optional<unsigned>
+findMCRPartner(const RotationLayering& layering, ArrayRef<unsigned> window,
+               ArrayRef<const PauliString*> result, size_t from, bool forward) {
+  const PauliString& axis = *result[from];
+  // The rest of the result comes first. A rotation with the same axis there
+  // also ends the scan without a partner.
+  if (llvm::any_of(forward ? result.drop_front(from + 1)
+                           : result.take_front(from),
+                   [&](const PauliString* product) {
+                     return product->anticommutes(axis) || *product == axis;
+                   })) {
+    return std::nullopt;
+  }
+  // The layers on the scanned side of the result. A backward scan reads the
+  // layers and their members in reverse.
+  const size_t numLayersBefore = layering.layerOf[window.front()] + 1;
+  ArrayRef<SmallVector<unsigned>> layers = layering.layers;
+  layers = forward ? layers.drop_front(numLayersBefore)
+                   : layers.take_front(numLayersBefore);
+  for (size_t i = 0; i < layers.size(); ++i) {
+    ArrayRef<unsigned> layer = layers[forward ? i : layers.size() - 1 - i];
+    for (size_t j = 0; j < layer.size(); ++j) {
+      const unsigned index = layer[forward ? j : layer.size() - 1 - j];
+      if (llvm::is_contained(window, index)) {
+        continue;
       }
-      return std::nullopt;
+      const PauliString& product = layering.products[index];
+      if (product.anticommutes(axis)) {
+        return std::nullopt;
+      }
+      if (product == axis) {
+        return isMCRPi8(layering, index) ? std::optional(index) : std::nullopt;
+      }
     }
   }
+  return std::nullopt;
 }
 
 std::optional<MCRWindow>
@@ -158,46 +135,20 @@ mlir::pbc::matchMCRMergeStep(const RotationLayering& layering,
     splits = exchange->splits;
   }
 
-  // The order of the step with the window replaced by the result of the
-  // rewrite.
+  // The axes of the result of the rewrite, in its order. The Clifford rotation
+  // of a split comes first.
   ArrayRef<unsigned> windowRotations = getMCRWindowRotations(rewrite, window);
-  const MCRStepOrder order = buildMCRStepOrder(layering, windowRotations);
-  SmallVector<MCRScanItem> items;
-  items.reserve(order.rotations.size() + 2);
-  auto addRotation = [&](unsigned index) {
-    PPROp rotation = layering.rotations[index];
-    items.push_back({
-        .product = &layering.products[index],
-        .exponent = rotation.getAngleExponent(),
-        .rotation = index,
-    });
-  };
-  // Positions beyond the window rotations are the pad and the compensation.
-  auto addResult = [&](unsigned position, uint64_t exponent) {
-    items.push_back({
-        .product = position < windowRotations.size()
-                       ? &layering.products[windowRotations[position]]
-                       : &*padAxis,
-        .exponent = exponent,
-        .rotation = NO_MCR_ROTATION,
-    });
-  };
-  for (const unsigned index :
-       ArrayRef(order.rotations).take_front(order.windowStart)) {
-    addRotation(index);
-  }
+  SmallVector<const PauliString*, 5> result;
   if (splits) {
-    addResult(0, /*exponent=*/2);
+    result.push_back(&layering.products[windowRotations.front()]);
   }
-  const size_t resultStart = items.size();
+  const size_t resultStart = result.size();
   ArrayRef<unsigned> resultOrder = getMCRResultOrder(rewrite, padsBefore);
   for (const unsigned position : resultOrder) {
-    addResult(position, MCR_PI_8_EXPONENT);
-  }
-  for (const unsigned index :
-       ArrayRef(order.rotations)
-           .drop_front(order.windowStart + windowRotations.size())) {
-    addRotation(index);
+    // Positions beyond the window rotations are the pad and the compensation.
+    result.push_back(position < windowRotations.size()
+                         ? &layering.products[windowRotations[position]]
+                         : &*padAxis);
   }
 
   // Scan in both directions from each non-Clifford rotation of the result. A
@@ -216,8 +167,8 @@ mlir::pbc::matchMCRMergeStep(const RotationLayering& layering,
   };
   for (auto [offset, position] : llvm::enumerate(resultOrder)) {
     for (const bool forward : {false, true}) {
-      if (const auto partner =
-              findMCRPartner(items, resultStart + offset, forward)) {
+      if (const auto partner = findMCRPartner(layering, windowRotations, result,
+                                              resultStart + offset, forward)) {
         // Only `X` and `Y` share an axis, and their scans that can find a
         // partner go in opposite directions.
         assert(llvm::none_of(step.merges,

@@ -170,9 +170,10 @@ These changes could lower the time further. Each needs its own measurement; the
 shares come from a profile at `n = 10` of a prototype with decisions 1, 2, and 5
 only:
 
-- `findMCRMergeStep` took about 19 % of the merge time. `matchMCRMergeStep`
-  lists all rotations for each candidate window although the scans usually stop
-  early, and each search starts again at the first layer.
+- `findMCRMergeStep` took about 19 % of the merge time, most of it because
+  `matchMCRMergeStep` listed all rotations for each candidate window.
+  [pbc-mcr-lazy-partner-scan.md](pbc-mcr-lazy-partner-scan.md) removes this
+  list. Each search still starts again at the first layer.
 - `regroupLayers` took about 19 % of the sweep time, much of it the pairwise
   scan of the fixed point.
   [pbc-fixed-point-search.md](pbc-fixed-point-search.md) replaces this scan.
