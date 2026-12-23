@@ -32,7 +32,6 @@
 
 #include "Analysis/Layering.h"
 #include "Analysis/PauliString.h"
-#include "IR/PBCOps.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/PatternMatch.h"

@@ -15,7 +15,6 @@
 #include "Analysis/Layering.h"
 #include "Analysis/NormalForm.h"
 #include "Analysis/PauliString.h"
-#include "IR/PBCOps.h"
 #include "Transforms/LayerEditing.h"
 #include "Transforms/MCRWindows.h"
 #include "Transforms/Passes.h"
@@ -23,13 +22,11 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h" // IWYU pragma: keep
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"

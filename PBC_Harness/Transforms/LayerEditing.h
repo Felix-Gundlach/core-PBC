@@ -93,23 +93,6 @@ splitLayer(LayerOp layer, ArrayRef<unsigned> partOf, RewriterBase& rewriter);
 LayerOp rebuildLayer(LayerOp layer, const BitVector& removed, ValueRange added,
                      RewriterBase& rewriter);
 
-/// Removes the layers of @p func that have no members, and from the other
-/// layers the wires on which no member acts.
-///
-/// Such a wire passes its block argument directly to `pbc.yield`. Afterwards,
-/// each layer acts on the qubits of its members, as the layers of `groupLayer`
-/// do. Merges that remove members and Clifford absorption can leave empty
-/// layers and such wires. The members keep their handles; other layers whose
-/// wires change are replaced (`rebuildLayer`).
-void pruneLayers(func::FuncOp func, RewriterBase& rewriter);
-
-/// Prunes only @p layers, as `pruneLayers` does for all layers of a function.
-///
-/// The handles in @p layers are not valid afterwards, because the function can
-/// remove or replace each of these layers. All other layers keep their
-/// operations.
-void pruneLayers(ArrayRef<LayerOp> layers, RewriterBase& rewriter);
-
 /// Replaces the layers of @p func with the fixed-point layering of its
 /// rotations, as `pbc-group-layers` does.
 ///
@@ -135,20 +118,6 @@ void pruneLayers(ArrayRef<LayerOp> layers, RewriterBase& rewriter);
 ///          that passes `checkReorderable`, the function cannot fail.
 [[nodiscard]] FailureOr<bool> regroupLayers(func::FuncOp func,
                                             RewriterBase& rewriter);
-
-/// Brings @p func into layered normal form (`verifyLayeredNormalForm`), the
-/// input of the passes that work on layers.
-///
-/// A function with a `pbc.layer` directly in its body must be in layered
-/// normal form and does not change. A function without one must be in PBC
-/// normal form and pass `checkReorderable`; the function then groups it with
-/// `regroupLayers`. A declaration does not change.
-///
-/// \returns True if the function grouped the rotations. Failure with a
-///          diagnostic, and without a change, for other input, for example
-///          for layers with an operation between them.
-[[nodiscard]] FailureOr<bool> ensureLayeredNormalForm(func::FuncOp func,
-                                                      RewriterBase& rewriter);
 
 /// Replaces the layers of the IR that @p layering describes with their members.
 ///

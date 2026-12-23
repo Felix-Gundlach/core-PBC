@@ -21,6 +21,7 @@
 #include "Transforms/MCRWindows.h"
 #include "Transforms/Passes.h"
 #include "Transforms/ReduceLayers.h"
+#include "Transforms/RotationMotion.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h" // IWYU pragma: keep
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -302,12 +303,11 @@ planMCRSweepPad(const RotationLayering& layering, unsigned layer) {
     }
   }
   assert(!pad.qubits.empty() && "M acts on the qubits of a, b, and c");
-  auto* firstCommuting = std::stable_partition(
-      pad.members.begin(), pad.members.end(), [&](unsigned index) {
+  const auto commuting =
+      std::ranges::stable_partition(pad.members, [&](unsigned index) {
         return layering.products[index].anticommutes(pad.axis);
       });
-  pad.numAnticommuting =
-      static_cast<size_t>(firstCommuting - pad.members.begin());
+  pad.numAnticommuting = pad.members.size() - commuting.size();
   return pad;
 }
 

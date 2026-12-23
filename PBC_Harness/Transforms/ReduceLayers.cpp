@@ -15,6 +15,7 @@
 
 #include "Analysis/Layering.h"
 #include "Analysis/NormalForm.h"
+#include "Analysis/PauliString.h"
 #include "IR/PBCDialect.h"
 #include "IR/PBCOps.h"
 #include "Transforms/CliffordAbsorption.h"
@@ -207,9 +208,11 @@ updateMergedLayers(RotationLayering& layering,
         products.push_back(layering.products[index]);
       }
       if (PPROp clifford = merged[index].clifford) {
-        cliffords.push_back({.rotation = clifford,
-                             .product = layering.products[index],
-                             .index = products.size()});
+        cliffords.push_back({
+            .rotation = clifford,
+            .product = layering.products[index],
+            .index = products.size(),
+        });
       }
     }
     layer = std::move(updated);

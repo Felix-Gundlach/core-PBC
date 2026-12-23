@@ -233,35 +233,6 @@ LayerOp mlir::pbc::rebuildLayer(LayerOp layer, const BitVector& removed,
   return rebuilt;
 }
 
-void mlir::pbc::pruneLayers(func::FuncOp func, RewriterBase& rewriter) {
-  if (func.isDeclaration()) {
-    return;
-  }
-  pruneLayers(llvm::to_vector(func.getBody().front().getOps<LayerOp>()),
-              rewriter);
-}
-
-void mlir::pbc::pruneLayers(ArrayRef<LayerOp> layers, RewriterBase& rewriter) {
-  for (LayerOp layer : layers) {
-    if (layer.getNumMembers() == 0) {
-      inlineLayer(layer, rewriter);
-      continue;
-    }
-    // A wire on which no member acts passes its block argument directly to
-    // pbc.yield.
-    BitVector idle(layer.getNumQubits());
-    for (auto [i, argument] :
-         llvm::enumerate(layer.getBody()->getArguments())) {
-      if (isa<YieldOp>(*argument.user_begin())) {
-        idle.set(i);
-      }
-    }
-    if (idle.any()) {
-      rebuildLayer(layer, idle, /*added=*/{}, rewriter);
-    }
-  }
-}
-
 //===----------------------------------------------------------------------===//
 // Regrouping
 //===----------------------------------------------------------------------===//
@@ -339,28 +310,6 @@ FailureOr<bool> mlir::pbc::regroupLayers(func::FuncOp func,
     }
   }
   return true;
-}
-
-/// Returns true if a `pbc.layer` is directly in the body of @p func.
-static bool hasLayerInBody(func::FuncOp func) {
-  return !func.getBody().front().getOps<LayerOp>().empty();
-}
-
-FailureOr<bool> mlir::pbc::ensureLayeredNormalForm(func::FuncOp func,
-                                                   RewriterBase& rewriter) {
-  if (func.isDeclaration()) {
-    return false;
-  }
-  if (hasLayerInBody(func)) {
-    if (failed(verifyLayeredNormalForm(func))) {
-      return failure();
-    }
-    return false;
-  }
-  if (failed(verifyNormalForm(func)) || failed(checkReorderable(func))) {
-    return failure();
-  }
-  return regroupLayers(func, rewriter);
 }
 
 //===----------------------------------------------------------------------===//

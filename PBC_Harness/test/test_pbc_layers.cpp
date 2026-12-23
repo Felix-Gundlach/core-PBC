@@ -359,9 +359,10 @@ TEST_F(LayerTest, WriteLayersRestoresLayersAndRejectsStaleLayering) {
             llvm::to_vector(main.getBody().front().getOps<PPROp>()));
   OwningOpRef<ModuleOp> flat = moduleOp->clone();
 
-  for (const SmallVector<SmallVector<unsigned>>& layers :
-       {SmallVector<SmallVector<unsigned>>{{0, 1, 2}, {}, {3, 4, 5}},
-        SmallVector<SmallVector<unsigned>>{{0, 1}, {2, 4}, {3, 5}}}) {
+  using Layers = SmallVector<SmallVector<unsigned>>;
+  const Layers withEmptyLayer = {{0, 1, 2}, {}, {3, 4, 5}};
+  const Layers notContiguous = {{0, 1}, {2, 4}, {3, 5}};
+  for (const Layers& layers : {withEmptyLayer, notContiguous}) {
     RotationLayering stale = *layering;
     stale.layers = layers;
     std::string diagnostics;

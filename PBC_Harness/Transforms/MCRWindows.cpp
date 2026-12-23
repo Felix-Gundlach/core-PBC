@@ -606,8 +606,10 @@ LogicalResult mlir::pbc::applyMCRWindow(func::FuncOp func,
   for (const auto& [position, partner] : step.merges) {
     const unsigned partnerLayer = layering.layerOf[partner];
     const bool partnerIsFirst = partnerLayer <= firstWindowLayer;
-    std::array<PPROp, 2> members = {layering.rotations[partner],
-                                    result->rotationAt[position]};
+    std::array<PPROp, 2> members = {
+        layering.rotations[partner],
+        result->rotationAt[position],
+    };
     if (!partnerIsFirst) {
       std::swap(members[0], members[1]);
     }

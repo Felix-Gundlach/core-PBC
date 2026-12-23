@@ -441,7 +441,10 @@ TEST_F(LayerReductionTest, SkipsMergeOnReturnedQubit) {
 // wire on which no member acts.
 TEST_F(LayerReductionTest, KeepsLayersWithoutMerge) {
   SmallVector<TestRotation> rotations = {
-      makeTestRotation("ZZ"), makeTestRotation("XX"), makeTestRotation("XI")};
+      makeTestRotation("ZZ"),
+      makeTestRotation("XX"),
+      makeTestRotation("XI"),
+  };
   for (TestRotation& rotation : rotations) {
     rotation.qubits = {0, 1};
   }

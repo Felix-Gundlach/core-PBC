@@ -123,8 +123,8 @@ enum class LayeringKind : uint8_t {
 /// each with its members in body order, and `layerOps` holds the operations.
 /// The function does not check that the members commute; the result is a
 /// valid layering if the layers pass `pbc::verifyLayers`, as in layered
-/// normal form (`pbc::verifyLayeredNormalForm`). The layer optimizations,
-/// which work on the layers of the IR, read this layering.
+/// normal form (`pbc::verifyLayeredNormalForm`). The layer optimizations read
+/// the layers of their input in this way.
 ///
 /// Every `pbc.ppr` counts, whatever its angle exponent. Measurements and other
 /// operations do not constrain the layering. The layering is therefore a valid
