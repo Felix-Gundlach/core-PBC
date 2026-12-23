@@ -15,7 +15,6 @@
 #include "Analysis/Layering.h"
 #include "Analysis/NormalForm.h"
 #include "Analysis/PauliString.h"
-#include "Analysis/Wires.h"
 #include "IR/PBCOps.h"
 #include "Transforms/CliffordAbsorption.h"
 #include "Transforms/RotationMotion.h"
@@ -438,39 +437,40 @@ mlir::pbc::reorderIntoFixedPointLayers(func::FuncOp func,
   return layering;
 }
 
-/// Reads the products of the rotations of @p layering from the flat function
-/// @p func.
-static LogicalResult readProducts(func::FuncOp func,
-                                  RotationLayering& layering) {
-  WireNumbering wires;
-  for (Operation& op : func.getBody().front()) {
-    if (failed(wires.visit(&op))) {
-      return failure();
-    }
-  }
-  layering.numWires = wires.getNumWires();
-  layering.products = llvm::map_to_vector(layering.rotations, [&](PPROp op) {
-    const auto* wire = wires.getOperandWires(op).begin();
-    return getPauliProduct(
-        op, [&](Value) { return *wire++; }, layering.numWires);
-  });
-  return success();
-}
-
 LogicalResult
 mlir::pbc::absorbPendingCliffords(func::FuncOp func, RotationLayering& layering,
                                   ArrayRef<PendingClifford> cliffords,
                                   RewriterBase& rewriter) {
   assert(layering.layerOps.empty() && "the layering is inlined");
-  const SmallVector<PPROp> seeds = llvm::map_to_vector(
-      cliffords, [](const PendingClifford& item) { return item.rotation; });
+  // Read the angles before the absorption erases the rotations.
+  SmallVector<PPROp> seeds;
+  SmallVector<const PendingClifford*> conjugating;
+  for (const PendingClifford& clifford : cliffords) {
+    PPROp rotation = clifford.rotation;
+    seeds.push_back(rotation);
+    if (rotation.getAngleExponent() == 2) {
+      conjugating.push_back(&clifford);
+    }
+  }
   if (failed(absorbCliffordRotations(seeds, rewriter))) {
     return failure();
+  }
+  // A π/4 rotation with axis P turns the axis Q of each later rotation that
+  // anticommutes with P into PQ. A π/2 rotation changes only signs. The last
+  // Clifford rotation is absorbed first, so none conjugates the product of
+  // another one.
+  for (const PendingClifford* clifford : llvm::reverse(conjugating)) {
+    for (PauliString& product :
+         MutableArrayRef(layering.products).drop_front(clifford->index)) {
+      if (product.anticommutes(clifford->product)) {
+        product.multiplyWithPhase(clifford->product);
+      }
+    }
   }
   // Absorption replaces a rotation that gains a qubit, but keeps the number and
   // the order of the rotations.
   layering.rotations = llvm::to_vector(func.getBody().front().getOps<PPROp>());
   assert(layering.rotations.size() == layering.layerOf.size() &&
          "the layering lists every rotation of the function");
-  return cliffords.empty() ? success() : readProducts(func, layering);
+  return success();
 }

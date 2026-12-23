@@ -206,10 +206,16 @@ struct PendingClifford {
 /// Call this after a rewrite that created rotations, also without a Clifford
 /// rotation: the function reads the handles of all rotations from @p func.
 /// Absorption (`absorbCliffordRotations`) conjugates the rotations after a
-/// Clifford rotation. It keeps their number, their order, and their layers,
-/// because all members of a layer are conjugated by the same rotations.
+/// Clifford rotation. A π/4 rotation with axis `P` turns the axis `Q` of a
+/// later rotation that anticommutes with `P` into `PQ`, and the function
+/// updates the products in this way, without reading them from the IR. A π/2
+/// rotation changes only signs. Absorption keeps the number, the order, and the
+/// layers of the rotations, because all members of a layer are conjugated by
+/// the same rotations.
 ///
-/// The cost is that of the absorption, plus a traversal of the function body.
+/// The cost is that of the absorption, plus a traversal of the function body
+/// and `O(W/64)` for each π/4 rotation and each rotation after it, where `W` is
+/// the number of wires.
 ///
 /// \param func The function of the layering.
 /// \param layering An inlined layering. All its fields must describe the

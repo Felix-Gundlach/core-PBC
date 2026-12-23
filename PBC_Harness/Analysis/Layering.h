@@ -95,7 +95,8 @@ struct RotationLayering {
   SmallVector<LayerOp> layerOps;
   /// The number of naive layers. 0 for the explicit layering.
   unsigned numNaiveLayers = 0;
-  /// The number of wires.
+  /// The number of wires. A layer optimization keeps the wire numbers that it
+  /// starts with, so wires on which no rotation acts any more also count.
   unsigned numWires = 0;
 };
 
