@@ -14,11 +14,15 @@
 
 #include "Analysis/Layering.h"
 #include "Analysis/NormalForm.h"
+#include "Analysis/PauliString.h"
+#include "Analysis/Wires.h"
 #include "IR/PBCOps.h"
+#include "Transforms/CliffordAbsorption.h"
 #include "Transforms/RotationMotion.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Block.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OwningOpRef.h"
@@ -39,6 +43,7 @@
 
 #include <cassert>
 #include <cstddef>
+#include <utility>
 
 using namespace mlir;
 using namespace mlir::pbc;
@@ -356,4 +361,167 @@ FailureOr<bool> mlir::pbc::ensureLayeredNormalForm(func::FuncOp func,
     return failure();
   }
   return regroupLayers(func, rewriter);
+}
+
+//===----------------------------------------------------------------------===//
+// Layerings outside the IR
+//===----------------------------------------------------------------------===//
+
+void mlir::pbc::inlineLayers(RotationLayering& layering,
+                             RewriterBase& rewriter) {
+  for (LayerOp layer : layering.layerOps) {
+    inlineLayer(layer, rewriter);
+  }
+  layering.layerOps.clear();
+}
+
+LogicalResult mlir::pbc::writeLayers(RotationLayering& layering,
+                                     RewriterBase& rewriter) {
+  if (!layering.layerOps.empty()) {
+    return success();
+  }
+  // Returns failure after it inlined the layers that are already written.
+  auto fail = [&] {
+    inlineLayers(layering, rewriter);
+    return failure();
+  };
+  for (auto [number, layer] : llvm::enumerate(layering.layers)) {
+    if (layer.empty()) {
+      emitError(layering.rotations.empty()
+                    ? rewriter.getUnknownLoc()
+                    : layering.rotations.front().getLoc())
+          << "cannot write the layers of the rotations: layer " << number
+          << " has no members";
+      return fail();
+    }
+    const SmallVector<PPROp> members = llvm::map_to_vector(
+        layer, [&](unsigned index) { return layering.rotations[index]; });
+    auto layerOp = groupLayer(members, rewriter);
+    if (failed(layerOp)) {
+      return fail();
+    }
+    layering.layerOps.push_back(*layerOp);
+  }
+  return success();
+}
+
+void mlir::pbc::dropEmptyLayers(RotationLayering& layering) {
+  assert(layering.layerOps.empty() && "the layering is inlined");
+  auto isEmpty = [](const auto& layer) { return layer.empty(); };
+  if (llvm::none_of(layering.layers, isEmpty)) {
+    return;
+  }
+  llvm::erase_if(layering.layers, isEmpty);
+  for (auto [number, layer] : llvm::enumerate(layering.layers)) {
+    for (const unsigned index : layer) {
+      layering.layerOf[index] = static_cast<unsigned>(number);
+    }
+  }
+}
+
+/// Brings the rotations of the fixed point @p layering into layer order,
+/// keeping their order within a layer.
+///
+/// The result has the form of an inlined layering, without the naive partition
+/// and the rotations on each wire. The IR does not change.
+static void sortByLayer(RotationLayering& layering) {
+  SmallVector<PPROp> rotations;
+  SmallVector<PauliString> products;
+  SmallVector<unsigned> layerOf;
+  rotations.reserve(layering.rotations.size());
+  products.reserve(layering.rotations.size());
+  layerOf.reserve(layering.rotations.size());
+  for (auto [number, layer] : llvm::enumerate(layering.layers)) {
+    for (unsigned& index : layer) {
+      rotations.push_back(layering.rotations[index]);
+      // Copy the product. A product on many wires owns heap memory, which a
+      // move would leave at its old address. The search for MCR windows reads
+      // the products in layer order and would then read memory in random order,
+      // which takes much longer for wide programs.
+      products.push_back(layering.products[index]);
+      layerOf.push_back(static_cast<unsigned>(number));
+      index = static_cast<unsigned>(rotations.size() - 1);
+    }
+  }
+  layering.rotations = std::move(rotations);
+  layering.products = std::move(products);
+  layering.layerOf = std::move(layerOf);
+  layering.rotationsOnWire.clear();
+  layering.naiveLayerOf.clear();
+  layering.numNaiveLayers = 0;
+}
+
+bool mlir::pbc::regroupLayers(RotationLayering& layering,
+                              RewriterBase& rewriter) {
+  RotationLayering fixedPoint;
+  fixedPoint.rotations = layering.rotations;
+  fixedPoint.products = std::move(layering.products);
+  fixedPoint.numWires = layering.numWires;
+  computeFixedPointLayers(fixedPoint);
+  // The layers are runs of consecutive indices, so they are equal if each
+  // rotation has the same layer and no layer is empty.
+  if (fixedPoint.layerOf == layering.layerOf &&
+      fixedPoint.layers.size() == layering.layers.size()) {
+    layering.products = std::move(fixedPoint.products);
+    return false;
+  }
+  inlineLayers(layering, rewriter);
+  sortByLayer(fixedPoint);
+  permuteRotations(layering.rotations, fixedPoint.rotations, rewriter);
+  layering = std::move(fixedPoint);
+  return true;
+}
+
+FailureOr<RotationLayering>
+mlir::pbc::reorderIntoFixedPointLayers(func::FuncOp func,
+                                       RewriterBase& rewriter) {
+  if (failed(verifyNormalForm(func)) || failed(checkReorderable(func))) {
+    return failure();
+  }
+  auto layering = computeRotationLayering(func);
+  if (failed(layering)) {
+    return failure();
+  }
+  sortByLayer(*layering);
+  if (failed(reorderRotations(func, layering->rotations, rewriter))) {
+    return failure();
+  }
+  return layering;
+}
+
+/// Reads the products of the rotations of @p layering from the flat function
+/// @p func.
+static LogicalResult readProducts(func::FuncOp func,
+                                  RotationLayering& layering) {
+  WireNumbering wires;
+  for (Operation& op : func.getBody().front()) {
+    if (failed(wires.visit(&op))) {
+      return failure();
+    }
+  }
+  layering.numWires = wires.getNumWires();
+  layering.products = llvm::map_to_vector(layering.rotations, [&](PPROp op) {
+    const auto* wire = wires.getOperandWires(op).begin();
+    return getPauliProduct(
+        op, [&](Value) { return *wire++; }, layering.numWires);
+  });
+  return success();
+}
+
+LogicalResult
+mlir::pbc::absorbPendingCliffords(func::FuncOp func, RotationLayering& layering,
+                                  ArrayRef<PendingClifford> cliffords,
+                                  RewriterBase& rewriter) {
+  assert(layering.layerOps.empty() && "the layering is inlined");
+  const SmallVector<PPROp> seeds = llvm::map_to_vector(
+      cliffords, [](const PendingClifford& item) { return item.rotation; });
+  if (failed(absorbCliffordRotations(seeds, rewriter))) {
+    return failure();
+  }
+  // Absorption replaces a rotation that gains a qubit, but keeps the number and
+  // the order of the rotations.
+  layering.rotations = llvm::to_vector(func.getBody().front().getOps<PPROp>());
+  assert(layering.rotations.size() == layering.layerOf.size() &&
+         "the layering lists every rotation of the function");
+  return cliffords.empty() ? success() : readProducts(func, layering);
 }

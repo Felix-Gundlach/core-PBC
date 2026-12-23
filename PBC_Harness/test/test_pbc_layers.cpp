@@ -338,6 +338,54 @@ TEST_F(LayerTest, ExplicitLayeringReadsLayersAndRegroupRestoresFixedPoint) {
   EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *before));
 }
 
+// Inlining keeps the layering, and writing the layers restores the IR. A
+// layering that does not describe the function cannot be written: a layer has
+// no members, or its members do not follow each other in the IR. The failure
+// leaves no layer in the IR, also if it comes after other layers.
+TEST_F(LayerTest, WriteLayersRestoresLayersAndRejectsStaleLayering) {
+  auto moduleOp = parseValid(FIG6_WITH_IDENTITY_LETTERS);
+  ASSERT_TRUE(moduleOp);
+  ASSERT_EQ(groupByLayer(*moduleOp).size(), 2U);
+  OwningOpRef<ModuleOp> grouped = moduleOp->clone();
+  func::FuncOp main = getMain(*moduleOp);
+  auto layering = computeRotationLayering(main, LayeringKind::Explicit);
+  ASSERT_TRUE(succeeded(layering));
+
+  IRRewriter rewriter(&context);
+  inlineLayers(*layering, rewriter);
+  EXPECT_TRUE(layering->layerOps.empty());
+  EXPECT_TRUE(main.getBody().front().getOps<LayerOp>().empty());
+  EXPECT_EQ(layering->rotations,
+            llvm::to_vector(main.getBody().front().getOps<PPROp>()));
+  OwningOpRef<ModuleOp> flat = moduleOp->clone();
+
+  for (const SmallVector<SmallVector<unsigned>>& layers :
+       {SmallVector<SmallVector<unsigned>>{{0, 1, 2}, {}, {3, 4, 5}},
+        SmallVector<SmallVector<unsigned>>{{0, 1}, {2, 4}, {3, 5}}}) {
+    RotationLayering stale = *layering;
+    stale.layers = layers;
+    std::string diagnostics;
+    ScopedDiagnosticHandler handler(&context, [&](Diagnostic& diagnostic) {
+      diagnostics += diagnostic.str() + "\n";
+      return success();
+    });
+    EXPECT_TRUE(failed(writeLayers(stale, rewriter)));
+    EXPECT_FALSE(diagnostics.empty());
+    EXPECT_TRUE(stale.layerOps.empty());
+    EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *flat));
+  }
+
+  // Without its empty layers, the layering describes the function again.
+  layering->layers.insert(layering->layers.begin() + 1,
+                          SmallVector<unsigned>());
+  layering->layerOf = {0, 0, 0, 2, 2, 2};
+  dropEmptyLayers(*layering);
+  ASSERT_TRUE(succeeded(writeLayers(*layering, rewriter)));
+  expectExplicitLayering(main, *layering);
+  EXPECT_TRUE(succeeded(verify(*moduleOp)));
+  EXPECT_TRUE(areModulesStructurallyEquivalent(*moduleOp, *grouped));
+}
+
 // Layered normal form requires every rotation in a layer and no operation
 // between two layers. The explicit layering also rejects a rotation outside a
 // layer.

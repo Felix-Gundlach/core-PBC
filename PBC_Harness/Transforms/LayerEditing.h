@@ -8,8 +8,22 @@
  * Licensed under the MIT License
  */
 
+/// @file LayerEditing.h
+/// Declares the changes of the `pbc.layer` operations of a function and of a
+/// layering that a pass keeps outside the IR.
+///
+/// Between passes, the `pbc.layer` operations of a function hold its layers. A
+/// layer optimization reads them into a `RotationLayering`, inlines them before
+/// its first change (`inlineLayers`), works on rotations that lie directly in
+/// the function body, and writes the layers back at its end (`writeLayers`).
+/// `RotationLayering` describes the two states of the layering, with the layers
+/// in the IR and inlined. Every function here that takes a layering and changes
+/// the rotations also updates the layering.
+
 #pragma once
 
+#include "Analysis/Layering.h"
+#include "Analysis/PauliString.h"
 #include "IR/PBCOps.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -22,6 +36,8 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
+
+#include <cstddef>
 
 namespace mlir::pbc {
 
@@ -133,6 +149,114 @@ void pruneLayers(ArrayRef<LayerOp> layers, RewriterBase& rewriter);
 ///          for layers with an operation between them.
 [[nodiscard]] FailureOr<bool> ensureLayeredNormalForm(func::FuncOp func,
                                                       RewriterBase& rewriter);
+
+/// Replaces the layers of the IR that @p layering describes with their members.
+///
+/// Afterwards, the layering is inlined (see `RotationLayering`). The rotations
+/// keep their handles, and all indices and layer numbers stay valid. An inlined
+/// layering does not change, so a function can call this before its first
+/// change without a check.
+///
+/// \param layering The layering of a function whose `pbc.layer` operations
+///                 directly follow each other, or an inlined layering.
+/// \param rewriter The rewriter that makes and reports every change.
+void inlineLayers(RotationLayering& layering, RewriterBase& rewriter);
+
+/// Wraps each layer of the inlined layering @p layering in a `pbc.layer`.
+///
+/// Afterwards, `layerOps` holds the new operations. Each acts on the qubits of
+/// its members only and has their fused location (`groupLayer`). A layering
+/// whose layers are in the IR does not change.
+///
+/// The function does not check that the members of a layer commute (see
+/// `pbc::verifyLayers`).
+///
+/// \returns Failure with a diagnostic, and with the layering still inlined, if
+///          a layer has no members, if a member is a Clifford rotation, or if
+///          the members do not directly follow each other in the IR. Each of
+///          these means that the layering does not describe the function.
+[[nodiscard]] LogicalResult writeLayers(RotationLayering& layering,
+                                        RewriterBase& rewriter);
+
+/// Removes the layers without members from the inlined layering @p layering and
+/// numbers the other layers again.
+///
+/// The IR does not change. The cost is linear in the number of layers, plus the
+/// number of rotations if a layer is empty.
+void dropEmptyLayers(RotationLayering& layering);
+
+/// Moves the rotations of @p layering into their fixed-point layers and updates
+/// the layering.
+///
+/// The fixed point comes from the products of the layering
+/// (`computeFixedPointLayers`). If the layering is already the fixed point, the
+/// function changes neither the IR nor the layering. A layering with an empty
+/// layer is not. Otherwise the function inlines the layers and moves the
+/// rotations into layer order, keeping their order within a layer
+/// (`permuteRotations`). The layering is then inlined. The result applies the
+/// same unitary, including global phase.
+///
+/// The function does not check its input and cannot fail: no other operation
+/// lies between the rotations of a layering, so every order that keeps the
+/// anticommuting pairs in order is possible.
+///
+/// \param layering A layering in one of the two states of `RotationLayering`.
+/// \param rewriter The rewriter that makes and reports every change.
+/// \returns True if the layering was not the fixed point.
+bool regroupLayers(RotationLayering& layering, RewriterBase& rewriter);
+
+/// Moves the rotations of the flat function @p func into their fixed-point
+/// layers and returns these layers as an inlined layering.
+///
+/// The function must be in PBC normal form (`verifyNormalForm`) and pass
+/// `checkReorderable`. Operations between the rotations move before or after
+/// all rotations (`reorderRotations`), so the rotations are then contiguous.
+/// The result applies the same unitary, including global phase.
+///
+/// \param func A function with a body and without a `pbc.layer`.
+/// \param rewriter The rewriter that makes and reports every change.
+/// \returns The layering, or failure with a diagnostic, and without a change,
+///          for other input.
+[[nodiscard]] FailureOr<RotationLayering>
+reorderIntoFixedPointLayers(func::FuncOp func, RewriterBase& rewriter);
+
+/// A Clifford rotation that a rewrite put between the rotations of an inlined
+/// layering, and that is not in the layering.
+struct PendingClifford {
+  /// The Clifford rotation, directly in the function body.
+  PPROp rotation;
+  /// Its Pauli product over the wires of the layering, without its sign.
+  PauliString product;
+  /// The number of rotations of the layering before it, which is the index of
+  /// the first rotation after it.
+  size_t index;
+};
+
+/// Absorbs the Clifford rotations @p cliffords and updates @p layering.
+///
+/// Call this after a rewrite that created rotations, also without a Clifford
+/// rotation: the function reads the handles of all rotations from @p func.
+/// Absorption (`absorbCliffordRotations`) conjugates the rotations after a
+/// Clifford rotation. It keeps their number, their order, and their layers,
+/// because all members of a layer are conjugated by the same rotations.
+///
+/// The cost is that of the absorption, plus a traversal of the function body.
+///
+/// \param func The function of the layering.
+/// \param layering An inlined layering. All its fields must describe the
+///                 function without @p cliffords, except `rotations`, which can
+///                 have handles of erased rotations.
+/// \param cliffords The Clifford rotations of the function, in program order.
+///                  Each must commute with the later members of its layer if it
+///                  lies between two members.
+/// \param rewriter The rewriter that makes and reports every change.
+/// \returns Failure, after a partial rewrite and with a diagnostic, if a
+///          Clifford rotation cannot be absorbed. The layering is then not
+///          valid, and the Clifford rotation stays in the function.
+[[nodiscard]] LogicalResult
+absorbPendingCliffords(func::FuncOp func, RotationLayering& layering,
+                       ArrayRef<PendingClifford> cliffords,
+                       RewriterBase& rewriter);
 
 /// Applies @p transform to a copy of @p func and moves the result into
 /// @p func if @p transform succeeds and keeps the copy.
